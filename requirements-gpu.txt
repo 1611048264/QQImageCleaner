@@ -1,0 +1,8 @@
+# Remote Windows PC with 8GB NVIDIA GPU (Zero CUDA Toolkit install required!)
+-r requirements.txt
+onnxruntime-gpu>=1.19.2
+nvidia-cuda-runtime-cu12>=12.4.0
+nvidia-cudnn-cu12>=9.1.0
+nvidia-cublas-cu12>=12.4.0
+nvidia-cufft-cu12>=11.2.0
+# Optional OCR (install with --no-deps if onnxruntime-gpu is installed so it doesn't overwrite ORT)

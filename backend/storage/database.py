@@ -1,0 +1,880 @@
+"""Million-scale SQLite metadata, tag graph, FTS5 OCR index, and sample project storage."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+# Stage completion bitmask flags on images.stage_flags
+STAGE_SCANNED = 1 << 0
+STAGE_EMBEDDED = 1 << 1
+STAGE_WD14 = 1 << 2
+STAGE_NSFW3D = 1 << 3
+STAGE_RAM = 1 << 4
+STAGE_OCR = 1 << 5
+STAGE_CLUSTERED = 1 << 6
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS scan_roots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT UNIQUE NOT NULL,
+    root_type TEXT NOT NULL DEFAULT 'auto',
+    total_files INTEGER NOT NULL DEFAULT 0,
+    last_scan_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS images (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT UNIQUE NOT NULL,
+    filename TEXT NOT NULL DEFAULT '',
+    rel_month TEXT NOT NULL DEFAULT '',
+    source_type TEXT NOT NULL DEFAULT 'other',
+    file_size INTEGER NOT NULL DEFAULT 0,
+    mtime REAL NOT NULL DEFAULT 0,
+    real_ext TEXT NOT NULL DEFAULT '',
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    aspect_ratio REAL NOT NULL DEFAULT 1.0,
+    is_animated INTEGER NOT NULL DEFAULT 0,
+    frame_count INTEGER NOT NULL DEFAULT 1,
+    has_exif INTEGER NOT NULL DEFAULT 0,
+    has_ai_meta INTEGER NOT NULL DEFAULT 0,
+    blake3_hash TEXT NOT NULL DEFAULT '',
+    phash INTEGER,
+    dup_group_id INTEGER NOT NULL DEFAULT 0,
+    dup_count INTEGER NOT NULL DEFAULT 1,
+    is_primary_in_dup INTEGER NOT NULL DEFAULT 1,
+    corrupted INTEGER NOT NULL DEFAULT 0,
+
+    -- Information density, bloat & aesthetic metrics
+    entropy REAL NOT NULL DEFAULT 0.0,
+    sharpness REAL NOT NULL DEFAULT 0.0,
+    edge_density REAL NOT NULL DEFAULT 0.0,
+    bloat_ratio REAL NOT NULL DEFAULT 1.0,
+    info_score REAL NOT NULL DEFAULT 50.0,
+    waste_score REAL NOT NULL DEFAULT 0.0,
+    aesthetic_score REAL NOT NULL DEFAULT 50.0,
+
+    -- Classification & 4-level NSFW rating
+    primary_category TEXT NOT NULL DEFAULT 'uncategorized',
+    nsfw_rating TEXT NOT NULL DEFAULT 'general',
+    nsfw_score REAL NOT NULL DEFAULT 0.0,
+    nsfw_medium TEXT NOT NULL DEFAULT 'none',
+
+    -- Clustering, OCR, Vectors & Review
+    cluster_id INTEGER NOT NULL DEFAULT -1,
+    user_status TEXT NOT NULL DEFAULT 'unreviewed',
+    ocr_text TEXT NOT NULL DEFAULT '',
+    embedding_idx INTEGER NOT NULL DEFAULT -1,
+    stage_flags INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS images_fts USING fts5(
+    filename,
+    ocr_text,
+    tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    zh_name TEXT NOT NULL DEFAULT '',
+    namespace TEXT NOT NULL DEFAULT 'general'
+);
+
+CREATE TABLE IF NOT EXISTS image_tags (
+    image_id INTEGER NOT NULL,
+    tag_id INTEGER NOT NULL,
+    score REAL NOT NULL DEFAULT 1.0,
+    source TEXT NOT NULL DEFAULT 'rule',
+    PRIMARY KEY (image_id, tag_id)
+);
+
+CREATE TABLE IF NOT EXISTS sample_projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    target_tag TEXT NOT NULL DEFAULT '',
+    classifier_meta TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS sample_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    file_path TEXT NOT NULL,
+    crop_box TEXT NOT NULL DEFAULT '[0,0,1,1]',
+    use_fg_mask INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS sample_labels (
+    project_id INTEGER NOT NULL,
+    image_id INTEGER NOT NULL,
+    label INTEGER NOT NULL,
+    updated_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, image_id)
+);
+
+CREATE TABLE IF NOT EXISTS export_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    target_dir TEXT NOT NULL,
+    item_count INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    manifest_path TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0
+);
+
+-- High-selectivity indexes for million-scale filtering
+CREATE INDEX IF NOT EXISTS idx_images_status ON images(user_status);
+CREATE INDEX IF NOT EXISTS idx_images_category ON images(primary_category);
+CREATE INDEX IF NOT EXISTS idx_images_nsfw ON images(nsfw_rating, nsfw_medium);
+CREATE INDEX IF NOT EXISTS idx_images_waste ON images(waste_score DESC);
+CREATE INDEX IF NOT EXISTS idx_images_info ON images(info_score DESC);
+CREATE INDEX IF NOT EXISTS idx_images_aesthetic ON images(aesthetic_score DESC);
+CREATE INDEX IF NOT EXISTS idx_images_size ON images(file_size DESC);
+CREATE INDEX IF NOT EXISTS idx_images_cluster ON images(cluster_id);
+CREATE INDEX IF NOT EXISTS idx_images_blake3 ON images(blake3_hash);
+CREATE INDEX IF NOT EXISTS idx_images_dup ON images(dup_group_id, is_primary_in_dup);
+CREATE INDEX IF NOT EXISTS idx_images_month ON images(rel_month);
+CREATE INDEX IF NOT EXISTS idx_images_emb ON images(embedding_idx);
+CREATE INDEX IF NOT EXISTS idx_images_stage ON images(stage_flags);
+CREATE INDEX IF NOT EXISTS idx_tags_ns ON tags(namespace);
+CREATE INDEX IF NOT EXISTS idx_image_tags_tag ON image_tags(tag_id, score DESC);
+CREATE INDEX IF NOT EXISTS idx_image_tags_img ON image_tags(image_id);
+"""
+
+
+class Database:
+    """Thread-safe SQLite WAL database tuned for SSD + 48GB RAM."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._local = threading.local()
+        self._write_lock = threading.RLock()
+        self._tag_cache: dict[str, int] = {}
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=30.0,
+                check_same_thread=False,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            conn.execute("PRAGMA cache_size=-131072;")  # 128 MB page cache per conn
+            conn.execute("PRAGMA mmap_size=268435456;")  # 256 MB mmap
+            conn.execute("PRAGMA busy_timeout=30000;")
+            self._local.conn = conn
+        return conn
+
+    def _init_db(self) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            conn.executescript(SCHEMA_SQL)
+            conn.commit()
+            self._refresh_tag_cache(conn)
+
+    def _refresh_tag_cache(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute("SELECT id, name FROM tags").fetchall()
+        self._tag_cache = {r["name"]: r["id"] for r in rows}
+
+    @contextmanager
+    def read(self) -> Iterator[sqlite3.Connection]:
+        yield self._connect()
+
+    @contextmanager
+    def write(self) -> Iterator[sqlite3.Connection]:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    def close(self) -> None:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            self._local.conn = None
+
+    # ---- Tag Helpers ----
+
+    def ensure_tags(self, tag_defs: list[tuple[str, str, str]]) -> dict[str, int]:
+        """Ensure (name, zh_name, namespace) exist and return name->id map."""
+        missing = [t for t in tag_defs if t[0] not in self._tag_cache]
+        if missing:
+            with self.write() as conn:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO tags(name, zh_name, namespace) VALUES (?, ?, ?)",
+                    missing,
+                )
+                # Update zh_name if previously empty
+                for name, zh_name, _ in missing:
+                    if zh_name:
+                        conn.execute(
+                            "UPDATE tags SET zh_name=? WHERE name=? AND zh_name=''",
+                            (zh_name, name),
+                        )
+                self._refresh_tag_cache(conn)
+        return {t[0]: self._tag_cache[t[0]] for t in tag_defs if t[0] in self._tag_cache}
+
+    def upsert_image_tags(
+        self,
+        rows: list[tuple[int, int, float, str]],
+        clear_sources: tuple[int, str] | None = None,
+    ) -> None:
+        """Batch insert/update (image_id, tag_id, score, source)."""
+        if not rows and not clear_sources:
+            return
+        with self.write() as conn:
+            if clear_sources:
+                conn.execute(
+                    "DELETE FROM image_tags WHERE image_id=? AND source=?",
+                    clear_sources,
+                )
+            if rows:
+                conn.executemany(
+                    """
+                    INSERT INTO image_tags(image_id, tag_id, score, source)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(image_id, tag_id) DO UPDATE SET
+                        score=MAX(excluded.score, image_tags.score),
+                        source=excluded.source
+                    """,
+                    rows,
+                )
+
+    def sync_fts_batch(self, image_ids: list[int]) -> None:
+        """Update FTS5 index entries for given image IDs."""
+        if not image_ids:
+            return
+        with self.write() as conn:
+            for chunk_start in range(0, len(image_ids), 500):
+                chunk = image_ids[chunk_start : chunk_start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"DELETE FROM images_fts WHERE rowid IN ({placeholders})",
+                    chunk,
+                )
+                conn.execute(
+                    f"""
+                    INSERT INTO images_fts(rowid, filename, ocr_text)
+                    SELECT id, filename, ocr_text FROM images WHERE id IN ({placeholders})
+                    """,
+                    chunk,
+                )
+
+    # ---- Querying ----
+
+    def query_images(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 80,
+        user_status: str | None = None,
+        categories: list[str] | None = None,
+        nsfw_ratings: list[str] | None = None,
+        nsfw_mediums: list[str] | None = None,
+        include_tags: list[str] | None = None,
+        include_tags_mode: str = "AND",
+        exclude_tags: list[str] | None = None,
+        min_size: int | None = None,
+        max_size: int | None = None,
+        min_info: float | None = None,
+        max_info: float | None = None,
+        min_waste: float | None = None,
+        max_waste: float | None = None,
+        min_aesthetic: float | None = None,
+        max_aesthetic: float | None = None,
+        min_dim: int | None = None,
+        max_dim: int | None = None,
+        min_dup_count: int | None = None,
+        rel_month: str | None = None,
+        cluster_id: int | None = None,
+        dup_group_id: int | None = None,
+        primary_only: bool = False,
+        only_duplicates: bool = False,
+        only_corrupted: bool = False,
+        is_animated: bool | None = None,
+        ocr_query: str | None = None,
+        preset: str | None = None,
+        candidate_scores: dict[int, float] | None = None,
+        sort_by: str = "id",
+        sort_dir: str = "desc",
+    ) -> dict[str, Any]:
+        where: list[str] = []
+        params: list[Any] = []
+
+        if only_corrupted:
+            where.append("i.corrupted = 1")
+        else:
+            where.append("i.corrupted = 0")
+
+        # Apply smart presets
+        if preset == "tiny_junk":
+            where.append("(i.primary_category = 'junk_tiny' OR i.file_size < 8192 OR MIN(i.width, i.height) < 128)")
+        elif preset == "big_low_info":
+            where.append("i.file_size >= 307200 AND i.info_score <= 48")
+            if sort_by == "id":
+                sort_by = "waste_score"
+        elif preset == "memes":
+            where.append("(i.primary_category = 'meme' OR i.is_animated = 1 OR i.dup_count >= 3)")
+            if sort_by == "id":
+                sort_by = "dup_count"
+        elif preset == "high_value":
+            where.append("i.info_score >= 60 AND i.aesthetic_score >= 62 AND MAX(i.width, i.height) >= 800")
+            if sort_by == "id":
+                sort_by = "aesthetic_score"
+        elif preset == "nsfw_hd":
+            where.append("i.nsfw_rating IN ('questionable', 'explicit') AND MAX(i.width, i.height) >= 720")
+            if sort_by == "id":
+                sort_by = "aesthetic_score"
+        elif preset == "duplicates":
+            where.append("i.dup_count > 1 AND i.is_primary_in_dup = 0")
+            if sort_by == "id":
+                sort_by = "file_size"
+
+        if user_status and user_status != "all":
+            where.append("i.user_status = ?")
+            params.append(user_status)
+
+        if categories:
+            ph = ",".join("?" * len(categories))
+            where.append(f"i.primary_category IN ({ph})")
+            params.extend(categories)
+
+        if nsfw_ratings:
+            ph = ",".join("?" * len(nsfw_ratings))
+            where.append(f"i.nsfw_rating IN ({ph})")
+            params.extend(nsfw_ratings)
+
+        if nsfw_mediums:
+            ph = ",".join("?" * len(nsfw_mediums))
+            where.append(f"i.nsfw_medium IN ({ph})")
+            params.extend(nsfw_mediums)
+
+        if min_size is not None:
+            where.append("i.file_size >= ?")
+            params.append(min_size)
+        if max_size is not None:
+            where.append("i.file_size <= ?")
+            params.append(max_size)
+        if min_info is not None:
+            where.append("i.info_score >= ?")
+            params.append(min_info)
+        if max_info is not None:
+            where.append("i.info_score <= ?")
+            params.append(max_info)
+        if min_waste is not None:
+            where.append("i.waste_score >= ?")
+            params.append(min_waste)
+        if max_waste is not None:
+            where.append("i.waste_score <= ?")
+            params.append(max_waste)
+        if min_aesthetic is not None:
+            where.append("i.aesthetic_score >= ?")
+            params.append(min_aesthetic)
+        if max_aesthetic is not None:
+            where.append("i.aesthetic_score <= ?")
+            params.append(max_aesthetic)
+        if min_dim is not None:
+            where.append("MAX(i.width, i.height) >= ?")
+            params.append(min_dim)
+        if max_dim is not None:
+            where.append("MAX(i.width, i.height) <= ?")
+            params.append(max_dim)
+        if min_dup_count is not None:
+            where.append("i.dup_count >= ?")
+            params.append(min_dup_count)
+        if rel_month:
+            where.append("i.rel_month = ?")
+            params.append(rel_month)
+        if cluster_id is not None:
+            where.append("i.cluster_id = ?")
+            params.append(cluster_id)
+        if dup_group_id is not None:
+            where.append("i.dup_group_id = ?")
+            params.append(dup_group_id)
+        if primary_only:
+            where.append("i.is_primary_in_dup = 1")
+        if only_duplicates:
+            where.append("i.dup_count > 1")
+        if is_animated is not None:
+            where.append("i.is_animated = ?")
+            params.append(1 if is_animated else 0)
+
+        # Tag boolean filtering
+        if include_tags:
+            if include_tags_mode.upper() == "OR":
+                ph = ",".join("?" * len(include_tags))
+                where.append(
+                    f"""EXISTS (
+                        SELECT 1 FROM image_tags it
+                        JOIN tags t ON t.id = it.tag_id
+                        WHERE it.image_id = i.id AND (t.name IN ({ph}) OR t.zh_name IN ({ph}))
+                    )"""
+                )
+                params.extend(include_tags)
+                params.extend(include_tags)
+            else:
+                for tname in include_tags:
+                    where.append(
+                        """EXISTS (
+                            SELECT 1 FROM image_tags it
+                            JOIN tags t ON t.id = it.tag_id
+                            WHERE it.image_id = i.id AND (t.name = ? OR t.zh_name = ?)
+                        )"""
+                    )
+                    params.extend([tname, tname])
+
+        if exclude_tags:
+            ph = ",".join("?" * len(exclude_tags))
+            where.append(
+                f"""NOT EXISTS (
+                    SELECT 1 FROM image_tags it
+                    JOIN tags t ON t.id = it.tag_id
+                    WHERE it.image_id = i.id AND (t.name IN ({ph}) OR t.zh_name IN ({ph}))
+                )"""
+            )
+            params.extend(exclude_tags)
+            params.extend(exclude_tags)
+
+        # FTS5 OCR / filename query
+        if ocr_query and ocr_query.strip():
+            q = ocr_query.strip().replace('"', '""')
+            where.append(
+                "i.id IN (SELECT rowid FROM images_fts WHERE images_fts MATCH ?)"
+            )
+            params.append(f'"{q}"')
+
+        # Candidate IDs from semantic / sample vector search
+        if candidate_scores is not None:
+            if not candidate_scores:
+                return {"total": 0, "total_bytes": 0, "page": page, "page_size": page_size, "items": []}
+            cand_ids = list(candidate_scores.keys())[:5000]
+            ph = ",".join("?" * len(cand_ids))
+            where.append(f"i.id IN ({ph})")
+            params.extend(cand_ids)
+
+        where_sql = " AND ".join(where) if where else "1=1"
+
+        allowed_sorts = {
+            "id": "i.id",
+            "waste_score": "i.waste_score",
+            "info_score": "i.info_score",
+            "aesthetic_score": "i.aesthetic_score",
+            "file_size": "i.file_size",
+            "mtime": "i.mtime",
+            "dup_count": "i.dup_count",
+            "nsfw_score": "i.nsfw_score",
+            "width": "i.width",
+        }
+        order_col = allowed_sorts.get(sort_by, "i.id")
+        direction = "ASC" if sort_dir.lower() == "asc" else "DESC"
+
+        with self.read() as conn:
+            stats = conn.execute(
+                f"SELECT COUNT(*) AS cnt, COALESCE(SUM(i.file_size), 0) AS bytes FROM images i WHERE {where_sql}",
+                params,
+            ).fetchone()
+            total = int(stats["cnt"])
+            total_bytes = int(stats["bytes"])
+
+            if candidate_scores is not None and sort_by == "score":
+                # Fetch matching rows and sort by vector score in Python
+                rows = conn.execute(
+                    f"SELECT i.* FROM images i WHERE {where_sql}",
+                    params,
+                ).fetchall()
+                items = [dict(r) for r in rows]
+                for it in items:
+                    it["search_score"] = round(float(candidate_scores.get(it["id"], 0.0)), 4)
+                items.sort(key=lambda x: x["search_score"], reverse=(direction == "DESC"))
+                start = max(0, (page - 1) * page_size)
+                items = items[start : start + page_size]
+            else:
+                offset = max(0, (page - 1) * page_size)
+                rows = conn.execute(
+                    f"SELECT i.* FROM images i WHERE {where_sql} ORDER BY {order_col} {direction}, i.id DESC LIMIT ? OFFSET ?",
+                    [*params, page_size, offset],
+                ).fetchall()
+                items = [dict(r) for r in rows]
+                if candidate_scores is not None:
+                    for it in items:
+                        it["search_score"] = round(float(candidate_scores.get(it["id"], 0.0)), 4)
+
+            # Attach top tags for returned items
+            if items:
+                ids = [it["id"] for it in items]
+                ph = ",".join("?" * len(ids))
+                tag_rows = conn.execute(
+                    f"""
+                    SELECT it.image_id, t.name, t.zh_name, t.namespace, it.score, it.source
+                    FROM image_tags it
+                    JOIN tags t ON t.id = it.tag_id
+                    WHERE it.image_id IN ({ph})
+                    ORDER BY it.score DESC
+                    """,
+                    ids,
+                ).fetchall()
+                tag_map: dict[int, list[dict[str, Any]]] = {}
+                for tr in tag_rows:
+                    lst = tag_map.setdefault(tr["image_id"], [])
+                    if len(lst) < 12:
+                        lst.append(
+                            {
+                                "name": tr["name"],
+                                "zh_name": tr["zh_name"] or tr["name"],
+                                "namespace": tr["namespace"],
+                                "score": round(float(tr["score"]), 3),
+                                "source": tr["source"],
+                            }
+                        )
+                for it in items:
+                    it["tags"] = tag_map.get(it["id"], [])
+
+        return {
+            "total": total,
+            "total_bytes": total_bytes,
+            "page": page,
+            "page_size": page_size,
+            "items": items,
+        }
+
+    def get_image_detail(self, image_id: int) -> dict[str, Any] | None:
+        with self.read() as conn:
+            row = conn.execute("SELECT * FROM images WHERE id=?", (image_id,)).fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            tags = conn.execute(
+                """
+                SELECT t.id, t.name, t.zh_name, t.namespace, it.score, it.source
+                FROM image_tags it
+                JOIN tags t ON t.id = it.tag_id
+                WHERE it.image_id = ?
+                ORDER BY t.namespace, it.score DESC
+                """,
+                (image_id,),
+            ).fetchall()
+            item["tags"] = [dict(t) for t in tags]
+            return item
+
+    def batch_update_status(self, image_ids: list[int], status: str) -> int:
+        if not image_ids or status not in ("unreviewed", "keep", "trash", "ignore"):
+            return 0
+        with self.write() as conn:
+            updated = 0
+            for i in range(0, len(image_ids), 500):
+                chunk = image_ids[i : i + 500]
+                ph = ",".join("?" * len(chunk))
+                cur = conn.execute(
+                    f"UPDATE images SET user_status=? WHERE id IN ({ph})",
+                    [status, *chunk],
+                )
+                updated += cur.rowcount
+            return updated
+
+    def batch_update_status_by_filter(
+        self,
+        *,
+        status: str,
+        cluster_id: int | None = None,
+        dup_group_id: int | None = None,
+        preset: str | None = None,
+        keep_primary_in_dup: bool = True,
+    ) -> int:
+        if status not in ("unreviewed", "keep", "trash", "ignore"):
+            return 0
+        where = ["corrupted = 0"]
+        params: list[Any] = []
+        if cluster_id is not None:
+            where.append("cluster_id = ?")
+            params.append(cluster_id)
+        if dup_group_id is not None:
+            where.append("dup_group_id = ?")
+            params.append(dup_group_id)
+            if keep_primary_in_dup and status == "trash":
+                where.append("is_primary_in_dup = 0")
+        if preset == "tiny_junk":
+            where.append("(primary_category = 'junk_tiny' OR file_size < 8192 OR MIN(width, height) < 128)")
+        elif preset == "duplicates":
+            where.append("dup_count > 1 AND is_primary_in_dup = 0")
+        elif preset == "big_low_info":
+            where.append("file_size >= 307200 AND info_score <= 48")
+        elif preset == "memes":
+            where.append("(primary_category = 'meme' OR is_animated = 1 OR dup_count >= 3)")
+        elif preset == "high_value":
+            where.append("info_score >= 60 AND aesthetic_score >= 62 AND MAX(width, height) >= 800")
+        elif preset == "nsfw_hd":
+            where.append("nsfw_rating IN ('questionable', 'explicit') AND MAX(width, height) >= 720")
+
+        if len(where) == 1:
+            return 0
+        with self.write() as conn:
+            cur = conn.execute(
+                f"UPDATE images SET user_status=? WHERE {' AND '.join(where)}",
+                [status, *params],
+            )
+            return cur.rowcount
+
+    def get_dashboard_stats(self) -> dict[str, Any]:
+        with self.read() as conn:
+            summary = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_count,
+                    COALESCE(SUM(file_size), 0) AS total_bytes,
+                    SUM(CASE WHEN corrupted=1 THEN 1 ELSE 0 END) AS corrupted_count,
+                    SUM(CASE WHEN dup_count > 1 AND is_primary_in_dup = 0 AND corrupted=0 THEN 1 ELSE 0 END) AS dup_extra_count,
+                    COALESCE(SUM(CASE WHEN dup_count > 1 AND is_primary_in_dup = 0 AND corrupted=0 THEN file_size ELSE 0 END), 0) AS dup_extra_bytes,
+                    SUM(CASE WHEN (stage_flags & ?) != 0 THEN 1 ELSE 0 END) AS embedded_count,
+                    SUM(CASE WHEN (stage_flags & ?) != 0 THEN 1 ELSE 0 END) AS wd14_count,
+                    SUM(CASE WHEN (stage_flags & ?) != 0 THEN 1 ELSE 0 END) AS nsfw3d_count,
+                    SUM(CASE WHEN (stage_flags & ?) != 0 THEN 1 ELSE 0 END) AS ocr_count,
+                    SUM(CASE WHEN cluster_id >= 0 THEN 1 ELSE 0 END) AS clustered_count
+                FROM images
+                """,
+                (STAGE_EMBEDDED, STAGE_WD14, STAGE_NSFW3D, STAGE_OCR),
+            ).fetchone()
+
+            by_status = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT user_status, COUNT(*) AS count, COALESCE(SUM(file_size), 0) AS bytes
+                    FROM images WHERE corrupted = 0
+                    GROUP BY user_status
+                    """
+                ).fetchall()
+            ]
+            by_category = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT primary_category, COUNT(*) AS count, COALESCE(SUM(file_size), 0) AS bytes
+                    FROM images WHERE corrupted = 0
+                    GROUP BY primary_category
+                    ORDER BY bytes DESC
+                    """
+                ).fetchall()
+            ]
+            by_nsfw = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT nsfw_rating, nsfw_medium, COUNT(*) AS count, COALESCE(SUM(file_size), 0) AS bytes
+                    FROM images WHERE corrupted = 0
+                    GROUP BY nsfw_rating, nsfw_medium
+                    ORDER BY count DESC
+                    """
+                ).fetchall()
+            ]
+            presets = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN primary_category='junk_tiny' OR file_size < 8192 OR MIN(width, height) < 128 THEN 1 ELSE 0 END) AS tiny_junk_count,
+                    COALESCE(SUM(CASE WHEN primary_category='junk_tiny' OR file_size < 8192 OR MIN(width, height) < 128 THEN file_size ELSE 0 END), 0) AS tiny_junk_bytes,
+                    SUM(CASE WHEN file_size >= 307200 AND info_score <= 48 THEN 1 ELSE 0 END) AS big_low_info_count,
+                    COALESCE(SUM(CASE WHEN file_size >= 307200 AND info_score <= 48 THEN file_size ELSE 0 END), 0) AS big_low_info_bytes,
+                    SUM(CASE WHEN primary_category='meme' OR is_animated=1 OR dup_count >= 3 THEN 1 ELSE 0 END) AS memes_count,
+                    COALESCE(SUM(CASE WHEN primary_category='meme' OR is_animated=1 OR dup_count >= 3 THEN file_size ELSE 0 END), 0) AS memes_bytes,
+                    SUM(CASE WHEN info_score >= 60 AND aesthetic_score >= 62 AND MAX(width, height) >= 800 THEN 1 ELSE 0 END) AS high_value_count,
+                    COALESCE(SUM(CASE WHEN info_score >= 60 AND aesthetic_score >= 62 AND MAX(width, height) >= 800 THEN file_size ELSE 0 END), 0) AS high_value_bytes,
+                    SUM(CASE WHEN nsfw_rating IN ('questionable','explicit') AND MAX(width, height) >= 720 THEN 1 ELSE 0 END) AS nsfw_hd_count,
+                    COALESCE(SUM(CASE WHEN nsfw_rating IN ('questionable','explicit') AND MAX(width, height) >= 720 THEN file_size ELSE 0 END), 0) AS nsfw_hd_bytes
+                FROM images WHERE corrupted = 0
+                """
+            ).fetchone()
+
+            months = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT rel_month, COUNT(*) AS count, COALESCE(SUM(file_size), 0) AS bytes
+                    FROM images WHERE corrupted = 0 AND rel_month != ''
+                    GROUP BY rel_month ORDER BY rel_month DESC LIMIT 60
+                    """
+                ).fetchall()
+            ]
+
+            scan_roots = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM scan_roots ORDER BY last_scan_at DESC"
+                ).fetchall()
+            ]
+
+        return {
+            "summary": dict(summary) if summary else {},
+            "by_status": by_status,
+            "by_category": by_category,
+            "by_nsfw": by_nsfw,
+            "presets": dict(presets) if presets else {},
+            "months": months,
+            "scan_roots": scan_roots,
+        }
+
+    def list_tags(
+        self,
+        *,
+        namespace: str | None = None,
+        search: str | None = None,
+        limit: int = 120,
+    ) -> list[dict[str, Any]]:
+        where = []
+        params: list[Any] = []
+        if namespace and namespace != "all":
+            where.append("t.namespace = ?")
+            params.append(namespace)
+        if search and search.strip():
+            q = f"%{search.strip()}%"
+            where.append("(t.name LIKE ? OR t.zh_name LIKE ?)")
+            params.extend([q, q])
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        with self.read() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT t.id, t.name, t.zh_name, t.namespace, COUNT(it.image_id) AS count
+                FROM tags t
+                JOIN image_tags it ON it.tag_id = t.id
+                {where_sql}
+                GROUP BY t.id
+                ORDER BY count DESC
+                LIMIT ?
+                """,
+                [*params, limit],
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_clusters(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 24,
+        min_size: int = 2,
+        category: str | None = None,
+        hide_nsfw: bool = True,
+    ) -> dict[str, Any]:
+        where = ["corrupted = 0", "cluster_id >= 0"]
+        params: list[Any] = []
+        if category and category != "all":
+            where.append("primary_category = ?")
+            params.append(category)
+        if hide_nsfw:
+            where.append("nsfw_rating IN ('general', 'sensitive')")
+        where_sql = " AND ".join(where)
+
+        with self.read() as conn:
+            total = conn.execute(
+                f"""
+                SELECT COUNT(*) FROM (
+                    SELECT cluster_id FROM images
+                    WHERE {where_sql}
+                    GROUP BY cluster_id HAVING COUNT(*) >= ?
+                )
+                """,
+                [*params, min_size],
+            ).fetchone()[0]
+
+            offset = max(0, (page - 1) * page_size)
+            groups = conn.execute(
+                f"""
+                SELECT
+                    cluster_id,
+                    COUNT(*) AS count,
+                    COALESCE(SUM(file_size), 0) AS total_bytes,
+                    AVG(info_score) AS avg_info,
+                    AVG(aesthetic_score) AS avg_aesthetic,
+                    SUM(CASE WHEN user_status='keep' THEN 1 ELSE 0 END) AS keep_count,
+                    SUM(CASE WHEN user_status='trash' THEN 1 ELSE 0 END) AS trash_count,
+                    MIN(primary_category) AS sample_category
+                FROM images
+                WHERE {where_sql}
+                GROUP BY cluster_id
+                HAVING COUNT(*) >= ?
+                ORDER BY count DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, min_size, page_size, offset],
+            ).fetchall()
+
+            result = []
+            for g in groups:
+                d = dict(g)
+                thumbs = conn.execute(
+                    f"""
+                    SELECT id, nsfw_rating, user_status FROM images
+                    WHERE {where_sql} AND cluster_id = ?
+                    ORDER BY aesthetic_score DESC LIMIT 6
+                    """,
+                    [*params, g["cluster_id"]],
+                ).fetchall()
+                d["preview_ids"] = [t["id"] for t in thumbs]
+                d["avg_info"] = round(float(d["avg_info"] or 0), 1)
+                d["avg_aesthetic"] = round(float(d["avg_aesthetic"] or 0), 1)
+                result.append(d)
+
+        return {"total": total, "page": page, "page_size": page_size, "items": result}
+
+    def list_duplicate_groups(
+        self, *, page: int = 1, page_size: int = 24, hide_nsfw: bool = True
+    ) -> dict[str, Any]:
+        where = ["corrupted = 0", "dup_group_id > 0", "dup_count > 1"]
+        if hide_nsfw:
+            where.append("nsfw_rating IN ('general', 'sensitive')")
+        where_sql = " AND ".join(where)
+        with self.read() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(DISTINCT dup_group_id) FROM images WHERE {where_sql}"
+            ).fetchone()[0]
+            offset = max(0, (page - 1) * page_size)
+            groups = conn.execute(
+                f"""
+                SELECT
+                    dup_group_id,
+                    COUNT(*) AS count,
+                    COALESCE(SUM(file_size), 0) AS total_bytes,
+                    COALESCE(SUM(CASE WHEN is_primary_in_dup=0 THEN file_size ELSE 0 END), 0) AS reclaimable_bytes
+                FROM images
+                WHERE {where_sql}
+                GROUP BY dup_group_id
+                HAVING COUNT(*) > 1
+                ORDER BY reclaimable_bytes DESC, count DESC
+                LIMIT ? OFFSET ?
+                """,
+                (page_size, offset),
+            ).fetchall()
+
+            items = []
+            for g in groups:
+                d = dict(g)
+                members = conn.execute(
+                    """
+                    SELECT id, filename, file_size, width, height, is_primary_in_dup, user_status, nsfw_rating
+                    FROM images WHERE dup_group_id=? AND corrupted=0
+                    ORDER BY is_primary_in_dup DESC, file_size DESC LIMIT 8
+                    """,
+                    (g["dup_group_id"],),
+                ).fetchall()
+                d["members"] = [dict(m) for m in members]
+                items.append(d)
+        return {"total": total, "page": page, "page_size": page_size, "items": items}

@@ -1,0 +1,23 @@
+# Core backend & API
+fastapi>=0.115.0
+uvicorn>=0.32.0
+python-multipart>=0.0.12
+pydantic>=2.9.0
+httpx>=0.27.0
+psutil>=6.0.0
+
+# High-speed image processing, hashing, storage
+Pillow>=10.4.0
+numpy>=1.26.0,<2.3
+opencv-python-headless>=4.10.0
+blake3>=0.4.1
+lmdb>=1.5.1
+
+# Vector search, clustering & active learning
+scikit-learn>=1.5.0
+scipy>=1.14.0
+faiss-cpu>=1.8.0
+
+# Lightweight ONNX text tokenizer (zero PyTorch dependency)
+tokenizers>=0.20.0
+huggingface-hub>=0.25.0

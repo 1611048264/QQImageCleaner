@@ -1,0 +1,131 @@
+export interface TagItem {
+  id?: number;
+  name: string;
+  zh_name: string;
+  namespace: string;
+  score?: number;
+  source?: string;
+  count?: number;
+}
+
+export interface ImageItem {
+  id: number;
+  path: string;
+  filename: string;
+  rel_month: string;
+  source_type: string;
+  file_size: number;
+  mtime: number;
+  real_ext: string;
+  width: number;
+  height: number;
+  aspect_ratio: number;
+  is_animated: number;
+  frame_count: number;
+  has_exif: number;
+  has_ai_meta: number;
+  dup_group_id: number;
+  dup_count: number;
+  is_primary_in_dup: number;
+  corrupted: number;
+  entropy: number;
+  sharpness: number;
+  edge_density: number;
+  bloat_ratio: number;
+  info_score: number;
+  waste_score: number;
+  aesthetic_score: number;
+  primary_category: string;
+  nsfw_rating: "general" | "sensitive" | "questionable" | "explicit" | string;
+  nsfw_score: number;
+  nsfw_medium: string;
+  cluster_id: number;
+  user_status: "unreviewed" | "keep" | "trash" | "ignore" | string;
+  ocr_text: string;
+  search_score?: number;
+  tags?: TagItem[];
+}
+
+export interface JobState {
+  job_id: string | null;
+  kind: string;
+  status: "idle" | "running" | "paused" | "done" | "error" | "cancelled";
+  progress: {
+    stage?: string;
+    message?: string;
+    done?: number;
+    total?: number;
+    speed?: number;
+    speed_mb_s?: number;
+  };
+  result?: any;
+  error?: string | null;
+}
+
+export interface SampleItem {
+  id: number;
+  project_id: number;
+  file_path: string;
+  crop_box: [number, number, number, number];
+  use_fg_mask: number;
+}
+
+export interface SampleProject {
+  id: number;
+  name: string;
+  description: string;
+  target_tag: string;
+  items: SampleItem[];
+  pos_count: number;
+  neg_count: number;
+}
+
+export const CATEGORY_LABELS: Record<string, string> = {
+  photo: "实拍照片",
+  anime_art: "二次元/插画",
+  cg_3d: "3D/游戏CG",
+  screenshot_chat: "聊天/软件截图",
+  screenshot_doc: "干货/文档资料",
+  game: "游戏画面",
+  meme: "表情包/梗图",
+  ad_promo: "广告/二维码",
+  junk_tiny: "小图碎片",
+  uncategorized: "待分类",
+};
+
+export const NSFW_RATING_LABELS: Record<string, { label: string; color: string }> = {
+  general: { label: "全年龄", color: "bg-emerald-500/20 text-emerald-300 border-emerald-500/30" },
+  sensitive: { label: "微擦边", color: "bg-amber-500/20 text-amber-300 border-amber-500/30" },
+  questionable: { label: "高擦边 R15", color: "bg-orange-500/20 text-orange-300 border-orange-500/30" },
+  explicit: { label: "NSFW R18", color: "bg-rose-500/20 text-rose-300 border-rose-500/30" },
+};
+
+export const NSFW_MEDIUM_LABELS: Record<string, string> = {
+  "2d_anime": "二次元插画",
+  "2.5d_cg": "3D/CG渲染",
+  "3d_photo": "三次元实拍",
+  none: "无",
+};
+
+export const STATUS_LABELS: Record<string, { label: string; color: string }> = {
+  unreviewed: { label: "未审", color: "bg-zinc-700/70 text-zinc-200" },
+  keep: { label: "保留", color: "bg-emerald-600/85 text-white" },
+  trash: { label: "待删", color: "bg-rose-600/85 text-white" },
+  ignore: { label: "忽略", color: "bg-zinc-600/80 text-zinc-300" },
+};
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : idx === 1 ? 1 : 2)} ${units[idx]}`;
+}
+
+export function isNsfwRating(rating?: string): boolean {
+  return rating === "questionable" || rating === "explicit";
+}

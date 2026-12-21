@@ -1,0 +1,26 @@
+# Python virtual environments & cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Frontend dependencies (web_dist/ is intentionally tracked so remote PC needs zero Node.js!)
+frontend/node_modules/
+frontend/.vite/
+
+# Runtime user data, databases, thumbnails, vectors, passwords, models & build artifacts
+data/
+models/
+dist/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.mdb
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini

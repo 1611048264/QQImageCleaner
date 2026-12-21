@@ -1,0 +1,817 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  Search,
+  Check,
+  Trash2,
+  RotateCcw,
+  Tag,
+  EyeOff,
+  SlidersHorizontal,
+  Sparkles,
+  Plus,
+  ChevronLeft,
+  ChevronRight,
+  X,
+} from "lucide-react";
+import { apiFetch, thumbUrl } from "../api";
+import { LightboxModal } from "../components/LightboxModal";
+import {
+  CATEGORY_LABELS,
+  formatBytes,
+  ImageItem,
+  isNsfwRating,
+  NSFW_MEDIUM_LABELS,
+  NSFW_RATING_LABELS,
+  STATUS_LABELS,
+  TagItem,
+} from "../types";
+
+interface Props {
+  privacyMode: boolean;
+  initialFilters?: Record<string, any> | null;
+  onConsumeInitialFilters?: () => void;
+}
+
+export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onConsumeInitialFilters }) => {
+  // Filters
+  const [userStatus, setUserStatus] = useState<string>("all");
+  const [categories, setCategories] = useState<string[]>([]);
+  const [nsfwRatings, setNsfwRatings] = useState<string[]>([]);
+  const [nsfwMediums, setNsfwMediums] = useState<string[]>([]);
+  const [includeTags, setIncludeTags] = useState<string[]>([]);
+  const [excludeTags, setExcludeTags] = useState<string[]>([]);
+  const [includeMode, setIncludeMode] = useState<"AND" | "OR">("AND");
+  const [minSizeKb, setMinSizeKb] = useState<string>("");
+  const [minInfo, setMinInfo] = useState<string>("");
+  const [maxInfo, setMaxInfo] = useState<string>("");
+  const [minAes, setMinAes] = useState<string>("");
+  const [minDup, setMinDup] = useState<string>("");
+  const [preset, setPreset] = useState<string>("");
+  const [clusterId, setClusterId] = useState<number | null>(null);
+  const [semanticQuery, setSemanticQuery] = useState<string>("");
+  const [ocrQuery, setOcrQuery] = useState<string>("");
+  const [sortBy, setSortBy] = useState<string>("id");
+  const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
+  const [page, setPage] = useState<number>(1);
+  const pageSize = 120;
+
+  // Data
+  const [items, setItems] = useState<ImageItem[]>([]);
+  const [total, setTotal] = useState<number>(0);
+  const [totalBytes, setTotalBytes] = useState<number>(0);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [error, setError] = useState<string>("");
+
+  // Tags facet
+  const [tagSearch, setTagSearch] = useState("");
+  const [tagNs, setTagNs] = useState("all");
+  const [availableTags, setAvailableTags] = useState<TagItem[]>([]);
+  const [showCustomZeroShot, setShowCustomZeroShot] = useState(false);
+  const [customTagName, setCustomTagName] = useState("");
+  const [customTagPrompt, setCustomTagPrompt] = useState("");
+
+  // Selection & Lightbox
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [lastClickedIdx, setLastClickedIdx] = useState<number | null>(null);
+  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+  const [batchTagInput, setBatchTagInput] = useState("");
+
+  // Virtual Grid Layout
+  const scrollParentRef = useRef<HTMLDivElement>(null);
+  const [cols, setCols] = useState<number>(5);
+
+  useEffect(() => {
+    const updateCols = () => {
+      const w = scrollParentRef.current?.clientWidth || window.innerWidth - 320;
+      setCols(Math.max(2, Math.floor(w / 205)));
+    };
+    updateCols();
+    window.addEventListener("resize", updateCols);
+    return () => window.removeEventListener("resize", updateCols);
+  }, []);
+
+  // Consume deep-link filters from Dashboard or Clusters
+  useEffect(() => {
+    if (!initialFilters) return;
+    setPreset(initialFilters.preset || "");
+    setCategories(initialFilters.categories || []);
+    setNsfwRatings(initialFilters.nsfw_ratings || []);
+    setNsfwMediums(initialFilters.nsfw_mediums || []);
+    setClusterId(initialFilters.cluster_id ?? null);
+    setSortBy(initialFilters.sort_by || "id");
+    setPage(1);
+    onConsumeInitialFilters?.();
+  }, [initialFilters]);
+
+  const fetchImages = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const payload: Record<string, any> = {
+        page,
+        page_size: pageSize,
+        user_status: userStatus,
+        include_tags_mode: includeMode,
+        sort_by: sortBy,
+        sort_dir: sortDir,
+      };
+      if (categories.length) payload.categories = categories;
+      if (nsfwRatings.length) payload.nsfw_ratings = nsfwRatings;
+      if (nsfwMediums.length) payload.nsfw_mediums = nsfwMediums;
+      if (includeTags.length) payload.include_tags = includeTags;
+      if (excludeTags.length) payload.exclude_tags = excludeTags;
+      if (minSizeKb !== "") payload.min_size = Number(minSizeKb) * 1024;
+      if (minInfo !== "") payload.min_info = Number(minInfo);
+      if (maxInfo !== "") payload.max_info = Number(maxInfo);
+      if (minAes !== "") payload.min_aesthetic = Number(minAes);
+      if (minDup !== "") payload.min_dup_count = Number(minDup);
+      if (preset) payload.preset = preset;
+      if (clusterId != null) payload.cluster_id = clusterId;
+      if (semanticQuery.trim()) payload.semantic_query = semanticQuery.trim();
+      if (ocrQuery.trim()) payload.ocr_query = ocrQuery.trim();
+
+      const res = await apiFetch("/api/images/query", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      setItems(res.items || []);
+      setTotal(res.total || 0);
+      setTotalBytes(res.total_bytes || 0);
+      setSelected(new Set());
+      scrollParentRef.current?.scrollTo({ top: 0 });
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [
+    page, userStatus, categories, nsfwRatings, nsfwMediums, includeTags, excludeTags, includeMode,
+    minSizeKb, minInfo, maxInfo, minAes, minDup, preset, clusterId, semanticQuery, ocrQuery, sortBy, sortDir,
+  ]);
+
+  useEffect(() => {
+    fetchImages();
+  }, [fetchImages]);
+
+  useEffect(() => {
+    const loadTags = async () => {
+      try {
+        const res = await apiFetch(`/api/tags?namespace=${encodeURIComponent(tagNs)}&search=${encodeURIComponent(tagSearch)}&limit=100`);
+        setAvailableTags(res.tags || []);
+      } catch {
+        // ignore
+      }
+    };
+    const t = setTimeout(loadTags, 150);
+    return () => clearTimeout(t);
+  }, [tagNs, tagSearch]);
+
+  const rows = useMemo(() => {
+    const r: ImageItem[][] = [];
+    for (let i = 0; i < items.length; i += cols) {
+      r.push(items.slice(i, i + cols));
+    }
+    return r;
+  }, [items, cols]);
+
+  const rowVirtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollParentRef.current,
+    estimateSize: () => 260,
+    overscan: 3,
+  });
+
+  const handleCardClick = (e: React.MouseEvent, idx: number, id: number) => {
+    if (e.shiftKey && lastClickedIdx !== null) {
+      const start = Math.min(lastClickedIdx, idx);
+      const end = Math.max(lastClickedIdx, idx);
+      const next = new Set(selected);
+      for (let i = start; i <= end; i++) {
+        next.add(items[i].id);
+      }
+      setSelected(next);
+    } else if (e.ctrlKey || e.metaKey) {
+      const next = new Set(selected);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      setSelected(next);
+      setLastClickedIdx(idx);
+    } else {
+      const next = new Set(selected);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      setSelected(next);
+      setLastClickedIdx(idx);
+    }
+  };
+
+  const batchStatus = async (status: string) => {
+    const ids = Array.from(selected);
+    if (!ids.length) return;
+    await apiFetch("/api/images/batch-status", {
+      method: "POST",
+      body: JSON.stringify({ image_ids: ids, status }),
+    });
+    setItems((prev) => prev.map((it) => (selected.has(it.id) ? { ...it, user_status: status } : it)));
+    setSelected(new Set());
+  };
+
+  const batchAddTag = async () => {
+    const ids = Array.from(selected);
+    if (!ids.length || !batchTagInput.trim()) return;
+    await apiFetch("/api/images/batch-tag", {
+      method: "POST",
+      body: JSON.stringify({ image_ids: ids, tag_name: batchTagInput.trim(), zh_name: batchTagInput.trim(), action: "add" }),
+    });
+    setBatchTagInput("");
+    fetchImages();
+  };
+
+  const runCustomZeroShot = async () => {
+    if (!customTagName.trim() || !customTagPrompt.trim()) return;
+    try {
+      const res = await apiFetch("/api/tags/custom-zeroshot", {
+        method: "POST",
+        body: JSON.stringify({ tag_name: customTagName.trim(), zh_name: customTagName.trim(), prompt: customTagPrompt.trim() }),
+      });
+      alert(`已瞬间为全库匹配到 ${res.matched} 张带标签 #${customTagName} 的图片！`);
+      setIncludeTags((prev) => [...new Set([...prev, res.tag_name])]);
+      setShowCustomZeroShot(false);
+      setCustomTagName("");
+      setCustomTagPrompt("");
+    } catch (e: any) {
+      alert(e.message);
+    }
+  };
+
+  // Keyboard shortcuts when lightbox closed
+  useEffect(() => {
+    if (lightboxIdx !== null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "SELECT") return;
+      if (e.key.toLowerCase() === "k" && selected.size > 0) batchStatus("keep");
+      else if (e.key.toLowerCase() === "d" && selected.size > 0) batchStatus("trash");
+      else if (e.key.toLowerCase() === "a" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        setSelected(new Set(items.map((x) => x.id)));
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightboxIdx, selected, items]);
+
+  const resetFilters = () => {
+    setUserStatus("all");
+    setCategories([]);
+    setNsfwRatings([]);
+    setNsfwMediums([]);
+    setIncludeTags([]);
+    setExcludeTags([]);
+    setMinSizeKb("");
+    setMinInfo("");
+    setMaxInfo("");
+    setMinAes("");
+    setMinDup("");
+    setPreset("");
+    setClusterId(null);
+    setSemanticQuery("");
+    setOcrQuery("");
+    setSortBy("id");
+    setPage(1);
+  };
+
+  const toggleArr = (arr: string[], setter: (v: string[]) => void, val: string) => {
+    setter(arr.includes(val) ? arr.filter((x) => x !== val) : [...arr, val]);
+    setPage(1);
+  };
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+
+  return (
+    <div className="flex h-[calc(100vh-56px)] overflow-hidden">
+      {/* Left Multi-Dimensional Facet Filter Sidebar */}
+      <aside className="flex w-72 shrink-0 flex-col overflow-y-auto border-r border-zinc-800 bg-zinc-950 p-3 text-xs">
+        <div className="mb-3 flex items-center justify-between">
+          <div className="flex items-center gap-1.5 font-semibold text-zinc-200">
+            <SlidersHorizontal className="h-4 w-4 text-indigo-400" /> 多维精准筛选
+          </div>
+          <button onClick={resetFilters} className="text-[11px] text-zinc-400 hover:text-white">
+            重置全部
+          </button>
+        </div>
+
+        {/* Semantic & OCR Search */}
+        <div className="space-y-2 border-b border-zinc-800 pb-3">
+          <div className="relative">
+            <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
+            <input
+              value={semanticQuery}
+              onChange={(e) => setSemanticQuery(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && (setPage(1), fetchImages())}
+              placeholder="开放以文搜图（如：海边晚霞猫）"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-2 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+            />
+          </div>
+          <input
+            value={ocrQuery}
+            onChange={(e) => setOcrQuery(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && (setPage(1), fetchImages())}
+            placeholder="搜截图文字/文件名 (OCR FTS5)..."
+            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+          />
+        </div>
+
+        {/* Active Preset / Cluster Badge */}
+        {(preset || clusterId !== null) && (
+          <div className="mt-2 flex flex-wrap gap-1">
+            {preset && (
+              <span className="inline-flex items-center gap-1 rounded bg-indigo-500/20 px-2 py-0.5 text-indigo-200">
+                预设: {preset}
+                <X className="h-3 w-3 cursor-pointer" onClick={() => setPreset("")} />
+              </span>
+            )}
+            {clusterId !== null && (
+              <span className="inline-flex items-center gap-1 rounded bg-indigo-500/20 px-2 py-0.5 text-indigo-200">
+                相似簇 #{clusterId}
+                <X className="h-3 w-3 cursor-pointer" onClick={() => setClusterId(null)} />
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Review Status */}
+        <div className="mt-3 border-b border-zinc-800 pb-3">
+          <div className="mb-1.5 font-medium text-zinc-400">审核状态</div>
+          <div className="grid grid-cols-4 gap-1">
+            {[
+              ["all", "全部"],
+              ["unreviewed", "未审"],
+              ["keep", "保留"],
+              ["trash", "待删"],
+            ].map(([k, lbl]) => (
+              <button
+                key={k}
+                onClick={() => {
+                  setUserStatus(k);
+                  setPage(1);
+                }}
+                className={`rounded py-1 text-center ${
+                  userStatus === k ? "bg-indigo-600 text-white" : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* 4-Level NSFW Rating & Medium */}
+        <div className="mt-3 border-b border-zinc-800 pb-3">
+          <div className="mb-1.5 font-medium text-zinc-400">四级内容尺度 (NSFW 精细区分)</div>
+          <div className="grid grid-cols-2 gap-1">
+            {Object.entries(NSFW_RATING_LABELS).map(([k, info]) => {
+              const active = nsfwRatings.includes(k);
+              return (
+                <button
+                  key={k}
+                  onClick={() => toggleArr(nsfwRatings, setNsfwRatings, k)}
+                  className={`rounded border px-2 py-1 text-left text-[11px] ${
+                    active ? info.color : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:bg-zinc-800"
+                  }`}
+                >
+                  {info.label}
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1">
+            {["2d_anime", "2.5d_cg", "3d_photo"].map((m) => (
+              <button
+                key={m}
+                onClick={() => toggleArr(nsfwMediums, setNsfwMediums, m)}
+                className={`rounded px-2 py-0.5 text-[11px] ${
+                  nsfwMediums.includes(m) ? "bg-pink-600 text-white" : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800"
+                }`}
+              >
+                {NSFW_MEDIUM_LABELS[m]}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Categories */}
+        <div className="mt-3 border-b border-zinc-800 pb-3">
+          <div className="mb-1.5 font-medium text-zinc-400">图像大类</div>
+          <div className="flex flex-wrap gap-1">
+            {Object.entries(CATEGORY_LABELS).map(([k, lbl]) => (
+              <button
+                key={k}
+                onClick={() => toggleArr(categories, setCategories, k)}
+                className={`rounded px-2 py-1 text-[11px] ${
+                  categories.includes(k) ? "bg-indigo-600 text-white" : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Numeric Value Filters */}
+        <div className="mt-3 space-y-2 border-b border-zinc-800 pb-3">
+          <div className="font-medium text-zinc-400">信息量 · 美观度 · 体积阈值</div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <input
+              type="number"
+              value={minSizeKb}
+              onChange={(e) => { setMinSizeKb(e.target.value); setPage(1); }}
+              placeholder="最小体积(KB)"
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+            />
+            <input
+              type="number"
+              value={minDup}
+              onChange={(e) => { setMinDup(e.target.value); setPage(1); }}
+              placeholder="最少重复次"
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+            />
+            <input
+              type="number"
+              value={minInfo}
+              onChange={(e) => { setMinInfo(e.target.value); setPage(1); }}
+              placeholder="信息量 ≥ (0-100)"
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+            />
+            <input
+              type="number"
+              value={maxInfo}
+              onChange={(e) => { setMaxInfo(e.target.value); setPage(1); }}
+              placeholder="信息量 ≤ (0-100)"
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+            />
+          </div>
+          <input
+            type="number"
+            value={minAes}
+            onChange={(e) => { setMinAes(e.target.value); setPage(1); }}
+            placeholder="美观度 ≥ (0-100，如 70 筛精品)"
+            className="w-full rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+          />
+        </div>
+
+        {/* Multi-Tag Boolean Picker (Include AND/OR + Exclude NOT) */}
+        <div className="mt-3 flex-1">
+          <div className="mb-1.5 flex items-center justify-between">
+            <span className="font-medium text-zinc-400">文字 Tag 布尔筛选</span>
+            <button
+              onClick={() => setShowCustomZeroShot((v) => !v)}
+              className="flex items-center gap-0.5 text-[11px] text-indigo-400 hover:text-indigo-300"
+              title="1秒用新提示词给全库打新标签"
+            >
+              <Sparkles className="h-3 w-3" /> 热增新Tag
+            </button>
+          </div>
+
+          {showCustomZeroShot && (
+            <div className="mb-2 space-y-1.5 rounded-lg border border-indigo-500/30 bg-indigo-950/20 p-2">
+              <input
+                value={customTagName}
+                onChange={(e) => setCustomTagName(e.target.value)}
+                placeholder="新标签名（如：高达手办）"
+                className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs"
+              />
+              <input
+                value={customTagPrompt}
+                onChange={(e) => setCustomTagPrompt(e.target.value)}
+                placeholder="中/英文语义描述（如：gundam mecha plastic model）"
+                className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs"
+              />
+              <button
+                onClick={runCustomZeroShot}
+                className="w-full rounded bg-indigo-600 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+              >
+                1 秒给全库打上此 Tag
+              </button>
+            </div>
+          )}
+
+          {(includeTags.length > 0 || excludeTags.length > 0) && (
+            <div className="mb-2 space-y-1">
+              <div className="flex flex-wrap gap-1">
+                {includeTags.map((t) => (
+                  <span key={t} className="inline-flex items-center gap-1 rounded bg-emerald-600/25 px-1.5 py-0.5 text-[11px] text-emerald-200">
+                    +{t}
+                    <X className="h-3 w-3 cursor-pointer" onClick={() => setIncludeTags((p) => p.filter((x) => x !== t))} />
+                  </span>
+                ))}
+                {excludeTags.map((t) => (
+                  <span key={t} className="inline-flex items-center gap-1 rounded bg-rose-600/25 px-1.5 py-0.5 text-[11px] text-rose-200">
+                    -{t}
+                    <X className="h-3 w-3 cursor-pointer" onClick={() => setExcludeTags((p) => p.filter((x) => x !== t))} />
+                  </span>
+                ))}
+              </div>
+              {includeTags.length > 1 && (
+                <button
+                  onClick={() => setIncludeMode((m) => (m === "AND" ? "OR" : "AND"))}
+                  className="text-[10px] text-indigo-400 underline"
+                >
+                  当前逻辑: {includeMode}（点此切换）
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="flex gap-1">
+            <input
+              value={tagSearch}
+              onChange={(e) => setTagSearch(e.target.value)}
+              placeholder="搜中文/英文 Tag..."
+              className="flex-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs"
+            />
+            <select
+              value={tagNs}
+              onChange={(e) => setTagNs(e.target.value)}
+              className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-1 text-[11px] text-zinc-300"
+            >
+              <option value="all">全部</option>
+              <option value="wd14">WD14</option>
+              <option value="char">角色</option>
+              <option value="topic">元素</option>
+              <option value="style">画风</option>
+              <option value="quality">质量</option>
+              <option value="rating">尺度</option>
+              <option value="user">自定</option>
+            </select>
+          </div>
+          <div className="mt-1.5 max-h-48 space-y-1 overflow-y-auto">
+            {availableTags.map((t) => (
+              <div key={t.name} className="flex items-center justify-between rounded bg-zinc-900/60 px-2 py-1 text-[11px]">
+                <span className="truncate text-zinc-300" title={t.name}>
+                  #{t.zh_name || t.name} <span className="text-zinc-500">({t.count})</span>
+                </span>
+                <div className="flex shrink-0 gap-1">
+                  <button
+                    onClick={() => {
+                      setIncludeTags((p) => [...new Set([...p, t.name])]);
+                      setPage(1);
+                    }}
+                    className="rounded bg-emerald-600/30 px-1.5 text-emerald-200 hover:bg-emerald-600"
+                    title="包含此 Tag"
+                  >
+                    +
+                  </button>
+                  <button
+                    onClick={() => {
+                      setExcludeTags((p) => [...new Set([...p, t.name])]);
+                      setPage(1);
+                    }}
+                    className="rounded bg-rose-600/30 px-1.5 text-rose-200 hover:bg-rose-600"
+                    title="排除此 Tag (NOT)"
+                  >
+                    -
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Virtualized Gallery Area */}
+      <div className="flex flex-1 flex-col overflow-hidden bg-zinc-950/50">
+        {/* Top Action & Sort Toolbar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/80 px-4 py-2 text-xs">
+          <div className="flex items-center gap-3">
+            <span className="font-medium text-zinc-200">
+              命中 <strong className="text-indigo-300">{total.toLocaleString()}</strong> 张 ({formatBytes(totalBytes)})
+            </span>
+            <button
+              onClick={() => setSelected(new Set(items.map((x) => x.id)))}
+              className="rounded bg-zinc-800 px-2 py-1 text-zinc-300 hover:bg-zinc-700"
+            >
+              全选本页
+            </button>
+            {selected.size > 0 && (
+              <>
+                <span className="text-indigo-300">已选 {selected.size} 张</span>
+                <button
+                  onClick={() => batchStatus("keep")}
+                  className="flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-500"
+                >
+                  <Check className="h-3.5 w-3.5" /> 保留 (K)
+                </button>
+                <button
+                  onClick={() => batchStatus("trash")}
+                  className="flex items-center gap-1 rounded bg-rose-600 px-2.5 py-1 font-medium text-white hover:bg-rose-500"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> 待删 (D)
+                </button>
+                <button
+                  onClick={() => batchStatus("unreviewed")}
+                  className="flex items-center gap-1 rounded bg-zinc-700 px-2 py-1 text-zinc-200 hover:bg-zinc-600"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> 重置
+                </button>
+                <div className="flex items-center gap-1">
+                  <input
+                    value={batchTagInput}
+                    onChange={(e) => setBatchTagInput(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && batchAddTag()}
+                    placeholder="批量打Tag..."
+                    className="w-28 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs"
+                  />
+                  <button onClick={batchAddTag} className="rounded bg-indigo-600 px-2 py-1 text-white hover:bg-indigo-500">
+                    <Tag className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <select
+              value={sortBy}
+              onChange={(e) => {
+                setSortBy(e.target.value);
+                setPage(1);
+              }}
+              className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200"
+            >
+              {semanticQuery.trim() && <option value="score">语义相关度</option>}
+              <option value="waste_score">空间浪费分（大而水优先）</option>
+              <option value="aesthetic_score">美观度（好看优先）</option>
+              <option value="info_score">信息量分</option>
+              <option value="file_size">文件体积</option>
+              <option value="dup_count">重复出现次数</option>
+              <option value="nsfw_score">NSFW 指数</option>
+              <option value="id">扫描顺序</option>
+            </select>
+            <button
+              onClick={() => setSortDir((d) => (d === "desc" ? "asc" : "desc"))}
+              className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-zinc-300 hover:bg-zinc-800"
+            >
+              {sortDir === "desc" ? "降序 ↓" : "升序 ↑"}
+            </button>
+          </div>
+        </div>
+
+        {error && <div className="bg-rose-500/15 px-4 py-2 text-xs text-rose-300">{error}</div>}
+
+        {/* Virtualized Grid Container */}
+        <div ref={scrollParentRef} className="flex-1 overflow-y-auto p-3">
+          {loading && items.length === 0 ? (
+            <div className="py-20 text-center text-sm text-zinc-500">正在加载图片...</div>
+          ) : items.length === 0 ? (
+            <div className="py-20 text-center text-sm text-zinc-500">当前筛选条件下没有匹配的图片</div>
+          ) : (
+            <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative", width: "100%" }}>
+              {rowVirtualizer.getVirtualItems().map((vRow) => {
+                const rowItems = rows[vRow.index] || [];
+                return (
+                  <div
+                    key={vRow.key}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      transform: `translateY(${vRow.start}px)`,
+                      display: "grid",
+                      gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+                      gap: "12px",
+                    }}
+                  >
+                    {rowItems.map((img, cIdx) => {
+                      const flatIdx = vRow.index * cols + cIdx;
+                      const isSel = selected.has(img.id);
+                      const nsfwBlur = privacyMode && isNsfwRating(img.nsfw_rating);
+                      const statusMeta = STATUS_LABELS[img.user_status] || STATUS_LABELS.unreviewed;
+                      const ratingMeta = NSFW_RATING_LABELS[img.nsfw_rating];
+
+                      return (
+                        <div
+                          key={img.id}
+                          onClick={(e) => handleCardClick(e, flatIdx, img.id)}
+                          onDoubleClick={() => setLightboxIdx(flatIdx)}
+                          className={`group relative flex h-60 cursor-pointer flex-col overflow-hidden rounded-xl border bg-zinc-900 transition ${
+                            isSel
+                              ? "border-indigo-400 ring-2 ring-indigo-500/50"
+                              : img.user_status === "keep"
+                              ? "border-emerald-500/40"
+                              : img.user_status === "trash"
+                              ? "border-rose-500/40 opacity-65"
+                              : "border-zinc-800 hover:border-zinc-600"
+                          }`}
+                        >
+                          {/* Image Thumb */}
+                          <div className="relative flex-1 overflow-hidden bg-zinc-950">
+                            <img
+                              src={thumbUrl(img.id)}
+                              alt={img.filename}
+                              loading="lazy"
+                              className={`h-full w-full object-cover transition duration-200 ${
+                                nsfwBlur ? "scale-110 blur-2xl brightness-50" : "group-hover:scale-105"
+                              }`}
+                            />
+                            {nsfwBlur && (
+                              <div className="absolute inset-0 flex flex-col items-center justify-center text-xs text-rose-200/90">
+                                <EyeOff className="h-5 w-5" />
+                                <span className="mt-1 font-medium">{ratingMeta?.label || "NSFW"}</span>
+                              </div>
+                            )}
+
+                            {/* Top Badges */}
+                            <div className="absolute left-1.5 top-1.5 flex flex-wrap gap-1">
+                              {img.user_status !== "unreviewed" && (
+                                <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${statusMeta.color}`}>
+                                  {statusMeta.label}
+                                </span>
+                              )}
+                              {isNsfwRating(img.nsfw_rating) && (
+                                <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${ratingMeta?.color}`}>
+                                  {ratingMeta?.label}
+                                </span>
+                              )}
+                              {img.dup_count > 1 && (
+                                <span className="rounded bg-amber-600/85 px-1.5 py-0.5 text-[10px] text-white">
+                                  ×{img.dup_count}
+                                </span>
+                              )}
+                            </div>
+
+                            {/* Quick Preview Trigger */}
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setLightboxIdx(flatIdx);
+                              }}
+                              className="absolute right-1.5 top-1.5 rounded bg-black/70 px-2 py-0.5 text-[10px] text-zinc-200 opacity-0 transition hover:bg-indigo-600 group-hover:opacity-100"
+                            >
+                              详情
+                            </button>
+                          </div>
+
+                          {/* Card Footer Metrics */}
+                          <div className="space-y-1 border-t border-zinc-800/80 bg-zinc-900/95 p-2 text-[10px]">
+                            <div className="flex items-center justify-between text-zinc-300">
+                              <span className="truncate font-medium">
+                                {CATEGORY_LABELS[img.primary_category] || img.primary_category}
+                              </span>
+                              <span className="shrink-0 font-mono text-zinc-400">{formatBytes(img.file_size)}</span>
+                            </div>
+                            <div className="flex items-center justify-between text-zinc-400">
+                              <span>信息 <b className="text-sky-300">{img.info_score.toFixed(0)}</b></span>
+                              <span>美观 <b className="text-violet-300">{img.aesthetic_score.toFixed(0)}</b></span>
+                              <span>浪费 <b className={img.waste_score >= 4 ? "text-rose-400" : "text-zinc-400"}>{img.waste_score.toFixed(1)}</b></span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Pagination Footer */}
+        <div className="flex items-center justify-between border-t border-zinc-800 bg-zinc-900/70 px-4 py-2 text-xs text-zinc-400">
+          <span>快捷键: 单击多选 · Shift 区间选 · 双击看详情 · K 保留 · D 待删 · Ctrl+A 全选</span>
+          <div className="flex items-center gap-2">
+            <button
+              disabled={page <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="flex items-center gap-1 rounded bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" /> 上一页
+            </button>
+            <span className="font-mono text-zinc-200">
+              {page} / {totalPages}
+            </span>
+            <button
+              disabled={page >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="flex items-center gap-1 rounded bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+            >
+              下一页 <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Lightbox Inspector */}
+      <LightboxModal
+        imageId={lightboxIdx !== null && items[lightboxIdx] ? items[lightboxIdx].id : null}
+        onClose={() => setLightboxIdx(null)}
+        onPrev={lightboxIdx !== null && lightboxIdx > 0 ? () => setLightboxIdx(lightboxIdx - 1) : undefined}
+        onNext={lightboxIdx !== null && lightboxIdx < items.length - 1 ? () => setLightboxIdx(lightboxIdx + 1) : undefined}
+        onStatusChanged={(id, status) =>
+          setItems((prev) => prev.map((it) => (it.id === id ? { ...it, user_status: status } : it)))
+        }
+      />
+    </div>
+  );
+};

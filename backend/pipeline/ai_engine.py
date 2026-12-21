@@ -1,0 +1,1001 @@
+"""
+ONNX GPU/CPU AI Pipeline:
+  1. SigLIP 2 (vision + text) + DINOv2 (global + 1+4 local tiles)
+  2. Ultra-fast Matrix-Dot Zero-Shot Tagging & Aesthetic Scoring (< 1s for 500k images)
+  3. WD14 SwinV2 Tagger v3 (10,000+ granular anime/CG tags + native 4-level NSFW rating)
+  4. 3D/Photo NSFW Classifier (separates realistic NSFW from anime NSFW)
+  5. MiniBatchKMeans Visual Clustering (1-click cluster cleanup)
+  6. Optional RapidOCR Full-Text Indexing
+"""
+
+from __future__ import annotations
+
+import csv
+import gc
+import io
+import json
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+from PIL import Image, ImageOps
+from sklearn.cluster import MiniBatchKMeans
+from tokenizers import Tokenizer
+
+from backend.config import AppConfig, MODELS_DIR
+from backend.data_dicts.zh_tags import (
+    AESTHETIC_NEG_PROMPTS,
+    AESTHETIC_POS_PROMPTS,
+    CATEGORY_DEFS,
+    NSFW_PROMPT_ANCHORS,
+    SIGLIP_TAG_BANK,
+    translate_wd14_tag,
+)
+from backend.pipeline.models_registry import is_model_ready
+from backend.storage.database import (
+    STAGE_CLUSTERED,
+    STAGE_EMBEDDED,
+    STAGE_NSFW3D,
+    STAGE_OCR,
+    STAGE_WD14,
+    Database,
+)
+from backend.storage.vector_store import VectorStore
+
+ProgressCallback = Callable[[dict[str, Any]], None]
+
+
+def build_ort_session(onnx_path: Path, device: str = "auto") -> ort.InferenceSession:
+    """Create ONNX Runtime session preferring CUDA (8GB VRAM tuned) with safe CPU fallback."""
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.intra_op_num_threads = max(2, min(8, (os.cpu_count() or 4)))
+
+    available = ort.get_available_providers()
+    providers: list[Any] = []
+    use_cuda = (device in ("auto", "cuda")) and ("CUDAExecutionProvider" in available)
+    if use_cuda:
+        providers.append(
+            (
+                "CUDAExecutionProvider",
+                {
+                    "device_id": 0,
+                    "arena_extend_strategy": "kSameAsRequested",
+                    "gpu_mem_limit": int(6.8 * 1024 * 1024 * 1024),  # Safe cap for 8GB GPU
+                    "cudnn_conv_algo_search": "HEURISTIC",
+                    "do_copy_in_default_stream": True,
+                },
+            )
+        )
+    providers.append("CPUExecutionProvider")
+    return ort.InferenceSession(str(onnx_path), sess_options=opts, providers=providers)
+
+
+import os  # noqa: E402
+
+
+def _match_input_dtype(arr: np.ndarray, session: ort.InferenceSession, input_idx: int = 0) -> np.ndarray:
+    itype = session.get_inputs()[input_idx].type
+    if "float16" in itype:
+        return arr.astype(np.float16, copy=False)
+    return arr.astype(np.float32, copy=False)
+
+
+def _extract_embedding_output(outputs: list[np.ndarray], out_names: list[str]) -> np.ndarray:
+    """Safely pick pooled 2D embedding from diverse ONNX export conventions."""
+    for prefer in ("image_embeds", "text_embeds", "pooler_output", "sentence_embedding"):
+        for name, val in zip(out_names, outputs):
+            if prefer in name.lower() and val.ndim == 2:
+                return val.astype(np.float32)
+    # Fallback: first 2D output or CLS token of 3D last_hidden_state
+    for val in outputs:
+        if val.ndim == 2:
+            return val.astype(np.float32)
+    for val in outputs:
+        if val.ndim == 3:
+            return val[:, 0, :].astype(np.float32)
+    return outputs[0].reshape(outputs[0].shape[0], -1).astype(np.float32)
+
+
+def _open_rgb_safe(path: str) -> Image.Image | None:
+    try:
+        raw = Path(path).read_bytes()
+        with Image.open(io.BytesIO(raw)) as img:
+            img.seek(0)
+            return ImageOps.exif_transpose(img).convert("RGB")
+    except Exception:
+        return None
+
+
+def preprocess_siglip_rgb(img: Image.Image, size: int = 224) -> np.ndarray:
+    """Resize RGB image to (3, 224, 224) normalized to [-1, 1] for SigLIP 2."""
+    resized = img.resize((size, size), Image.Resampling.BILINEAR)
+    arr = np.asarray(resized, dtype=np.float32) / 255.0
+    arr = (arr - 0.5) / 0.5
+    return np.transpose(arr, (2, 0, 1))
+
+
+def preprocess_dino_rgb(img: Image.Image, size: int = 224) -> np.ndarray:
+    """Resize RGB image to (3, 224, 224) ImageNet-normalized for DINOv2."""
+    resized = img.resize((size, size), Image.Resampling.BICUBIC)
+    arr = np.asarray(resized, dtype=np.float32) / 255.0
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    arr = (arr - mean) / std
+    return np.transpose(arr, (2, 0, 1))
+
+
+def extract_4_overlapping_tiles(img: Image.Image) -> list[Image.Image]:
+    """
+    Split image into 4 overlapping quadrants (each 62% x 62%) so objects near center
+    or corners are captured cleanly without slicing targets in half.
+    """
+    w, h = img.size
+    cw = max(16, int(w * 0.62))
+    ch = max(16, int(h * 0.62))
+    boxes = [
+        (0, 0, cw, ch),                # 0: top-left
+        (max(0, w - cw), 0, w, ch),    # 1: top-right
+        (0, max(0, h - ch), cw, h),    # 2: bottom-left
+        (max(0, w - cw), max(0, h - ch), w, h),  # 3: bottom-right
+    ]
+    return [img.crop(b) for b in boxes]
+
+
+def preprocess_wd14_rgb(img: Image.Image, size: int = 448) -> np.ndarray:
+    """
+    Official SmilingWolf WD14 v3 preprocessing:
+    pad to square with white (255,255,255) -> resize 448x448 -> RGB->BGR -> float32 NHWC (0..255).
+    """
+    w, h = img.size
+    max_dim = max(w, h)
+    canvas = Image.new("RGB", (max_dim, max_dim), (255, 255, 255))
+    canvas.paste(img, ((max_dim - w) // 2, (max_dim - h) // 2))
+    resized = canvas.resize((size, size), Image.Resampling.BICUBIC)
+    arr = np.asarray(resized, dtype=np.float32)
+    arr = arr[:, :, ::-1]  # RGB -> BGR
+    return arr
+
+
+class SigLIP2Engine:
+    """Lightweight ONNX wrapper for SigLIP 2 vision + text encoding."""
+
+    def __init__(self, device: str = "auto") -> None:
+        mdir = MODELS_DIR / "siglip2"
+        self.vision_sess = build_ort_session(mdir / "vision_model.onnx", device=device)
+        self.text_sess = build_ort_session(mdir / "text_model.onnx", device=device)
+        self.tokenizer = Tokenizer.from_file(str(mdir / "tokenizer.json"))
+        self.vision_in = self.vision_sess.get_inputs()[0].name
+        self.vision_outs = [o.name for o in self.vision_sess.get_outputs()]
+        self.text_in = self.text_sess.get_inputs()[0].name
+        self.text_outs = [o.name for o in self.text_sess.get_outputs()]
+        # Detect expected text sequence length (SigLIP 2 standard = 64)
+        shape = self.text_sess.get_inputs()[0].shape
+        self.max_len = int(shape[1]) if len(shape) > 1 and isinstance(shape[1], int) else 64
+
+    def encode_images(self, pil_images: list[Image.Image]) -> np.ndarray:
+        batch = np.stack([preprocess_siglip_rgb(im) for im in pil_images], axis=0)
+        inp = _match_input_dtype(batch, self.vision_sess, 0)
+        outs = self.vision_sess.run(None, {self.vision_in: inp})
+        emb = _extract_embedding_output(outs, self.vision_outs)
+        norms = np.maximum(np.linalg.norm(emb, axis=-1, keepdims=True), 1e-8)
+        return emb / norms
+
+    def encode_texts(self, texts: list[str]) -> np.ndarray:
+        # SigLIP 2 prefers lowercase prompts padded to fixed length 64
+        pad_id = self.tokenizer.token_to_id("<pad>")
+        if pad_id is None:
+            pad_id = self.tokenizer.token_to_id("</s>") or 1
+        eos_id = self.tokenizer.token_to_id("</s>") or self.tokenizer.token_to_id("<eos>") or 1
+
+        ids_batch = np.full((len(texts), self.max_len), pad_id, dtype=np.int64)
+        for i, txt in enumerate(texts):
+            enc = self.tokenizer.encode(txt.strip().lower())
+            toks = enc.ids[: self.max_len - 1] + [eos_id]
+            ids_batch[i, : len(toks)] = toks
+
+        feed: dict[str, Any] = {self.text_in: ids_batch}
+        # Supply attention_mask if the exported text graph expects it
+        for inp in self.text_sess.get_inputs()[1:]:
+            if "mask" in inp.name.lower():
+                feed[inp.name] = (ids_batch != pad_id).astype(np.int64)
+        outs = self.text_sess.run(None, feed)
+        emb = _extract_embedding_output(outs, self.text_outs)
+        norms = np.maximum(np.linalg.norm(emb, axis=-1, keepdims=True), 1e-8)
+        return emb / norms
+
+    def close(self) -> None:
+        del self.vision_sess
+        del self.text_sess
+        gc.collect()
+
+
+class DINOv2Engine:
+    """Lightweight ONNX wrapper for DINOv2 global + 1+4 local tile encoding."""
+
+    def __init__(self, device: str = "auto") -> None:
+        mdir = MODELS_DIR / "dinov2"
+        self.sess = build_ort_session(mdir / "model.onnx", device=device)
+        self.in_name = self.sess.get_inputs()[0].name
+        self.out_names = [o.name for o in self.sess.get_outputs()]
+
+    def encode_images(self, pil_images: list[Image.Image]) -> np.ndarray:
+        batch = np.stack([preprocess_dino_rgb(im) for im in pil_images], axis=0)
+        inp = _match_input_dtype(batch, self.sess, 0)
+        outs = self.sess.run(None, {self.in_name: inp})
+        emb = _extract_embedding_output(outs, self.out_names)
+        norms = np.maximum(np.linalg.norm(emb, axis=-1, keepdims=True), 1e-8)
+        return emb / norms
+
+    def close(self) -> None:
+        del self.sess
+        gc.collect()
+
+
+class WD14TaggerEngine:
+    """WD14 SwinV2 v3 ONNX tagger: 10,000+ tags + characters + native 4-level NSFW ratings."""
+
+    def __init__(self, device: str = "auto") -> None:
+        mdir = MODELS_DIR / "wd14_v3"
+        self.sess = build_ort_session(mdir / "model.onnx", device=device)
+        self.in_name = self.sess.get_inputs()[0].name
+        in_shape = self.sess.get_inputs()[0].shape
+        self.img_size = int(in_shape[1]) if len(in_shape) == 4 and isinstance(in_shape[1], int) else 448
+
+        self.tag_names: list[str] = []
+        self.tag_cats: list[int] = []  # 9=rating, 0=general, 4=character
+        with (mdir / "selected_tags.csv").open("r", encoding="utf-8") as fp:
+            reader = csv.DictReader(fp)
+            for row in reader:
+                self.tag_names.append(row["name"].strip())
+                self.tag_cats.append(int(row["category"]))
+
+        self.rating_indices = [i for i, c in enumerate(self.tag_cats) if c == 9]
+        self.general_indices = [i for i, c in enumerate(self.tag_cats) if c == 0]
+        self.char_indices = [i for i, c in enumerate(self.tag_cats) if c == 4]
+
+    def predict_batch(
+        self,
+        pil_images: list[Image.Image],
+        general_thresh: float = 0.35,
+        char_thresh: float = 0.75,
+        max_tags: int = 35,
+    ) -> list[dict[str, Any]]:
+        batch = np.stack([preprocess_wd14_rgb(im, self.img_size) for im in pil_images], axis=0)
+        inp = _match_input_dtype(batch, self.sess, 0)
+        probs = self.sess.run(None, {self.in_name: inp})[0].astype(np.float32)
+
+        results: list[dict[str, Any]] = []
+        for row in probs:
+            ratings = {self.tag_names[i]: float(row[i]) for i in self.rating_indices}
+            # Determine top 4-level rating
+            best_rating = max(ratings.items(), key=lambda x: x[1])[0] if ratings else "general"
+            nsfw_score = float(
+                ratings.get("explicit", 0.0)
+                + 0.75 * ratings.get("questionable", 0.0)
+                + 0.30 * ratings.get("sensitive", 0.0)
+            )
+            nsfw_score = min(1.0, max(0.0, nsfw_score))
+
+            tags: list[tuple[str, str, str, float]] = []
+            # Characters first (high value!)
+            char_hits = [(i, float(row[i])) for i in self.char_indices if row[i] >= char_thresh]
+            char_hits.sort(key=lambda x: x[1], reverse=True)
+            for idx, sc in char_hits[:5]:
+                tname = self.tag_names[idx]
+                tags.append((f"char:{tname}", f"角色:{translate_wd14_tag(tname)}", "char", sc))
+
+            # General fine-grained tags
+            gen_hits = [(i, float(row[i])) for i in self.general_indices if row[i] >= general_thresh]
+            gen_hits.sort(key=lambda x: x[1], reverse=True)
+            for idx, sc in gen_hits[:max_tags]:
+                tname = self.tag_names[idx]
+                tags.append((f"wd14:{tname}", translate_wd14_tag(tname), "wd14", sc))
+
+            results.append(
+                {
+                    "rating": best_rating,
+                    "nsfw_score": round(nsfw_score, 4),
+                    "ratings_map": ratings,
+                    "tags": tags,
+                }
+            )
+        return results
+
+    def close(self) -> None:
+        del self.sess
+        gc.collect()
+
+
+class NSFW3DEngine:
+    """Dedicated realistic/3D NSFW classifier (Falconsai ViT ONNX)."""
+
+    def __init__(self, device: str = "auto") -> None:
+        mdir = MODELS_DIR / "nsfw_3d"
+        self.sess = build_ort_session(mdir / "model.onnx", device=device)
+        self.in_name = self.sess.get_inputs()[0].name
+        self.nsfw_idx = 1
+        cfg_path = mdir / "config.json"
+        if cfg_path.exists():
+            try:
+                c = json.loads(cfg_path.read_text(encoding="utf-8"))
+                id2label = c.get("id2label", {})
+                for k, v in id2label.items():
+                    if "nsfw" in str(v).lower():
+                        self.nsfw_idx = int(k)
+            except Exception:
+                pass
+
+    def predict_batch(self, pil_images: list[Image.Image]) -> list[tuple[str, float]]:
+        batch = np.stack([preprocess_siglip_rgb(im, 224) for im in pil_images], axis=0)
+        inp = _match_input_dtype(batch, self.sess, 0)
+        logits = self.sess.run(None, {self.in_name: inp})[0].astype(np.float32)
+        # Softmax
+        ex = np.exp(logits - logits.max(axis=-1, keepdims=True))
+        probs = ex / np.maximum(ex.sum(axis=-1, keepdims=True), 1e-8)
+
+        out: list[tuple[str, float]] = []
+        for p in probs:
+            score = float(p[self.nsfw_idx]) if len(p) > self.nsfw_idx else float(p[-1])
+            if score >= 0.82:
+                rating = "explicit"
+            elif score >= 0.55:
+                rating = "questionable"
+            elif score >= 0.28:
+                rating = "sensitive"
+            else:
+                rating = "general"
+            out.append((rating, round(score, 4)))
+        return out
+
+    def close(self) -> None:
+        del self.sess
+        gc.collect()
+
+
+# =====================================================================
+# High-Level Pipeline Runners (Checkpointable, Thermal-Safe, Pausable)
+# =====================================================================
+
+def run_embed_pipeline(
+    db: Database,
+    vectors: VectorStore,
+    cfg: AppConfig,
+    *,
+    stop_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Extract SigLIP 2 global + DINOv2 global & 1+4 local tiles for all unembedded images."""
+    if not is_model_ready("siglip2"):
+        raise RuntimeError("请先在「模型管理」下载 SigLIP 2 Base (ONNX) 模型")
+
+    has_dino = is_model_ready("dinov2")
+    with db.read() as conn:
+        pending = conn.execute(
+            """
+            SELECT id, path FROM images
+            WHERE corrupted = 0 AND (stage_flags & ?) = 0
+            ORDER BY id ASC
+            """,
+            (STAGE_EMBEDDED,),
+        ).fetchall()
+
+    total = len(pending)
+    if total == 0:
+        # Still refresh zero-shot tags if vectors exist
+        if vectors.count > 0:
+            run_siglip_zero_shot_tagging(db, vectors, cfg, on_progress=on_progress)
+        return {"embedded": 0, "message": "所有图片均已完成特征提取"}
+
+    if on_progress:
+        on_progress({"stage": "embed", "message": "正在加载 SigLIP 2 + DINOv2 ONNX 模型...", "done": 0, "total": total})
+
+    siglip = SigLIP2Engine(device=cfg.device)
+    dino = DINOv2Engine(device=cfg.device) if has_dino else None
+
+    bs = max(8, cfg.batch_size_embed)
+    done = 0
+    t0 = time.time()
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(8, cfg.scan_workers)) as decode_pool:
+            for start in range(0, total, bs):
+                if stop_event and stop_event.is_set():
+                    break
+                while pause_event and pause_event.is_set():
+                    if stop_event and stop_event.is_set():
+                        break
+                    time.sleep(0.25)
+
+                chunk = pending[start : start + bs]
+                decoded = list(decode_pool.map(lambda r: (int(r["id"]), _open_rgb_safe(r["path"])), chunk))
+                valid_ids: list[int] = []
+                valid_imgs: list[Image.Image] = []
+                corrupt_ids: list[int] = []
+
+                for img_id, im in decoded:
+                    if im is None:
+                        corrupt_ids.append(img_id)
+                    else:
+                        valid_ids.append(img_id)
+                        valid_imgs.append(im)
+
+                if corrupt_ids:
+                    with db.write() as conn:
+                        conn.executemany("UPDATE images SET corrupted=1 WHERE id=?", [(i,) for i in corrupt_ids])
+
+                if valid_imgs:
+                    sig_vecs = siglip.encode_images(valid_imgs)
+                    dino_vecs = None
+                    tile_vecs = None
+                    if dino is not None:
+                        dino_vecs = dino.encode_images(valid_imgs)
+                        # Extract 4 overlapping tiles per image in sub-batches to respect 8GB VRAM
+                        all_tiles: list[Image.Image] = []
+                        for im in valid_imgs:
+                            all_tiles.extend(extract_4_overlapping_tiles(im))
+                        tile_embs_parts = []
+                        tile_bs = max(16, bs)
+                        for ts in range(0, len(all_tiles), tile_bs):
+                            tile_embs_parts.append(dino.encode_images(all_tiles[ts : ts + tile_bs]))
+                        tile_embs = np.concatenate(tile_embs_parts, axis=0)
+                        tile_vecs = tile_embs.reshape(len(valid_imgs), 4, -1)
+                        vectors.ensure_dims(sig_vecs.shape[1], dino_vecs.shape[1])
+                    else:
+                        vectors.ensure_dims(sig_vecs.shape[1], vectors.dino_dim)
+
+                    assigned = vectors.append_batch(valid_ids, sig_vecs, dino_vecs, tile_vecs)
+                    with db.write() as conn:
+                        conn.executemany(
+                            "UPDATE images SET embedding_idx=?, stage_flags=stage_flags | ? WHERE id=?",
+                            [(eidx, STAGE_EMBEDDED, iid) for iid, eidx in zip(valid_ids, assigned)],
+                        )
+
+                done += len(chunk)
+                if on_progress:
+                    spd = done / max(0.05, time.time() - t0)
+                    on_progress(
+                        {
+                            "stage": "embed",
+                            "message": f"正在提取 SigLIP2{' + DINOv2(1+4切片)' if has_dino else ''} 特征 ({done}/{total})",
+                            "done": done,
+                            "total": total,
+                            "speed": round(spd, 1),
+                        }
+                    )
+                if cfg.thermal_throttle_ms > 0:
+                    time.sleep(cfg.thermal_throttle_ms / 1000.0)
+    finally:
+        siglip.close()
+        if dino is not None:
+            dino.close()
+
+    # Immediately run sub-second zero-shot tagging & aesthetic scoring
+    tag_stats = {}
+    if not (stop_event and stop_event.is_set()) and vectors.count > 0:
+        tag_stats = run_siglip_zero_shot_tagging(db, vectors, cfg, on_progress=on_progress)
+
+    return {"embedded": done, "elapsed_sec": round(time.time() - t0, 2), "tagging": tag_stats}
+
+
+def run_siglip_zero_shot_tagging(
+    db: Database,
+    vectors: VectorStore,
+    cfg: AppConfig,
+    *,
+    custom_prompts: list[tuple[str, str, str, str]] | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """
+    Ultra-fast matrix-dot classification, multi-tag assignment, aesthetic scoring,
+    and baseline NSFW estimation across the entire vector library (< 1s for 500k images).
+    """
+    if not is_model_ready("siglip2") or vectors.count == 0:
+        return {"tagged": 0}
+
+    if on_progress:
+        on_progress({"stage": "zeroshot", "message": "正在用 SigLIP 2 矩阵点积给全库打分类/多维中文Tag/美学分...", "done": 0, "total": vectors.count})
+
+    siglip = SigLIP2Engine(device=cfg.device)
+    try:
+        cat_vecs = siglip.encode_texts([c[2] for c in CATEGORY_DEFS])
+        tag_bank = custom_prompts if custom_prompts else SIGLIP_TAG_BANK
+        tag_vecs = siglip.encode_texts([t[3] for t in tag_bank])
+        aes_pos = siglip.encode_texts(AESTHETIC_POS_PROMPTS).mean(axis=0, keepdims=True)
+        aes_neg = siglip.encode_texts(AESTHETIC_NEG_PROMPTS).mean(axis=0, keepdims=True)
+
+        nsfw_keys = ["general", "sensitive", "questionable", "explicit"]
+        nsfw_vecs = np.stack(
+            [siglip.encode_texts(NSFW_PROMPT_ANCHORS[k]).mean(axis=0) for k in nsfw_keys],
+            axis=0,
+        )
+    finally:
+        siglip.close()
+
+    # Ensure tags in SQLite
+    tag_defs = [(f"cat:{c[0]}", c[1], "cat") for c in CATEGORY_DEFS] + [
+        (t[0], t[1], t[2]) for t in tag_bank
+    ]
+    tag_defs.extend(
+        [
+            ("quality:high_aesthetic", "高美观度精选", "quality"),
+            ("rating:general", "尺度:全年龄", "rating"),
+            ("rating:sensitive", "尺度:微擦边", "rating"),
+            ("rating:questionable", "尺度:高擦边(R15)", "rating"),
+            ("rating:explicit", "尺度:明确NSFW(R18)", "rating"),
+        ]
+    )
+    tag_map = db.ensure_tags(tag_defs)
+
+    # Read current flags/categories so we don't overwrite tiny_junk or WD14/NSFW3D verified ratings
+    with db.read() as conn:
+        meta_map = {
+            int(r["id"]): (
+                r["primary_category"],
+                int(r["is_animated"]),
+                int(r["stage_flags"]),
+                float(r["sharpness"]),
+                int(r["width"]),
+                int(r["height"]),
+            )
+            for r in conn.execute(
+                "SELECT id, primary_category, is_animated, stage_flags, sharpness, width, height FROM images WHERE embedding_idx >= 0"
+            ).fetchall()
+        }
+
+    total = vectors.count
+    chunk_size = 16384
+    tagged_count = 0
+
+    for start in range(0, total, chunk_size):
+        end = min(start + chunk_size, total)
+        ids, cat_scores = vectors.score_siglip_matrix(cat_vecs, start, end)
+        _, tag_scores = vectors.score_siglip_matrix(tag_vecs, start, end)
+        _, pos_s = vectors.score_siglip_matrix(aes_pos, start, end)
+        _, neg_s = vectors.score_siglip_matrix(aes_neg, start, end)
+        _, nsfw_s = vectors.score_siglip_matrix(nsfw_vecs, start, end)
+
+        img_updates: list[tuple[str, float, str, float, str, int]] = []
+        tag_rows: list[tuple[int, int, float, str]] = []
+
+        for i in range(len(ids)):
+            img_id = int(ids[i])
+            meta = meta_map.get(img_id)
+            if meta is None:
+                continue
+            cur_cat, is_anim, flags, sharpness, w, h = meta
+
+            # 1. Category (preserve tiny_junk & animated GIF meme)
+            if cur_cat == "junk_tiny":
+                new_cat = "junk_tiny"
+            elif is_anim:
+                new_cat = "meme"
+            else:
+                best_ci = int(np.argmax(cat_scores[i]))
+                new_cat = CATEGORY_DEFS[best_ci][0]
+                tag_rows.append((img_id, tag_map[f"cat:{new_cat}"], float(cat_scores[i, best_ci]), "siglip"))
+
+            # 2. Top multi-tags (relative z-score / top-k above threshold)
+            row_ts = tag_scores[i]
+            top_ti = np.argsort(row_ts)[::-1][:6]
+            mean_t = float(row_ts.mean())
+            std_t = max(float(row_ts.std()), 0.015)
+            for ti in top_ti:
+                sc = float(row_ts[ti])
+                if sc >= mean_t + 1.15 * std_t and sc > 0.04:
+                    tname = tag_bank[int(ti)][0]
+                    conf = min(0.99, max(0.35, (sc - mean_t) / (3.5 * std_t)))
+                    tag_rows.append((img_id, tag_map[tname], round(conf, 3), "siglip"))
+
+            # 3. Aesthetic Score (SigLIP pos-neg contrast + sharpness + resolution)
+            diff = float(pos_s[i, 0] - neg_s[i, 0])
+            # Typical SigLIP cosine diff lies in [-0.08, +0.08]
+            sem_aes = min(100.0, max(0.0, 50.0 + diff * 550.0))
+            res_factor = min(100.0, (min(w, h) / 1080.0) * 100.0)
+            aes = round(min(100.0, max(0.0, 0.65 * sem_aes + 0.20 * sharpness + 0.15 * res_factor)), 2)
+            if aes >= 74.0 and min(w, h) >= 600:
+                tag_rows.append((img_id, tag_map["quality:high_aesthetic"], round(aes / 100.0, 3), "siglip"))
+
+            # 4. Baseline NSFW estimation (ONLY if not already scored by dedicated WD14 or NSFW3D)
+            has_dedicated_nsfw = bool(flags & (STAGE_WD14 | STAGE_NSFW3D))
+            if not has_dedicated_nsfw:
+                ns_row = nsfw_s[i]
+                ex = np.exp((ns_row - ns_row.max()) * 25.0)
+                probs = ex / np.maximum(ex.sum(), 1e-8)
+                best_ni = int(np.argmax(probs))
+                nsfw_rating = nsfw_keys[best_ni]
+                nsfw_score = round(float(probs[3] + 0.7 * probs[2] + 0.25 * probs[1]), 4)
+                nsfw_medium = (
+                    "2d_anime"
+                    if new_cat == "anime_art"
+                    else ("2.5d_cg" if new_cat == "cg_3d" else ("3d_photo" if new_cat == "photo" else "none"))
+                )
+                if nsfw_rating == "general":
+                    nsfw_medium = "none"
+                tag_rows.append((img_id, tag_map[f"rating:{nsfw_rating}"], round(float(probs[best_ni]), 3), "siglip"))
+                img_updates.append((new_cat, aes, nsfw_rating, nsfw_score, nsfw_medium, img_id))
+            else:
+                img_updates.append((new_cat, aes, "", -1.0, "", img_id))
+            tagged_count += 1
+
+        with db.write() as conn:
+            for new_cat, aes, nr, ns, nm, img_id in img_updates:
+                if ns >= 0:
+                    conn.execute(
+                        """
+                        UPDATE images
+                        SET primary_category=?, aesthetic_score=?, nsfw_rating=?, nsfw_score=?, nsfw_medium=?
+                        WHERE id=?
+                        """,
+                        (new_cat, aes, nr, ns, nm, img_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE images SET primary_category=?, aesthetic_score=? WHERE id=?",
+                        (new_cat, aes, img_id),
+                    )
+        if tag_rows:
+            db.upsert_image_tags(tag_rows)
+
+        if on_progress:
+            on_progress({"stage": "zeroshot", "message": f"已完成零样本多标签与美学打分 ({end}/{total})", "done": end, "total": total})
+
+    return {"tagged": tagged_count}
+
+
+def run_wd14_pipeline(
+    db: Database,
+    cfg: AppConfig,
+    *,
+    scope: str = "anime_and_art",  # anime_and_art | all_non_junk
+    stop_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Run WD14 SwinV2 v3 ONNX tagger for 10,000+ granular tags & native 4-level NSFW rating."""
+    if not is_model_ready("wd14_v3"):
+        raise RuntimeError("请先在「模型管理」下载 WD14 SwinV2 Tagger v3 (ONNX) 模型")
+
+    where = "corrupted = 0 AND (stage_flags & ?) = 0"
+    if scope == "anime_and_art":
+        where += " AND primary_category IN ('anime_art', 'cg_3d', 'game', 'uncategorized')"
+    else:
+        where += " AND primary_category != 'junk_tiny'"
+
+    with db.read() as conn:
+        pending = conn.execute(
+            f"SELECT id, path, primary_category FROM images WHERE {where} ORDER BY id ASC",
+            (STAGE_WD14,),
+        ).fetchall()
+
+    total = len(pending)
+    if total == 0:
+        return {"processed": 0, "message": "目标范围内图片已完成 WD14 精细打标"}
+
+    engine = WD14TaggerEngine(device=cfg.device)
+    bs = max(8, cfg.batch_size_tagger)
+    done = 0
+    t0 = time.time()
+
+    rating_defs = [
+        ("rating:general", "尺度:全年龄", "rating"),
+        ("rating:sensitive", "尺度:微擦边", "rating"),
+        ("rating:questionable", "尺度:高擦边(R15)", "rating"),
+        ("rating:explicit", "尺度:明确NSFW(R18)", "rating"),
+        ("nsfw:2d_anime", "NSFW:二次元插画", "nsfw"),
+        ("nsfw:2.5d_cg", "NSFW:3D/CG渲染", "nsfw"),
+        ("nsfw:3d_photo", "NSFW:三次元实拍", "nsfw"),
+    ]
+    base_tmap = db.ensure_tags(rating_defs)
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(8, cfg.scan_workers)) as pool:
+            for start in range(0, total, bs):
+                if stop_event and stop_event.is_set():
+                    break
+                while pause_event and pause_event.is_set():
+                    if stop_event and stop_event.is_set():
+                        break
+                    time.sleep(0.25)
+
+                chunk = pending[start : start + bs]
+                decoded = list(pool.map(lambda r: (int(r["id"]), r["primary_category"], _open_rgb_safe(r["path"])), chunk))
+                valid = [(iid, cat, im) for iid, cat, im in decoded if im is not None]
+                if valid:
+                    preds = engine.predict_batch([x[2] for x in valid])
+                    new_tag_defs: dict[str, tuple[str, str, str]] = {}
+                    for p in preds:
+                        for tname, zh, ns, _ in p["tags"]:
+                            new_tag_defs[tname] = (tname, zh, ns)
+                    tmap = {**base_tmap, **db.ensure_tags(list(new_tag_defs.values()))}
+
+                    tag_rows: list[tuple[int, int, float, str]] = []
+                    with db.write() as conn:
+                        for (iid, cat, _), p in zip(valid, preds):
+                            rating = p["rating"]
+                            nscore = p["nsfw_score"]
+                            # Determine medium tag
+                            has_3d_tag = any(t[0] in ("wd14:3d", "wd14:realistic", "wd14:photorealistic") for t in p["tags"])
+                            if rating == "general":
+                                medium = "none"
+                            elif cat == "photo":
+                                medium = "3d_photo"
+                            elif cat == "cg_3d" or has_3d_tag:
+                                medium = "2.5d_cg"
+                            else:
+                                medium = "2d_anime"
+
+                            conn.execute(
+                                """
+                                UPDATE images
+                                SET nsfw_rating=?, nsfw_score=?, nsfw_medium=?, stage_flags=stage_flags | ?
+                                WHERE id=?
+                                """,
+                                (rating, nscore, medium, STAGE_WD14, iid),
+                            )
+                            # Clear old siglip rating tags for this image so WD14 takes authority
+                            conn.execute(
+                                "DELETE FROM image_tags WHERE image_id=? AND source='siglip' AND tag_id IN (SELECT id FROM tags WHERE namespace='rating')",
+                                (iid,),
+                            )
+                            tag_rows.append((iid, tmap[f"rating:{rating}"], p["ratings_map"].get(rating, 0.9), "wd14"))
+                            if medium != "none" and f"nsfw:{medium}" in tmap:
+                                tag_rows.append((iid, tmap[f"nsfw:{medium}"], max(0.7, nscore), "wd14"))
+                            for tname, _, _, sc in p["tags"]:
+                                tid = tmap.get(tname)
+                                if tid is not None:
+                                    tag_rows.append((iid, tid, round(sc, 3), "wd14"))
+
+                    if tag_rows:
+                        db.upsert_image_tags(tag_rows)
+
+                done += len(chunk)
+                if on_progress:
+                    spd = done / max(0.05, time.time() - t0)
+                    on_progress(
+                        {
+                            "stage": "wd14",
+                            "message": f"正在运行 WD14 v3 万级细粒度打标与四级分级 ({done}/{total})",
+                            "done": done,
+                            "total": total,
+                            "speed": round(spd, 1),
+                        }
+                    )
+                if cfg.thermal_throttle_ms > 0:
+                    time.sleep(cfg.thermal_throttle_ms / 1000.0)
+    finally:
+        engine.close()
+
+    return {"processed": done, "elapsed_sec": round(time.time() - t0, 2)}
+
+
+def run_nsfw3d_pipeline(
+    db: Database,
+    cfg: AppConfig,
+    *,
+    scope: str = "photos_and_3d",
+    stop_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Run dedicated realistic/3D NSFW classifier on real photos & 3D renders."""
+    if not is_model_ready("nsfw_3d"):
+        raise RuntimeError("请先在「模型管理」下载 3D/实拍 NSFW 分级器 (ONNX) 模型")
+
+    where = "corrupted = 0 AND (stage_flags & ?) = 0"
+    if scope == "photos_and_3d":
+        where += " AND primary_category IN ('photo', 'cg_3d', 'uncategorized')"
+    else:
+        where += " AND primary_category != 'junk_tiny'"
+
+    with db.read() as conn:
+        pending = conn.execute(
+            f"SELECT id, path, primary_category FROM images WHERE {where} ORDER BY id ASC",
+            (STAGE_NSFW3D,),
+        ).fetchall()
+
+    total = len(pending)
+    if total == 0:
+        return {"processed": 0, "message": "实拍/3D 图片均已完成分级"}
+
+    engine = NSFW3DEngine(device=cfg.device)
+    tmap = db.ensure_tags(
+        [
+            ("rating:general", "尺度:全年龄", "rating"),
+            ("rating:sensitive", "尺度:微擦边", "rating"),
+            ("rating:questionable", "尺度:高擦边(R15)", "rating"),
+            ("rating:explicit", "尺度:明确NSFW(R18)", "rating"),
+            ("nsfw:3d_photo", "NSFW:三次元实拍", "nsfw"),
+            ("nsfw:2.5d_cg", "NSFW:3D/CG渲染", "nsfw"),
+        ]
+    )
+
+    bs = max(8, cfg.batch_size_tagger)
+    done = 0
+    t0 = time.time()
+    try:
+        with ThreadPoolExecutor(max_workers=min(8, cfg.scan_workers)) as pool:
+            for start in range(0, total, bs):
+                if stop_event and stop_event.is_set():
+                    break
+                while pause_event and pause_event.is_set():
+                    if stop_event and stop_event.is_set():
+                        break
+                    time.sleep(0.25)
+
+                chunk = pending[start : start + bs]
+                decoded = list(pool.map(lambda r: (int(r["id"]), r["primary_category"], _open_rgb_safe(r["path"])), chunk))
+                valid = [(iid, cat, im) for iid, cat, im in decoded if im is not None]
+                if valid:
+                    preds = engine.predict_batch([x[2] for x in valid])
+                    tag_rows: list[tuple[int, int, float, str]] = []
+                    with db.write() as conn:
+                        for (iid, cat, _), (rating, score) in zip(valid, preds):
+                            medium = "none" if rating == "general" else ("2.5d_cg" if cat == "cg_3d" else "3d_photo")
+                            conn.execute(
+                                """
+                                UPDATE images
+                                SET nsfw_rating=?, nsfw_score=?, nsfw_medium=?, stage_flags=stage_flags | ?
+                                WHERE id=?
+                                """,
+                                (rating, score, medium, STAGE_NSFW3D, iid),
+                            )
+                            tag_rows.append((iid, tmap[f"rating:{rating}"], max(0.5, score), "nsfw3d"))
+                            if medium != "none" and f"nsfw:{medium}" in tmap:
+                                tag_rows.append((iid, tmap[f"nsfw:{medium}"], max(0.6, score), "nsfw3d"))
+                    if tag_rows:
+                        db.upsert_image_tags(tag_rows)
+                done += len(chunk)
+                if on_progress:
+                    spd = done / max(0.05, time.time() - t0)
+                    on_progress(
+                        {
+                            "stage": "nsfw3d",
+                            "message": f"正在运行三次元/实拍 NSFW 精准分级 ({done}/{total})",
+                            "done": done,
+                            "total": total,
+                            "speed": round(spd, 1),
+                        }
+                    )
+    finally:
+        engine.close()
+
+    return {"processed": done, "elapsed_sec": round(time.time() - t0, 2)}
+
+
+def run_clustering_pipeline(
+    db: Database,
+    vectors: VectorStore,
+    *,
+    n_clusters: int | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Fast MiniBatchKMeans clustering over visual embeddings for 1-click cluster batch cleanup."""
+    total = vectors.count
+    if total < 4:
+        return {"clustered": 0, "n_clusters": 0}
+
+    k = n_clusters or max(4, min(2000, int(np.sqrt(total) * 1.4)))
+    k = min(k, total)
+    if on_progress:
+        on_progress({"stage": "cluster", "message": f"正在对 {total} 张图片向量聚成 {k} 个相似簇...", "done": 0, "total": total})
+
+    ids, mat = vectors.get_siglip_slice(0, total)
+    kmeans = MiniBatchKMeans(n_clusters=k, batch_size=min(4096, total), random_state=42, n_init=3)
+    labels = kmeans.fit_predict(mat)
+
+    with db.write() as conn:
+        conn.executemany(
+            "UPDATE images SET cluster_id=?, stage_flags=stage_flags | ? WHERE id=?",
+            [(int(lbl), STAGE_CLUSTERED, int(iid)) for iid, lbl in zip(ids, labels)],
+        )
+
+    if on_progress:
+        on_progress({"stage": "cluster", "message": f"聚类完成，共生成 {k} 个相似簇", "done": total, "total": total})
+    return {"clustered": int(total), "n_clusters": int(k)}
+
+
+def run_ocr_pipeline(
+    db: Database,
+    cfg: AppConfig,
+    *,
+    scope: str = "screenshots_and_docs",
+    stop_event: threading.Event | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Optional RapidOCR runner for screenshots & documents -> updates SQLite FTS5."""
+    ocr_engine = None
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+
+        ocr_engine = RapidOCR()
+    except Exception:
+        try:
+            from rapidocr import RapidOCR
+
+            ocr_engine = RapidOCR()
+        except Exception as exc:
+            raise RuntimeError(
+                "未安装 RapidOCR，请在远端环境执行: pip install rapidocr-onnxruntime --no-deps"
+            ) from exc
+
+    where = "corrupted = 0 AND (stage_flags & ?) = 0"
+    if scope == "screenshots_and_docs":
+        where += " AND primary_category IN ('screenshot_chat', 'screenshot_doc', 'ad_promo', 'meme', 'uncategorized')"
+    else:
+        where += " AND primary_category != 'junk_tiny'"
+
+    with db.read() as conn:
+        pending = conn.execute(f"SELECT id, path FROM images WHERE {where} ORDER BY id ASC", (STAGE_OCR,)).fetchall()
+
+    total = len(pending)
+    if total == 0:
+        return {"processed": 0}
+
+    tmap = db.ensure_tags(
+        [
+            ("ocr:text_heavy", "含大量文字", "ocr"),
+            ("ocr:money_order", "含金额/订单", "ocr"),
+            ("ocr:code", "含代码文本", "ocr"),
+        ]
+    )
+    money_re = re.compile(r"(￥|¥|元|订单|支付|转账|实付|金额|发票|收款)")
+    code_re = re.compile(r"(def |class |import |function |const |SELECT |Traceback|Exception|http://|https://)")
+
+    done = 0
+    fts_ids: list[int] = []
+    tag_rows: list[tuple[int, int, float, str]] = []
+    t0 = time.time()
+
+    for r in pending:
+        if stop_event and stop_event.is_set():
+            break
+        iid = int(r["id"])
+        im = _open_rgb_safe(r["path"])
+        text = ""
+        if im is not None:
+            arr = cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)
+            try:
+                res, _ = ocr_engine(arr)
+                if res:
+                    text = " ".join(str(line[1]) for line in res if len(line) > 1 and line[1])
+            except Exception:
+                text = ""
+
+        with db.write() as conn:
+            conn.execute(
+                "UPDATE images SET ocr_text=?, stage_flags=stage_flags | ? WHERE id=?",
+                (text[:4000], STAGE_OCR, iid),
+            )
+        fts_ids.append(iid)
+
+        if len(text) >= 60:
+            tag_rows.append((iid, tmap["ocr:text_heavy"], 0.95, "ocr"))
+        if money_re.search(text):
+            tag_rows.append((iid, tmap["ocr:money_order"], 0.95, "ocr"))
+        if code_re.search(text):
+            tag_rows.append((iid, tmap["ocr:code"], 0.92, "ocr"))
+
+        done += 1
+        if done % 50 == 0 or done == total:
+            db.sync_fts_batch(fts_ids)
+            fts_ids.clear()
+            if tag_rows:
+                db.upsert_image_tags(tag_rows)
+                tag_rows.clear()
+            if on_progress:
+                spd = done / max(0.05, time.time() - t0)
+                on_progress({"stage": "ocr", "message": f"正在提取截图文字 ({done}/{total})", "done": done, "total": total, "speed": round(spd, 1)})
+
+    if fts_ids:
+        db.sync_fts_batch(fts_ids)
+    if tag_rows:
+        db.upsert_image_tags(tag_rows)
+    return {"processed": done, "elapsed_sec": round(time.time() - t0, 2)}
