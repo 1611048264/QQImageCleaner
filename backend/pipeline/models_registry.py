@@ -203,52 +203,64 @@ def download_model(
     mdir = get_model_dir(model_id)
     downloaded_files: list[str] = []
 
-    with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=120.0)) as client:
-        for idx, fspec in enumerate(spec.files):
-            if stop_event and stop_event.is_set():
-                raise InterruptedError("下载已取消")
+    # Domestic hf-mirror works best directly (avoids Windows Clash/v2ray HTTPS proxy TLS bugs),
+    # while huggingface.co may need system proxy if configured.
+    def _make_client(base_url: str, direct: bool) -> httpx.Client:
+        return httpx.Client(
+            follow_redirects=True,
+            timeout=httpx.Timeout(30.0, read=120.0),
+            trust_env=not direct,
+        )
 
-            dest = mdir / fspec.local_name
-            if dest.exists() and dest.stat().st_size >= 1024:
-                downloaded_files.append(fspec.local_name)
-                continue
+    for idx, fspec in enumerate(spec.files):
+        if stop_event and stop_event.is_set():
+            raise InterruptedError("下载已取消")
 
-            success = False
-            last_err = ""
-            for base_url in mirrors:
+        dest = mdir / fspec.local_name
+        if dest.exists() and dest.stat().st_size >= 1024:
+            downloaded_files.append(fspec.local_name)
+            continue
+
+        success = False
+        last_err = ""
+        for base_url in mirrors:
+            # For hf-mirror try direct first then proxy; for huggingface try proxy first then direct
+            direct_order = [True, False] if "hf-mirror" in base_url else [False, True]
+            for direct in direct_order:
                 for remote_rel in fspec.remote_candidates:
                     url = f"{base_url}/{spec.repo_id}/resolve/main/{remote_rel}"
                     tmp = dest.with_suffix(dest.suffix + ".part")
                     try:
-                        with client.stream("GET", url) as resp:
-                            if resp.status_code == 404:
-                                last_err = f"404 {url}"
-                                continue
-                            resp.raise_for_status()
-                            total = int(resp.headers.get("content-length", "0") or 0)
-                            done = 0
-                            t0 = time.time()
-                            with tmp.open("wb") as fp:
-                                for chunk in resp.iter_bytes(chunk_size=1024 * 256):
-                                    if stop_event and stop_event.is_set():
-                                        raise InterruptedError("下载已取消")
-                                    fp.write(chunk)
-                                    done += len(chunk)
-                                    if on_progress:
-                                        spd = done / max(0.05, time.time() - t0) / (1024 * 1024)
-                                        on_progress(
-                                            {
-                                                "stage": "download",
-                                                "model_id": model_id,
-                                                "file": fspec.local_name,
-                                                "file_index": idx + 1,
-                                                "file_total": len(spec.files),
-                                                "done": done,
-                                                "total": total,
-                                                "speed_mb_s": round(spd, 2),
-                                                "message": f"正在下载 {spec.name} ({fspec.local_name}) {round(done/1048576,1)}/{round(total/1048576,1)} MB",
-                                            }
-                                        )
+                        with _make_client(base_url, direct) as client:
+                            with client.stream("GET", url) as resp:
+                                if resp.status_code == 404:
+                                    last_err = f"404 {url}"
+                                    continue
+                                resp.raise_for_status()
+                                total = int(resp.headers.get("content-length", "0") or 0)
+                                done = 0
+                                t0 = time.time()
+                                with tmp.open("wb") as fp:
+                                    for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                                        if stop_event and stop_event.is_set():
+                                            raise InterruptedError("下载已取消")
+                                        fp.write(chunk)
+                                        done += len(chunk)
+                                        if on_progress:
+                                            spd = done / max(0.05, time.time() - t0) / (1024 * 1024)
+                                            on_progress(
+                                                {
+                                                    "stage": "download",
+                                                    "model_id": model_id,
+                                                    "file": fspec.local_name,
+                                                    "file_index": idx + 1,
+                                                    "file_total": len(spec.files),
+                                                    "done": done,
+                                                    "total": total,
+                                                    "speed_mb_s": round(spd, 2),
+                                                    "message": f"正在下载 {spec.name} ({fspec.local_name}) {round(done/1048576,1)}/{round(total/1048576,1)} MB",
+                                                }
+                                            )
                         tmp.replace(dest)
                         downloaded_files.append(fspec.local_name)
                         success = True
@@ -263,8 +275,10 @@ def download_model(
                             tmp.unlink(missing_ok=True)
                 if success:
                     break
+            if success:
+                break
 
-            if not success and fspec.required:
-                raise RuntimeError(f"下载失败 {fspec.local_name}: {last_err}")
+        if not success and fspec.required:
+            raise RuntimeError(f"下载失败 {fspec.local_name}: {last_err}")
 
     return {"model_id": model_id, "ready": is_model_ready(model_id), "files": downloaded_files}
