@@ -8,6 +8,24 @@ export interface TagItem {
   count?: number;
 }
 
+export interface DuplicateMember {
+  id: number;
+  path: string;
+  directory: string;
+  filename: string;
+  rel_month: string;
+  source_type: string;
+  file_size: number;
+  width: number;
+  height: number;
+  real_ext: string;
+  is_primary_in_dup: number;
+  user_status: string;
+  mtime: number;
+  is_current: boolean;
+  match_type: "exact" | "visual" | string;
+}
+
 export interface ImageItem {
   id: number;
   path: string;
@@ -44,7 +62,19 @@ export interface ImageItem {
   ocr_text: string;
   search_score?: number;
   tags?: TagItem[];
+  duplicates?: DuplicateMember[];
 }
+
+export const SOURCE_TYPE_LABELS: Record<string, string> = {
+  ori: "NTQQ原图",
+  thumb: "NTQQ缩略图",
+  emoji: "NTQQ表情",
+  legacy_group2: "旧版群图Group2",
+  legacy_group: "旧版群图Group",
+  legacy_c2c: "旧版私聊C2C",
+  legacy_thumb: "旧版缩略图",
+  other: "普通目录",
+};
 
 export interface JobState {
   job_id: string | null;

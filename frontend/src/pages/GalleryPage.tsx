@@ -77,6 +77,7 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [lastClickedIdx, setLastClickedIdx] = useState<number | null>(null);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+  const [lightboxOverrideId, setLightboxOverrideId] = useState<number | null>(null);
   const [batchTagInput, setBatchTagInput] = useState("");
 
   // Virtual Grid Layout
@@ -754,7 +755,10 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
                         <div
                           key={img.id}
                           onClick={(e) => handleCardClick(e, flatIdx, img.id)}
-                          onDoubleClick={() => setLightboxIdx(flatIdx)}
+                          onDoubleClick={() => {
+                            setLightboxOverrideId(null);
+                            setLightboxIdx(flatIdx);
+                          }}
                           className={`group relative flex h-60 cursor-pointer flex-col overflow-hidden rounded-xl border bg-zinc-900 transition ${
                             isSel
                               ? "border-indigo-400 ring-2 ring-indigo-500/50"
@@ -824,6 +828,7 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
                             <button
                               onClick={(e) => {
                                 e.stopPropagation();
+                                setLightboxOverrideId(null);
                                 setLightboxIdx(flatIdx);
                               }}
                               className="absolute right-1.5 top-1.5 rounded bg-black/70 px-2 py-0.5 text-[10px] text-zinc-200 opacity-0 transition hover:bg-indigo-600 group-hover:opacity-100"
@@ -883,10 +888,30 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
 
       {/* Lightbox Inspector */}
       <LightboxModal
-        imageId={lightboxIdx !== null && items[lightboxIdx] ? items[lightboxIdx].id : null}
-        onClose={() => setLightboxIdx(null)}
-        onPrev={lightboxIdx !== null && lightboxIdx > 0 ? () => setLightboxIdx(lightboxIdx - 1) : undefined}
-        onNext={lightboxIdx !== null && lightboxIdx < items.length - 1 ? () => setLightboxIdx(lightboxIdx + 1) : undefined}
+        imageId={lightboxOverrideId ?? (lightboxIdx !== null && items[lightboxIdx] ? items[lightboxIdx].id : null)}
+        onClose={() => {
+          setLightboxIdx(null);
+          setLightboxOverrideId(null);
+        }}
+        onPrev={
+          lightboxOverrideId === null && lightboxIdx !== null && lightboxIdx > 0
+            ? () => setLightboxIdx(lightboxIdx - 1)
+            : undefined
+        }
+        onNext={
+          lightboxOverrideId === null && lightboxIdx !== null && lightboxIdx < items.length - 1
+            ? () => setLightboxIdx(lightboxIdx + 1)
+            : undefined
+        }
+        onSelectImageId={(id) => {
+          const foundIdx = items.findIndex((it) => it.id === id);
+          if (foundIdx >= 0) {
+            setLightboxOverrideId(null);
+            setLightboxIdx(foundIdx);
+          } else {
+            setLightboxOverrideId(id);
+          }
+        }}
         onStatusChanged={(id, status) =>
           setItems((prev) => prev.map((it) => (it.id === id ? { ...it, user_status: status } : it)))
         }

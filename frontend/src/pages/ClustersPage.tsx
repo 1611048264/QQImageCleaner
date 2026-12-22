@@ -212,7 +212,12 @@ export const ClustersPage: React.FC<Props> = ({ privacyMode, onOpenClusterInGall
         </button>
       </div>
 
-      <LightboxModal imageId={lightboxId} onClose={() => setLightboxId(null)} onStatusChanged={() => load()} />
+      <LightboxModal
+        imageId={lightboxId}
+        onClose={() => setLightboxId(null)}
+        onSelectImageId={(id) => setLightboxId(id)}
+        onStatusChanged={() => load()}
+      />
     </div>
   );
 };

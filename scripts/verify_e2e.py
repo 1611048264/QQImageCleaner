@@ -197,6 +197,14 @@ def run_verification() -> None:
         assert q_all_dups["items"][0]["is_primary_in_dup"] == 1
         print("[OK] Multi-dimensional duplicate filters (all/extra/primary + dup_group adjacent sort) verified")
 
+        # Verify image detail API returns all duplicate siblings with directory & match_type
+        rich_detail = client.get(f"/api/images/{rich['id']}").json()
+        dups = rich_detail.get("duplicates") or []
+        assert len(dups) == 3, f"Expected 3 duplicate siblings in detail, got {len(dups)}"
+        match_types = {d["match_type"] for d in dups}
+        assert "exact" in match_types and "visual" in match_types and all(d.get("directory") for d in dups)
+        print(f"[OK] Image detail duplicates list verified: {len(dups)} siblings with directories & match_types={match_types}")
+
         # 5. Verify LMDB thumbnail & remote WebP preview endpoints
         r_thumb = client.get(f"/api/images/{rich['id']}/thumb")
         assert r_thumb.status_code == 200 and r_thumb.headers["content-type"] == "image/webp" and len(r_thumb.content) > 200

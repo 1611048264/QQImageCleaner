@@ -11,14 +11,17 @@ import {
   Sparkles,
   Gauge,
   AlertTriangle,
+  Copy,
+  FolderOpen,
 } from "lucide-react";
-import { apiFetch, originalUrl, previewUrl } from "../api";
+import { apiFetch, originalUrl, previewUrl, thumbUrl } from "../api";
 import {
   CATEGORY_LABELS,
   formatBytes,
   ImageItem,
   NSFW_MEDIUM_LABELS,
   NSFW_RATING_LABELS,
+  SOURCE_TYPE_LABELS,
   STATUS_LABELS,
 } from "../types";
 
@@ -27,13 +30,22 @@ interface Props {
   onClose: () => void;
   onPrev?: () => void;
   onNext?: () => void;
+  onSelectImageId?: (id: number) => void;
   onStatusChanged?: (id: number, status: string) => void;
 }
 
-export const LightboxModal: React.FC<Props> = ({ imageId, onClose, onPrev, onNext, onStatusChanged }) => {
+export const LightboxModal: React.FC<Props> = ({
+  imageId,
+  onClose,
+  onPrev,
+  onNext,
+  onSelectImageId,
+  onStatusChanged,
+}) => {
   const [detail, setDetail] = useState<ImageItem | null>(null);
   const [newTag, setNewTag] = useState("");
   const [showOriginal, setShowOriginal] = useState(false);
+  const [copiedId, setCopiedId] = useState<number | null>(null);
 
   const load = async (id: number) => {
     try {
@@ -51,14 +63,51 @@ export const LightboxModal: React.FC<Props> = ({ imageId, onClose, onPrev, onNex
     }
   }, [imageId]);
 
-  const setStatus = async (status: string) => {
+  const setStatus = async (status: string, targetId?: number) => {
     if (!detail) return;
+    const tid = targetId ?? detail.id;
     await apiFetch("/api/images/batch-status", {
       method: "POST",
-      body: JSON.stringify({ image_ids: [detail.id], status }),
+      body: JSON.stringify({ image_ids: [tid], status }),
     });
-    setDetail({ ...detail, user_status: status });
-    onStatusChanged?.(detail.id, status);
+    if (tid === detail.id) {
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              user_status: status,
+              duplicates: prev.duplicates?.map((d) => (d.id === tid ? { ...d, user_status: status } : d)),
+            }
+          : prev
+      );
+    } else {
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              duplicates: prev.duplicates?.map((d) => (d.id === tid ? { ...d, user_status: status } : d)),
+            }
+          : prev
+      );
+    }
+    onStatusChanged?.(tid, status);
+  };
+
+  const trashDupExtras = async () => {
+    if (!detail || !detail.dup_group_id) return;
+    const res = await apiFetch("/api/images/batch-status-filter", {
+      method: "POST",
+      body: JSON.stringify({ dup_group_id: detail.dup_group_id, status: "trash", keep_primary_in_dup: true }),
+    });
+    alert(`已将本重复组除主图外的 ${res.updated} 份副本标记为待删！`);
+    load(detail.id);
+    onStatusChanged?.(detail.id, detail.user_status);
+  };
+
+  const copyPath = (id: number, text: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedId(id);
+    setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
   };
 
   const addTag = async () => {
@@ -165,7 +214,7 @@ export const LightboxModal: React.FC<Props> = ({ imageId, onClose, onPrev, onNex
 
       {/* Right Metadata & Detailed Tag Inspector */}
       {detail && (
-        <div className="flex w-96 flex-col overflow-y-auto border-l border-zinc-800 bg-zinc-950 p-4 text-sm">
+        <div className="flex w-[430px] flex-col overflow-y-auto border-l border-zinc-800 bg-zinc-950 p-4 text-sm">
           <div className="flex items-center justify-between gap-2">
             <span className={`rounded-md px-2 py-0.5 text-xs font-medium ${statusInfo.color}`}>{statusInfo.label}</span>
             <span className={`rounded-md border px-2 py-0.5 text-xs font-medium ${ratingInfo.color}`}>
@@ -200,9 +249,136 @@ export const LightboxModal: React.FC<Props> = ({ imageId, onClose, onPrev, onNex
             </div>
             <div>
               <span className="text-zinc-500">月份/源: </span>
-              <span className="text-zinc-200">{detail.rel_month || "-"} / {detail.source_type}</span>
+              <span className="text-zinc-200">{detail.rel_month || "-"} / {SOURCE_TYPE_LABELS[detail.source_type] || detail.source_type}</span>
             </div>
           </div>
+
+          {/* Duplicate Sibling Files & Directories */}
+          {detail.duplicates && detail.duplicates.length > 0 && (
+            <div className="mt-4 space-y-2 rounded-lg border border-amber-500/30 bg-amber-950/15 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
+                  <Copy className="h-3.5 w-3.5 text-amber-400" />
+                  <span>
+                    重复文件与所在目录 (组 #{detail.dup_group_id} · 共 {detail.dup_count} 份)
+                  </span>
+                </div>
+                <button
+                  onClick={trashDupExtras}
+                  className="rounded bg-rose-600/80 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-rose-500"
+                >
+                  删其余副本
+                </button>
+              </div>
+              <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
+                {detail.duplicates.map((dup) => {
+                  const stMeta = STATUS_LABELS[dup.user_status] || STATUS_LABELS.unreviewed;
+                  return (
+                    <div
+                      key={dup.id}
+                      className={`rounded-lg border p-2 text-[11px] ${
+                        dup.is_current
+                          ? "border-indigo-500/60 bg-indigo-950/30"
+                          : "border-zinc-800 bg-zinc-950/80 hover:border-zinc-700"
+                      }`}
+                    >
+                      <div className="flex items-start gap-2">
+                        <img
+                          src={thumbUrl(dup.id)}
+                          onClick={() => !dup.is_current && onSelectImageId?.(dup.id)}
+                          className={`h-11 w-11 shrink-0 rounded bg-zinc-900 object-cover ${
+                            dup.is_current ? "" : "cursor-pointer hover:ring-1 hover:ring-indigo-400"
+                          }`}
+                          title={dup.is_current ? "当前正在查看" : "点击切换到此文件详情"}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1">
+                            {dup.is_primary_in_dup ? (
+                              <span className="rounded bg-emerald-600/80 px-1.5 py-0.5 text-[9px] font-semibold text-white">
+                                ★ 主图
+                              </span>
+                            ) : (
+                              <span className="rounded bg-zinc-700 px-1.5 py-0.5 text-[9px] text-zinc-200">副本</span>
+                            )}
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[9px] ${
+                                dup.match_type === "exact"
+                                  ? "bg-sky-500/20 text-sky-300"
+                                  : "bg-amber-500/20 text-amber-300"
+                              }`}
+                            >
+                              {dup.match_type === "exact" ? "字节完全相同" : "视觉近似"}
+                            </span>
+                            {dup.is_current && (
+                              <span className="rounded bg-indigo-600/80 px-1.5 py-0.5 text-[9px] text-white">当前</span>
+                            )}
+                            {dup.user_status !== "unreviewed" && (
+                              <span className={`rounded px-1.5 py-0.5 text-[9px] ${stMeta.color}`}>{stMeta.label}</span>
+                            )}
+                          </div>
+
+                          <div className="mt-1 flex items-center justify-between gap-1 text-zinc-200">
+                            <span className="truncate font-medium" title={dup.filename}>
+                              {dup.filename}
+                            </span>
+                            <span className="shrink-0 font-mono text-[10px] text-zinc-400">
+                              {dup.width}×{dup.height} · {formatBytes(dup.file_size)}
+                            </span>
+                          </div>
+
+                          <div className="mt-0.5 flex items-center gap-1 text-[10px] text-zinc-400">
+                            <span className="shrink-0 text-indigo-300">
+                              {SOURCE_TYPE_LABELS[dup.source_type] || dup.source_type}
+                            </span>
+                            <span>·</span>
+                            <span className="truncate">{dup.rel_month || "-"}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Full Directory & Path */}
+                      <div className="mt-1.5 flex items-start justify-between gap-1.5 rounded bg-zinc-900/90 px-2 py-1 text-[10px]">
+                        <div className="min-w-0 flex-1 break-all font-mono text-zinc-400">
+                          <FolderOpen className="mr-1 inline h-3 w-3 text-amber-400/80" />
+                          {dup.directory}
+                        </div>
+                        <button
+                          onClick={() => copyPath(dup.id, dup.path)}
+                          className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[9px] text-zinc-300 hover:bg-zinc-700"
+                          title={`复制完整路径: ${dup.path}`}
+                        >
+                          {copiedId === dup.id ? "已复制" : "复制路径"}
+                        </button>
+                      </div>
+
+                      <div className="mt-1.5 flex items-center justify-end gap-1.5 text-[10px]">
+                        {!dup.is_current && onSelectImageId && (
+                          <button
+                            onClick={() => onSelectImageId(dup.id)}
+                            className="rounded bg-zinc-800 px-2 py-0.5 text-zinc-200 hover:bg-zinc-700"
+                          >
+                            查看此图
+                          </button>
+                        )}
+                        <button
+                          onClick={() => setStatus("keep", dup.id)}
+                          className="rounded bg-emerald-600/70 px-2 py-0.5 text-white hover:bg-emerald-500"
+                        >
+                          留
+                        </button>
+                        <button
+                          onClick={() => setStatus("trash", dup.id)}
+                          className="rounded bg-rose-600/70 px-2 py-0.5 text-white hover:bg-rose-500"
+                        >
+                          删
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* 4-Axis Value Scores */}
           <div className="mt-4 space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">

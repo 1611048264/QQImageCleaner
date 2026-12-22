@@ -587,6 +587,30 @@ class Database:
                 (image_id,),
             ).fetchall()
             item["tags"] = [dict(t) for t in tags]
+
+            duplicates: list[dict[str, Any]] = []
+            if int(item.get("dup_group_id") or 0) > 0 and int(item.get("dup_count") or 1) > 1:
+                dup_rows = conn.execute(
+                    """
+                    SELECT id, path, filename, rel_month, source_type, file_size,
+                           width, height, real_ext, blake3_hash, is_primary_in_dup, user_status, mtime
+                    FROM images
+                    WHERE dup_group_id = ? AND corrupted = 0
+                    ORDER BY is_primary_in_dup DESC, file_size DESC, id ASC
+                    LIMIT 200
+                    """,
+                    (item["dup_group_id"],),
+                ).fetchall()
+                cur_hash = item.get("blake3_hash") or ""
+                for dr in dup_rows:
+                    d = dict(dr)
+                    p_obj = Path(d["path"])
+                    d["directory"] = str(p_obj.parent)
+                    d["is_current"] = int(d["id"]) == image_id
+                    d["match_type"] = "exact" if (cur_hash and d.get("blake3_hash") == cur_hash) else "visual"
+                    d.pop("blake3_hash", None)
+                    duplicates.append(d)
+            item["duplicates"] = duplicates
             return item
 
     def batch_update_status(self, image_ids: list[int], status: str) -> int:
