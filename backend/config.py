@@ -47,7 +47,7 @@ class AppConfig(BaseModel):
     tiny_size_threshold: int = Field(default=8192, description="Bytes below which considered tiny")
     thumb_max_side: int = Field(default=256, description="WebP thumbnail max edge in px")
     thumb_quality: int = Field(default=78, ge=40, le=95)
-    phash_hamming_threshold: int = Field(default=5, ge=0, le=12)
+    phash_hamming_threshold: int = Field(default=3, ge=0, le=8)
     skip_ntqq_thumb_if_ori_exists: bool = Field(default=True)
 
     # Model download mirror (domestic mirror default for China remote PCs)

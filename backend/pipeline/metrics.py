@@ -228,10 +228,11 @@ def analyze_image_file(
     active_ratio = float(np.mean(gx > 6) * 0.5 + np.mean(gy > 6) * 0.5)
 
     # 5. Bloat Ratio: compare file bytes per pixel vs expected efficient WebP bytes
-    # Estimate expected full-res WebP size from 256px WebP size scaled by pixel count^0.72
+    # Estimate expected full-res WebP size from 256px WebP size scaled by pixel count^0.70 (and frame factor for animated GIFs)
     thumb_w, thumb_h = max(1, min(res.width, thumb_max_side)), max(1, min(res.height, thumb_max_side))
     scale_area = (res.width * res.height) / max(thumb_w * thumb_h, 1)
-    expected_efficient_bytes = max(4096.0, len(thumb_bytes) * (scale_area ** 0.70))
+    anim_factor = (min(max(res.frame_count, 1), 40) ** 0.65) if res.is_animated else 1.0
+    expected_efficient_bytes = max(4096.0, len(thumb_bytes) * (scale_area ** 0.70) * anim_factor)
     bloat = file_size / expected_efficient_bytes
     res.bloat_ratio = round(min(50.0, max(0.1, bloat)), 2)
 

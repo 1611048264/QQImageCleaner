@@ -868,12 +868,14 @@ def api_start_scan(req: ScanReq) -> dict[str, Any]:
 
 @app.post("/api/pipeline/dedup")
 def api_start_dedup() -> dict[str, Any]:
-    db, _, _ = ctx.ensure_ready()
+    db, thumbs, _ = ctx.ensure_ready()
     cfg = load_config()
     try:
         return ctx.jobs.start(
             "dedup",
-            lambda _s, _p, _prog: run_dedup_grouping(db, hamming_threshold=cfg.phash_hamming_threshold),
+            lambda _s, _p, prog: run_dedup_grouping(
+                db, thumbs=thumbs, hamming_threshold=cfg.phash_hamming_threshold, on_progress=prog
+            ),
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

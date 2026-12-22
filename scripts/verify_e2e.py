@@ -104,6 +104,19 @@ def make_synthetic_ntqq_dataset(base: Path) -> tuple[Path, Path]:
     ImageDraw.Draw(c2c_img).ellipse([200, 150, 800, 650], fill=(230, 90, 80))
     c2c_img.save(c2c_dir / "friend_private_photo.jpg", format="JPEG", quality=92)
 
+    # 11. Regression test for dedup false-positive prevention:
+    # Two DIFFERENT sky/sea gradient images (different color/shape) MUST NOT merge!
+    sky1 = Image.new("RGB", (600, 400), (200, 210, 220))
+    ImageDraw.Draw(sky1).rectangle([0, 200, 600, 400], fill=(30, 50, 70))
+    sky1.save(ori_dir / "sky_scene_1.jpg", format="JPEG", quality=85)
+
+    sky2 = Image.new("RGB", (600, 400), (240, 180, 120))
+    ImageDraw.Draw(sky2).rectangle([0, 200, 600, 400], fill=(120, 60, 40))
+    sky2.save(ori_dir / "sky_scene_2.jpg", format="JPEG", quality=85)
+
+    # 12. Genuine resized & recompressed duplicate of rich photo (MUST merge with rich_path!)
+    rich_img.resize((800, 600)).save(ori_dir / "rich_resized_dup.jpg", format="JPEG", quality=75)
+
     return pic_root, qq_root / "Image"
 
 
@@ -141,23 +154,28 @@ def run_verification() -> None:
         print(f"[OK] Unified NTQQ + Legacy Group2/C2C Scan finished: {scan_res}")
         # Verify BOTH NTQQ Thumb AND Legacy Group2 `.jpg.t` paired thumbs were skipped!
         assert scan_res["skipped_thumbs"] == 2, f"Expected 2 skipped thumbs (1 NTQQ + 1 Group2 .t), got {scan_res}"
-        assert scan_res["newly_inserted"] == 12, f"Expected 12 files (11 valid + 1 corrupt), got {scan_res}"
+        assert scan_res["newly_inserted"] == 15, f"Expected 15 files (14 valid + 1 corrupt), got {scan_res}"
         assert scan_res["corrupted"] == 1
-        assert scan_res["dedup"]["duplicate_files"] == 3  # 2 GIF dups + 1 cross-version Ori/Group2 dup!
+        assert scan_res["dedup"]["duplicate_files"] == 4  # 2 GIF dups + 1 cross-version Ori/Group2 dup + 1 resized rich dup!
 
         # 4. Query images and verify Information Score vs Waste Score + Legacy Group2/C2C attributes!
         q_waste = client.post("/api/images/query", json={"sort_by": "waste_score", "sort_dir": "desc"}).json()
         items = q_waste["items"]
-        assert len(items) == 11
+        assert len(items) == 14
         top_waste = items[0]
         assert top_waste["filename"] == "bloated_blank_screenshot.bmp", f"Expected bloated BMP top waste, got {top_waste['filename']}"
         print(f"[OK] Top space waster correctly detected: {top_waste['filename']} (info={top_waste['info_score']}, waste={top_waste['waste_score']})")
 
         rich = next(it for it in items if it["filename"] == "aabbcc112233")
         cross_dup = next(it for it in items if it["filename"] == "cross_version_dup.jpg")
+        resized_dup = next(it for it in items if it["filename"] == "rich_resized_dup.jpg")
+        sky1_item = next(it for it in items if it["filename"] == "sky_scene_1.jpg")
+        sky2_item = next(it for it in items if it["filename"] == "sky_scene_2.jpg")
         assert rich["real_ext"] == ".jpg" and rich["rel_month"] == "2025-03" and rich["source_type"] == "ori"
-        assert rich["dup_count"] == 2 and rich["is_primary_in_dup"] == 1 and cross_dup["is_primary_in_dup"] == 0
-        print(f"[OK] Cross-version NTQQ Ori vs Legacy Group2 dup merged cleanly (Ori kept primary!)")
+        assert rich["dup_count"] == 3 and rich["is_primary_in_dup"] == 1
+        assert cross_dup["is_primary_in_dup"] == 0 and resized_dup["is_primary_in_dup"] == 0
+        assert sky1_item["dup_count"] == 1 and sky2_item["dup_count"] == 1, "Different sky scenes falsely merged!"
+        print(f"[OK] Zero-snowball dedup verified: exact+resized merged (×3, Ori primary), distinct sky scenes kept separate!")
 
         g2_full = next(it for it in items if it["filename"] == "0a3f99887766.jpg")
         g2_orphan = next(it for it in items if it["filename"] == "orphan_only_999.jpg.t")

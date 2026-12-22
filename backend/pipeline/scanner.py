@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import os
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
+
+import numpy as np
+from PIL import Image
 
 from backend.config import AppConfig
 from backend.pipeline.metrics import ImageAnalysisResult, analyze_image_file, hamming_distance64
@@ -271,8 +276,10 @@ def run_scan_pipeline(
     dedup_stats = {"groups": 0, "duplicate_files": 0}
     if not (stop_event and stop_event.is_set()):
         if on_progress:
-            on_progress({"stage": "dedup", "message": "正在执行精确哈希 + 感知哈希去重分组...", "done": total, "total": total})
-        dedup_stats = run_dedup_grouping(db, hamming_threshold=cfg.phash_hamming_threshold)
+            on_progress({"stage": "dedup", "message": "正在执行精确哈希 + 精准感知哈希去重分组...", "done": total, "total": total})
+        dedup_stats = run_dedup_grouping(
+            db, thumbs=thumbs, hamming_threshold=cfg.phash_hamming_threshold, on_progress=on_progress
+        )
 
     elapsed = round(time.time() - t0, 2)
     return {
@@ -286,15 +293,59 @@ def run_scan_pipeline(
     }
 
 
-def run_dedup_grouping(db: Database, hamming_threshold: int = 5) -> dict[str, int]:
+def _load_tiny_rgb16(thumbs: ThumbStore, image_id: int, cache: OrderedDict[int, np.ndarray | None]) -> np.ndarray | None:
+    """Decode LMDB WebP thumbnail to a 16x16 RGB int16 array for ultra-fast color verification."""
+    if image_id in cache:
+        cache.move_to_end(image_id)
+        return cache[image_id]
+    raw = thumbs.get(image_id)
+    arr: np.ndarray | None = None
+    if raw:
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                arr = np.asarray(im.convert("RGB").resize((16, 16), Image.Resampling.BILINEAR), dtype=np.int16)
+        except Exception:
+            arr = None
+    cache[image_id] = arr
+    if len(cache) > 50000:
+        cache.popitem(last=False)
+    return arr
+
+
+def _rgb16_similar(a: np.ndarray | None, b: np.ndarray | None, max_mad: float = 12.0, max_p90: float = 28.0) -> bool:
+    if a is None or b is None:
+        return True
+    diff = np.abs(a - b)
+    if float(diff.mean()) > max_mad:
+        return False
+    if float(np.percentile(diff, 90)) > max_p90:
+        return False
+    return True
+
+
+def run_dedup_grouping(
+    db: Database,
+    thumbs: ThumbStore | None = None,
+    hamming_threshold: int = 3,
+    on_progress: ProgressCallback | None = None,
+) -> dict[str, int]:
     """
-    Fast O(N) exact BLAKE3 + 64-bit dHash near-duplicate grouper using 4x16-bit
-    pigeonhole buckets + Union-Find. Scales cleanly to 1,000,000+ images in RAM.
+    Million-scale Zero-Snowball Deduplicator:
+      1. Exact byte-for-byte BLAKE3 grouping (100% exact).
+      2. Non-transitive Leader-Verified Star perceptual grouping (NO Union-Find chaining!):
+         - Skips degenerate low-entropy dHashes (popcount < 10 or > 54).
+         - Requires exact Hamming <= threshold directly to the group Leader.
+         - Enforces aspect-ratio similarity (within 12%) & animation/frame-count match.
+         - Verifies 16x16 RGB pixel MAD <= 12.0 via LMDB thumbnails to eliminate false merges!
     """
+    if on_progress:
+        on_progress({"stage": "dedup", "message": "正在加载去重元数据...", "done": 0, "total": 0})
+
     with db.read() as conn:
         rows = conn.execute(
             """
-            SELECT id, blake3_hash, phash, width, height, file_size, source_type
+            SELECT id, blake3_hash, phash, width, height, aspect_ratio,
+                   is_animated, frame_count, file_size, source_type
             FROM images WHERE corrupted = 0
             """
         ).fetchall()
@@ -303,71 +354,127 @@ def run_dedup_grouping(db: Database, hamming_threshold: int = 5) -> dict[str, in
     if n == 0:
         return {"groups": 0, "duplicate_files": 0}
 
-    parent = list(range(n))
-
-    def find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def union(a: int, b: int) -> None:
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[rb] = ra
-
     # 1. Exact BLAKE3 duplicates
+    exact_groups: dict[int, list[int]] = {}  # leader_idx -> [member row indices]
     by_blake: dict[str, int] = {}
     for i, r in enumerate(rows):
         h = r["blake3_hash"]
-        if not h:
-            continue
-        first = by_blake.get(h)
-        if first is None:
-            by_blake[h] = i
+        if h:
+            leader = by_blake.get(h)
+            if leader is None:
+                by_blake[h] = i
+                exact_groups[i] = [i]
+            else:
+                exact_groups[leader].append(i)
         else:
-            union(first, i)
+            exact_groups[i] = [i]
 
-    # 2. Perceptual dHash near-duplicates via 4-band 16-bit pigeonhole bucketing
-    # (For Hamming <= 3 guaranteed exact; for <= 5 catches 99.5%+ near-identical images in O(N))
-    if hamming_threshold > 0:
+    # 2. Non-transitive Leader-Verified Star perceptual near-duplicate grouping
+    # Cap effective perceptual threshold at 4 bits to avoid hash collisions at 1M scale
+    eff_thresh = min(max(0, int(hamming_threshold)), 4)
+    final_groups: dict[int, list[int]] = {}
+
+    if eff_thresh > 0:
         bands: list[dict[int, list[int]]] = [{}, {}, {}, {}]
-        unique_reps: list[int] = [i for i in range(n) if find(i) == i and rows[i]["phash"] is not None]
+        rgb_cache: OrderedDict[int, np.ndarray | None] = OrderedDict()
+        reps = list(exact_groups.keys())
+        total_reps = len(reps)
 
-        for rep in unique_reps:
-            ph = int(rows[rep]["phash"]) & 0xFFFFFFFFFFFFFFFF
-            # Skip near-zero / solid-color phashes so blank images don't over-merge wildly
-            if ph in (0, 0xFFFFFFFFFFFFFFFF):
+        for idx_pos, rep in enumerate(reps):
+            if on_progress and idx_pos % 20000 == 0:
+                on_progress(
+                    {
+                        "stage": "dedup",
+                        "message": f"正在执行零误合并感知去重 ({idx_pos:,}/{total_reps:,})...",
+                        "done": idx_pos,
+                        "total": total_reps,
+                    }
+                )
+
+            r = rows[rep]
+            raw_ph = r["phash"]
+            if raw_ph is None:
+                final_groups[rep] = exact_groups[rep]
                 continue
+
+            ph = int(raw_ph) & 0xFFFFFFFFFFFFFFFF
+            pop = ph.bit_count()
+            # Skip low-entropy / solid-border / simple-gradient hashes where dHash collides wildly
+            if pop < 10 or pop > 54:
+                final_groups[rep] = exact_groups[rep]
+                continue
+
+            ar = float(r["aspect_ratio"] or 1.0)
+            is_anim = int(r["is_animated"] or 0)
+            fc = max(1, int(r["frame_count"] or 1))
+
+            matched_leader: int | None = None
+            best_dist = eff_thresh + 1
             checked: set[int] = set()
+            rep_rgb: np.ndarray | None = None
+            rep_rgb_loaded = False
+
             for b in range(4):
                 key = (ph >> (b * 16)) & 0xFFFF
                 bucket = bands[b].get(key)
-                if bucket:
-                    # Cap bucket probe length to guard against pathological all-similar buckets
-                    for other in bucket[:64]:
-                        if other in checked:
+                if not bucket:
+                    continue
+                for leader in bucket:
+                    if leader in checked:
+                        continue
+                    checked.add(leader)
+                    lr = rows[leader]
+                    # Fast structural guards before Hamming / pixel check
+                    if int(lr["is_animated"] or 0) != is_anim:
+                        continue
+                    if is_anim:
+                        lfc = max(1, int(lr["frame_count"] or 1))
+                        if min(fc, lfc) / max(fc, lfc) < 0.85:
                             continue
-                        checked.add(other)
-                        oph = int(rows[other]["phash"]) & 0xFFFFFFFFFFFFFFFF
-                        if hamming_distance64(ph, oph) <= hamming_threshold:
-                            union(rep, other)
+                    lar = float(lr["aspect_ratio"] or 1.0)
+                    if min(ar, lar) / max(ar, lar) < 0.88:
+                        continue
+
+                    lph = int(lr["phash"]) & 0xFFFFFFFFFFFFFFFF
+                    dist = hamming_distance64(ph, lph)
+                    if dist > eff_thresh or dist >= best_dist:
+                        continue
+
+                    # Confirm with 16x16 RGB thumbnail pixel similarity via LMDB
+                    if thumbs is not None:
+                        if not rep_rgb_loaded:
+                            rep_rgb = _load_tiny_rgb16(thumbs, int(r["id"]), rgb_cache)
+                            rep_rgb_loaded = True
+                        leader_rgb = _load_tiny_rgb16(thumbs, int(lr["id"]), rgb_cache)
+                        if not _rgb16_similar(rep_rgb, leader_rgb):
+                            continue
+
+                    best_dist = dist
+                    matched_leader = leader
+                    if dist == 0:
+                        break
+                if best_dist == 0:
+                    break
+
+            if matched_leader is not None:
+                # Attach strictly to verified Leader (never index `rep` as a leader -> zero snowballing!)
+                final_groups[matched_leader].extend(exact_groups[rep])
+            else:
+                final_groups[rep] = exact_groups[rep]
+                for b in range(4):
+                    key = (ph >> (b * 16)) & 0xFFFF
+                    bucket = bands[b].setdefault(key, [])
                     if len(bucket) < 128:
                         bucket.append(rep)
-                else:
-                    bands[b][key] = [rep]
-
-    # Collect connected components
-    groups: dict[int, list[int]] = {}
-    for i in range(n):
-        groups.setdefault(find(i), []).append(i)
+    else:
+        final_groups = exact_groups
 
     updates: list[tuple[int, int, int, int]] = []  # (dup_group_id, dup_count, is_primary, id)
     high_freq_ids: list[int] = []
     dup_group_counter = 0
     extra_dups = 0
 
-    for members in groups.values():
+    for members in final_groups.values():
         cnt = len(members)
         if cnt == 1:
             idx = members[0]
@@ -376,6 +483,7 @@ def run_dedup_grouping(db: Database, hamming_threshold: int = 5) -> dict[str, in
 
         dup_group_counter += 1
         extra_dups += cnt - 1
+
         # Rank best image as primary: Ori > Legacy C2C/Group2 > other > Thumb/Legacy Thumb, then pixel area, then size
         def rank_key(idx: int) -> tuple[int, int, int]:
             r = rows[idx]
@@ -398,15 +506,21 @@ def run_dedup_grouping(db: Database, hamming_threshold: int = 5) -> dict[str, in
             if cnt >= 3:
                 high_freq_ids.append(img_id)
 
+    if on_progress:
+        on_progress({"stage": "dedup", "message": f"正在写入 {len(updates):,} 条去重结果...", "done": n, "total": n})
+
+    tmap = db.ensure_tags([("attr:high_freq", "高频转发(≥3次)", "attr")])
+    hf_tid = tmap["attr:high_freq"]
+
     with db.write() as conn:
         conn.executemany(
             "UPDATE images SET dup_group_id=?, dup_count=?, is_primary_in_dup=? WHERE id=?",
             updates,
         )
+        # Clear stale high-frequency tags from previous dedup runs before inserting fresh ones
+        conn.execute("DELETE FROM image_tags WHERE tag_id=?", (hf_tid,))
 
     if high_freq_ids:
-        tmap = db.ensure_tags([("attr:high_freq", "高频转发(≥3次)", "attr")])
-        tid = tmap["attr:high_freq"]
-        db.upsert_image_tags([(iid, tid, 0.95, "rule") for iid in high_freq_ids])
+        db.upsert_image_tags([(iid, hf_tid, 0.95, "rule") for iid in high_freq_ids])
 
     return {"groups": dup_group_counter, "duplicate_files": extra_dups}
