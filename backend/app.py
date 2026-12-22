@@ -176,6 +176,7 @@ class ImageQueryReq(BaseModel):
     dup_group_id: int | None = None
     primary_only: bool = False
     only_duplicates: bool = False
+    only_extra_duplicates: bool = False
     only_corrupted: bool = False
     is_animated: bool | None = None
     ocr_query: str | None = None
@@ -411,6 +412,7 @@ def query_images(req: ImageQueryReq) -> dict[str, Any]:
         dup_group_id=req.dup_group_id,
         primary_only=req.primary_only,
         only_duplicates=req.only_duplicates,
+        only_extra_duplicates=req.only_extra_duplicates,
         only_corrupted=req.only_corrupted,
         is_animated=req.is_animated,
         ocr_query=req.ocr_query,

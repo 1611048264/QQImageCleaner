@@ -48,6 +48,7 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
   const [minAes, setMinAes] = useState<string>("");
   const [minDup, setMinDup] = useState<string>("");
   const [preset, setPreset] = useState<string>("");
+  const [dupMode, setDupMode] = useState<"all" | "only_dup" | "extra_dup" | "primary">("all");
   const [clusterId, setClusterId] = useState<number | null>(null);
   const [dupGroupId, setDupGroupId] = useState<number | null>(null);
   const [semanticQuery, setSemanticQuery] = useState<string>("");
@@ -129,6 +130,9 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
       if (minAes !== "") payload.min_aesthetic = Number(minAes);
       if (minDup !== "") payload.min_dup_count = Number(minDup);
       if (preset) payload.preset = preset;
+      if (dupMode === "only_dup") payload.only_duplicates = true;
+      else if (dupMode === "extra_dup") payload.only_extra_duplicates = true;
+      else if (dupMode === "primary") payload.primary_only = true;
       if (clusterId != null) payload.cluster_id = clusterId;
       if (dupGroupId != null) payload.dup_group_id = dupGroupId;
       if (semanticQuery.trim()) payload.semantic_query = semanticQuery.trim();
@@ -150,7 +154,7 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
     }
   }, [
     page, userStatus, categories, nsfwRatings, nsfwMediums, includeTags, excludeTags, includeMode,
-    minSizeKb, minInfo, maxInfo, minAes, minDup, preset, clusterId, dupGroupId, semanticQuery, ocrQuery, sortBy, sortDir,
+    minSizeKb, minInfo, maxInfo, minAes, minDup, preset, dupMode, clusterId, dupGroupId, semanticQuery, ocrQuery, sortBy, sortDir,
   ]);
 
   useEffect(() => {
@@ -277,6 +281,7 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
     setMinAes("");
     setMinDup("");
     setPreset("");
+    setDupMode("all");
     setClusterId(null);
     setDupGroupId(null);
     setSemanticQuery("");
@@ -368,6 +373,35 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
                 }}
                 className={`rounded py-1 text-center ${
                   userStatus === k ? "bg-indigo-600 text-white" : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Duplicate File Filter */}
+        <div className="mt-3 border-b border-zinc-800 pb-3">
+          <div className="mb-1.5 font-medium text-zinc-400">重复文件筛选</div>
+          <div className="grid grid-cols-2 gap-1">
+            {[
+              ["all", "不限 (全部)"],
+              ["only_dup", "全部重复图 (成对看)"],
+              ["extra_dup", "仅多余副本 (待清)"],
+              ["primary", "去重仅主图 (不重复)"],
+            ].map(([k, lbl]) => (
+              <button
+                key={k}
+                onClick={() => {
+                  const next = k as "all" | "only_dup" | "extra_dup" | "primary";
+                  setDupMode(next);
+                  if (next === "only_dup") setSortBy("dup_group");
+                  else if (next === "extra_dup" && sortBy === "id") setSortBy("file_size");
+                  setPage(1);
+                }}
+                className={`rounded px-1.5 py-1 text-center text-[11px] ${
+                  dupMode === k ? "bg-amber-600 text-white font-medium" : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800"
                 }`}
               >
                 {lbl}
@@ -665,6 +699,7 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
               className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200"
             >
               {semanticQuery.trim() && <option value="score">语义相关度</option>}
+              <option value="dup_group">按重复组相邻排列</option>
               <option value="waste_score">空间浪费分（大而水优先）</option>
               <option value="aesthetic_score">美观度（好看优先）</option>
               <option value="info_score">信息量分</option>
@@ -768,12 +803,18 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
                                     setPage(1);
                                   }}
                                   title="点击查看该重复组的全部图片"
-                                  className="rounded bg-amber-600/90 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-amber-500"
+                                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium text-white ${
+                                    dupGroupId !== null || dupMode === "only_dup" || dupMode === "extra_dup"
+                                      ? img.is_primary_in_dup
+                                        ? "bg-emerald-600/90 hover:bg-emerald-500"
+                                        : "bg-rose-600/90 hover:bg-rose-500"
+                                      : "bg-amber-600/90 hover:bg-amber-500"
+                                  }`}
                                 >
-                                  {dupGroupId !== null
+                                  {dupGroupId !== null || dupMode === "only_dup" || dupMode === "extra_dup"
                                     ? img.is_primary_in_dup
-                                      ? "★ 保留主图"
-                                      : "重复副本"
+                                      ? `#${img.dup_group_id} ★主图`
+                                      : `#${img.dup_group_id} 副本`
                                     : `×${img.dup_count}`}
                                 </button>
                               )}

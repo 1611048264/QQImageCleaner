@@ -189,6 +189,14 @@ def run_verification() -> None:
         assert gif1["real_ext"] == ".gif" and gif1["is_animated"] == 1 and gif1["dup_count"] == 3
         print(f"[OK] Disguised GIF meme detected via magic bytes: real_ext={gif1['real_ext']}, dup_count={gif1['dup_count']}")
 
+        # Verify multi-dimensional duplicate file filter modes
+        q_all_dups = client.post("/api/images/query", json={"only_duplicates": True, "sort_by": "dup_group"}).json()
+        q_extra_dups = client.post("/api/images/query", json={"only_extra_duplicates": True}).json()
+        q_prim = client.post("/api/images/query", json={"primary_only": True}).json()
+        assert q_all_dups["total"] == 6 and q_extra_dups["total"] == 4 and q_prim["total"] == 10
+        assert q_all_dups["items"][0]["is_primary_in_dup"] == 1
+        print("[OK] Multi-dimensional duplicate filters (all/extra/primary + dup_group adjacent sort) verified")
+
         # 5. Verify LMDB thumbnail & remote WebP preview endpoints
         r_thumb = client.get(f"/api/images/{rich['id']}/thumb")
         assert r_thumb.status_code == 200 and r_thumb.headers["content-type"] == "image/webp" and len(r_thumb.content) > 200

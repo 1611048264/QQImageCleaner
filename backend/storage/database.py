@@ -312,6 +312,7 @@ class Database:
         dup_group_id: int | None = None,
         primary_only: bool = False,
         only_duplicates: bool = False,
+        only_extra_duplicates: bool = False,
         only_corrupted: bool = False,
         is_animated: bool | None = None,
         ocr_query: str | None = None,
@@ -417,6 +418,8 @@ class Database:
             where.append("i.is_primary_in_dup = 1")
         if only_duplicates:
             where.append("i.dup_count > 1")
+        if only_extra_duplicates:
+            where.append("i.dup_count > 1 AND i.is_primary_in_dup = 0")
         if is_animated is not None:
             where.append("i.is_animated = ?")
             params.append(1 if is_animated else 0)
@@ -489,6 +492,14 @@ class Database:
         }
         order_col = allowed_sorts.get(sort_by, "i.id")
         direction = "ASC" if sort_dir.lower() == "asc" else "DESC"
+        if sort_by == "dup_group":
+            order_clause = (
+                "i.dup_count DESC, i.dup_group_id ASC, i.is_primary_in_dup DESC, i.file_size DESC"
+                if direction == "DESC"
+                else "i.dup_group_id ASC, i.is_primary_in_dup DESC, i.file_size DESC"
+            )
+        else:
+            order_clause = f"{order_col} {direction}, i.id DESC"
 
         with self.read() as conn:
             stats = conn.execute(
@@ -513,7 +524,7 @@ class Database:
             else:
                 offset = max(0, (page - 1) * page_size)
                 rows = conn.execute(
-                    f"SELECT i.* FROM images i WHERE {where_sql} ORDER BY {order_col} {direction}, i.id DESC LIMIT ? OFFSET ?",
+                    f"SELECT i.* FROM images i WHERE {where_sql} ORDER BY {order_clause} LIMIT ? OFFSET ?",
                     [*params, page_size, offset],
                 ).fetchall()
                 items = [dict(r) for r in rows]
