@@ -32,6 +32,7 @@ from backend.pipeline.ai_engine import (
     SigLIP2Engine,
     run_clustering_pipeline,
     run_embed_pipeline,
+    run_fused_ai_pipeline,
     run_nsfw3d_pipeline,
     run_ocr_pipeline,
     run_siglip_zero_shot_tagging,
@@ -244,6 +245,14 @@ class SampleApplyReq(BaseModel):
 class PipelineScopeReq(BaseModel):
     scope: str = "default"
     n_clusters: int | None = None
+
+
+class FusedPipelineReq(BaseModel):
+    enable_embed: bool = True
+    enable_wd14: bool = True
+    enable_nsfw3d: bool = True
+    enable_cluster: bool = True
+    skip_junk_tiny: bool = True
 
 
 class ExportKeepReq(BaseModel):
@@ -828,6 +837,7 @@ def api_download_model(model_id: str, mirror: str | None = None) -> dict[str, An
             lambda stop, _pause, prog: download_model(
                 model_id, mirror=mirror, stop_event=stop, on_progress=prog
             ),
+            lane="download",
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -839,18 +849,18 @@ def api_job_current() -> dict[str, Any]:
 
 
 @app.post("/api/jobs/pause")
-def api_job_pause() -> dict[str, Any]:
-    return ctx.jobs.pause()
+def api_job_pause(lane: str | None = Query(default=None)) -> dict[str, Any]:
+    return ctx.jobs.pause(lane)
 
 
 @app.post("/api/jobs/resume")
-def api_job_resume() -> dict[str, Any]:
-    return ctx.jobs.resume()
+def api_job_resume(lane: str | None = Query(default=None)) -> dict[str, Any]:
+    return ctx.jobs.resume(lane)
 
 
 @app.post("/api/jobs/cancel")
-def api_job_cancel() -> dict[str, Any]:
-    return ctx.jobs.cancel()
+def api_job_cancel(lane: str | None = Query(default=None)) -> dict[str, Any]:
+    return ctx.jobs.cancel(lane)
 
 
 @app.post("/api/pipeline/scan")
@@ -863,6 +873,7 @@ def api_start_scan(req: ScanReq) -> dict[str, Any]:
             lambda stop, pause, prog: run_scan_pipeline(
                 db, thumbs, req.root_dirs, cfg, stop_event=stop, pause_event=pause, on_progress=prog
             ),
+            lane="cpu",
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -878,6 +889,33 @@ def api_start_dedup() -> dict[str, Any]:
             lambda _s, _p, prog: run_dedup_grouping(
                 db, thumbs=thumbs, hamming_threshold=cfg.phash_hamming_threshold, on_progress=prog
             ),
+            lane="cpu",
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/pipeline/fused")
+def api_start_fused(req: FusedPipelineReq = FusedPipelineReq()) -> dict[str, Any]:
+    db, _, vectors = ctx.ensure_ready()
+    cfg = load_config()
+    try:
+        return ctx.jobs.start(
+            "fused_ai",
+            lambda stop, pause, prog: run_fused_ai_pipeline(
+                db,
+                vectors,
+                cfg,
+                enable_embed=req.enable_embed,
+                enable_wd14=req.enable_wd14,
+                enable_nsfw3d=req.enable_nsfw3d,
+                enable_cluster=req.enable_cluster,
+                skip_junk_tiny=req.skip_junk_tiny,
+                stop_event=stop,
+                pause_event=pause,
+                on_progress=prog,
+            ),
+            lane="gpu",
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -893,6 +931,7 @@ def api_start_embed() -> dict[str, Any]:
             lambda stop, pause, prog: run_embed_pipeline(
                 db, vectors, cfg, stop_event=stop, pause_event=pause, on_progress=prog
             ),
+            lane="gpu",
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -906,6 +945,7 @@ def api_start_zeroshot() -> dict[str, Any]:
         return ctx.jobs.start(
             "zeroshot",
             lambda _s, _p, prog: run_siglip_zero_shot_tagging(db, vectors, cfg, on_progress=prog),
+            lane="gpu",
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -922,6 +962,7 @@ def api_start_wd14(req: PipelineScopeReq = PipelineScopeReq()) -> dict[str, Any]
             lambda stop, pause, prog: run_wd14_pipeline(
                 db, cfg, scope=scope, stop_event=stop, pause_event=pause, on_progress=prog
             ),
+            lane="gpu",
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -938,6 +979,7 @@ def api_start_nsfw3d(req: PipelineScopeReq = PipelineScopeReq()) -> dict[str, An
             lambda stop, pause, prog: run_nsfw3d_pipeline(
                 db, cfg, scope=scope, stop_event=stop, pause_event=pause, on_progress=prog
             ),
+            lane="gpu",
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -952,6 +994,7 @@ def api_start_cluster(req: PipelineScopeReq = PipelineScopeReq()) -> dict[str, A
             lambda _s, _p, prog: run_clustering_pipeline(
                 db, vectors, n_clusters=req.n_clusters, on_progress=prog
             ),
+            lane="gpu",
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -968,6 +1011,7 @@ def api_start_ocr(req: PipelineScopeReq = PipelineScopeReq()) -> dict[str, Any]:
             lambda stop, _p, prog: run_ocr_pipeline(
                 db, cfg, scope=scope, stop_event=stop, on_progress=prog
             ),
+            lane="cpu",
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

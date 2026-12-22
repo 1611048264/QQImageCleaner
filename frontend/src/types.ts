@@ -76,7 +76,8 @@ export const SOURCE_TYPE_LABELS: Record<string, string> = {
   other: "普通目录",
 };
 
-export interface JobState {
+export interface LaneState {
+  lane?: string;
   job_id: string | null;
   kind: string;
   status: "idle" | "running" | "paused" | "done" | "error" | "cancelled";
@@ -90,6 +91,16 @@ export interface JobState {
   };
   result?: any;
   error?: string | null;
+}
+
+export interface JobState extends LaneState {
+  any_running?: boolean;
+  active_count?: number;
+  lanes?: {
+    gpu: LaneState;
+    cpu: LaneState;
+    download: LaneState;
+  };
 }
 
 export interface SampleItem {

@@ -1,4 +1,4 @@
-"""Single-active background job manager with pause/resume/cancel & live progress."""
+"""Multi-lane parallel background job manager: GPU lane + CPU lane + Download lane."""
 
 from __future__ import annotations
 
@@ -8,19 +8,24 @@ import traceback
 import uuid
 from typing import Any, Callable
 
+LANES = ("gpu", "cpu", "download")
 
-class JobManager:
-    """Runs long-running scan/AI/download jobs in a worker thread without blocking FastAPI."""
 
-    def __init__(self) -> None:
+class _LaneRunner:
+    def __init__(self, lane: str) -> None:
+        self.lane = lane
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
-        self._state: dict[str, Any] = {
+        self._state: dict[str, Any] = self._idle_state()
+
+    def _idle_state(self) -> dict[str, Any]:
+        return {
+            "lane": self.lane,
             "job_id": None,
             "kind": "idle",
-            "status": "idle",  # idle | running | paused | done | error | cancelled
+            "status": "idle",
             "progress": {"stage": "idle", "message": "空闲", "done": 0, "total": 0},
             "result": None,
             "error": None,
@@ -45,12 +50,13 @@ class JobManager:
     ) -> dict[str, Any]:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
-                raise RuntimeError(f"当前已有后台任务正在运行: {self._state['kind']}")
+                raise RuntimeError(f"[{self.lane.upper()} 通道] 已有任务正在运行: {self._state['kind']}")
 
             self._stop_event = threading.Event()
             self._pause_event = threading.Event()
             job_id = uuid.uuid4().hex[:10]
             self._state = {
+                "lane": self.lane,
                 "job_id": job_id,
                 "kind": kind,
                 "status": "running",
@@ -90,7 +96,7 @@ class JobManager:
                         self._state["progress"]["message"] = f"出错: {exc}"
                         self._state["ended_at"] = time.time()
 
-            self._thread = threading.Thread(target=runner, name=f"job-{kind}-{job_id}", daemon=True)
+            self._thread = threading.Thread(target=runner, name=f"job-{self.lane}-{kind}-{job_id}", daemon=True)
             self._thread.start()
             return self.status()
 
@@ -114,3 +120,73 @@ class JobManager:
                 self._pause_event.clear()
                 self._stop_event.set()
             return self.status()
+
+
+class JobManager:
+    """
+    Runs independent hardware lanes concurrently:
+      - `gpu`: CUDA AI pipelines (strictly 1 at a time to protect 8GB VRAM from OOM)
+      - `cpu`: Disk scanning, dedup, and RapidOCR (can run in parallel with GPU!)
+      - `download`: ONNX model downloads (can run in parallel with both GPU & CPU!)
+    """
+
+    def __init__(self) -> None:
+        self._lanes: dict[str, _LaneRunner] = {name: _LaneRunner(name) for name in LANES}
+
+    def is_running(self, lane: str | None = None) -> bool:
+        if lane:
+            return self._lanes[lane].is_running()
+        return any(r.is_running() for r in self._lanes.values())
+
+    def start(
+        self,
+        kind: str,
+        fn: Callable[[threading.Event, threading.Event, Callable[[dict[str, Any]], None]], Any],
+        lane: str = "gpu",
+    ) -> dict[str, Any]:
+        target = lane if lane in self._lanes else "gpu"
+        self._lanes[target].start(kind, fn)
+        return self.status()
+
+    def status(self) -> dict[str, Any]:
+        lanes_map = {name: runner.status() for name, runner in self._lanes.items()}
+        # Pick primary active/most-recent lane for backwards-compatible top-level summary
+        primary = lanes_map["gpu"]
+        running = [st for st in lanes_map.values() if st["status"] in ("running", "paused")]
+        if running:
+            primary = max(running, key=lambda x: x.get("started_at", 0.0))
+        else:
+            non_idle = [st for st in lanes_map.values() if st["status"] != "idle"]
+            if non_idle:
+                primary = max(non_idle, key=lambda x: x.get("ended_at", 0.0) or x.get("started_at", 0.0))
+
+        return {
+            **primary,
+            "any_running": bool(running),
+            "active_count": len(running),
+            "lanes": lanes_map,
+        }
+
+    def pause(self, lane: str | None = None) -> dict[str, Any]:
+        if lane and lane in self._lanes:
+            self._lanes[lane].pause()
+        else:
+            for r in self._lanes.values():
+                r.pause()
+        return self.status()
+
+    def resume(self, lane: str | None = None) -> dict[str, Any]:
+        if lane and lane in self._lanes:
+            self._lanes[lane].resume()
+        else:
+            for r in self._lanes.values():
+                r.resume()
+        return self.status()
+
+    def cancel(self, lane: str | None = None) -> dict[str, Any]:
+        if lane and lane in self._lanes:
+            self._lanes[lane].cancel()
+        else:
+            for r in self._lanes.values():
+                r.cancel()
+        return self.status()

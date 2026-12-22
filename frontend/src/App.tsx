@@ -146,7 +146,8 @@ export const App: React.FC = () => {
     { id: "export", label: "导出与清理", icon: Archive },
   ];
 
-  const jobBusy = job.status === "running" || job.status === "paused";
+  const jobBusy = !!job.any_running || job.status === "running" || job.status === "paused";
+  const activeCount = job.active_count || (jobBusy ? 1 : 0);
 
   return (
     <div className="flex min-h-screen flex-col bg-zinc-950 text-zinc-100">
@@ -189,7 +190,10 @@ export const App: React.FC = () => {
               className="flex items-center gap-1.5 rounded-full border border-indigo-500/40 bg-indigo-500/15 px-3 py-1 text-[11px] text-indigo-200"
             >
               <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-400" />
-              <span className="max-w-44 truncate">{job.progress?.message || job.kind}</span>
+              <span className="max-w-52 truncate">
+                {activeCount > 1 ? `[${activeCount} 轨并行] ` : ""}
+                {job.progress?.message || job.kind}
+              </span>
             </button>
           )}
 

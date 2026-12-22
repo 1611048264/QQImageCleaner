@@ -7,15 +7,15 @@ import {
   Download,
   CheckCircle2,
   Cpu,
-  HardDrive,
   Settings,
   Plus,
   X,
   Sparkles,
+  Zap,
 } from "lucide-react";
 import { apiFetch } from "../api";
 import { DirPickerModal } from "../components/DirPickerModal";
-import { JobState } from "../types";
+import { JobState, LaneState } from "../types";
 
 interface Props {
   job: JobState;
@@ -32,6 +32,13 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
   const [wd14Scope, setWd14Scope] = useState("anime_and_art");
   const [nsfw3dScope, setNsfw3dScope] = useState("photos_and_3d");
   const [configDraft, setConfigDraft] = useState<any>({});
+  const [fusedOpts, setFusedOpts] = useState({
+    enable_embed: true,
+    enable_wd14: true,
+    enable_nsfw3d: true,
+    enable_cluster: true,
+    skip_junk_tiny: true,
+  });
 
   const loadAll = async () => {
     const [dirsRes, modRes, sysRes] = await Promise.all([
@@ -51,10 +58,15 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
   }, []);
 
   useEffect(() => {
-    if (job.status === "done") {
+    if (
+      job.status === "done" ||
+      job.lanes?.gpu?.status === "done" ||
+      job.lanes?.cpu?.status === "done" ||
+      job.lanes?.download?.status === "done"
+    ) {
       loadAll();
     }
-  }, [job.status]);
+  }, [job.status, job.lanes?.gpu?.status, job.lanes?.cpu?.status, job.lanes?.download?.status]);
 
   const startTask = async (endpoint: string, body?: any) => {
     try {
@@ -85,78 +97,89 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
     loadAll();
   };
 
-  const isRunning = job.status === "running" || job.status === "paused";
-  const pct =
-    job.progress?.total && job.progress.total > 0
-      ? Math.min(100, Math.round(((job.progress.done || 0) / job.progress.total) * 100))
-      : 0;
+  const gpuLane: LaneState = job.lanes?.gpu || job;
+  const cpuLane: LaneState = job.lanes?.cpu || { job_id: null, kind: "idle", status: "idle", progress: { message: "空闲" } };
+  const dlLane: LaneState = job.lanes?.download || { job_id: null, kind: "idle", status: "idle", progress: { message: "空闲" } };
+
+  const gpuBusy = gpuLane.status === "running" || gpuLane.status === "paused";
+  const cpuBusy = cpuLane.status === "running" || cpuLane.status === "paused";
+  const dlBusy = dlLane.status === "running" || dlLane.status === "paused";
+
+  const laneMeta: Array<{ key: "gpu" | "cpu" | "download"; title: string; badge: string; lane: LaneState }> = [
+    { key: "gpu", title: "GPU 推理轨（向量 / 打标 / 分级 / 聚类）", badge: "8G CUDA", lane: gpuLane },
+    { key: "cpu", title: "CPU 并行轨（扫描 / 去重 / OCR）", badge: "多核 CPU", lane: cpuLane },
+    { key: "download", title: "模型下载轨（独立网络通道）", badge: "并发下载", lane: dlLane },
+  ];
 
   return (
     <div className="mx-auto max-w-7xl space-y-6 p-6">
-      {/* Live Job Banner */}
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/80 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2 text-sm font-semibold text-white">
-              <span>后台任务引擎状态：</span>
-              <span
-                className={`rounded px-2 py-0.5 text-xs ${
-                  job.status === "running"
-                    ? "bg-indigo-600 text-white"
-                    : job.status === "paused"
-                    ? "bg-amber-600 text-white"
-                    : job.status === "done"
-                    ? "bg-emerald-600 text-white"
-                    : job.status === "error"
-                    ? "bg-rose-600 text-white"
-                    : "bg-zinc-800 text-zinc-400"
-                }`}
-              >
-                {job.status} {job.kind !== "idle" ? `(${job.kind})` : ""}
-              </span>
-            </div>
-            <div className="mt-1 text-xs text-zinc-300">
-              {job.progress?.message || "空闲，随时可启动扫描或 AI 打标流水线"}
-              {job.progress?.speed ? ` · ${job.progress.speed} 张/秒` : ""}
-              {job.progress?.speed_mb_s ? ` · ${job.progress.speed_mb_s} MB/s` : ""}
-            </div>
-            {job.error && <div className="mt-1 text-xs text-rose-400">错误: {job.error}</div>}
-          </div>
-
-          {isRunning && (
-            <div className="flex gap-2 text-xs">
-              {job.status === "running" ? (
-                <button
-                  onClick={() => apiFetch("/api/jobs/pause", { method: "POST" }).then(onRefreshJob)}
-                  className="flex items-center gap-1 rounded-lg bg-amber-600 px-3 py-1.5 text-white hover:bg-amber-500"
+      {/* Multi-Lane Parallel Job Status Panel */}
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+        {laneMeta.map(({ key, title, badge, lane }) => {
+          const busy = lane.status === "running" || lane.status === "paused";
+          const pct =
+            lane.progress?.total && lane.progress.total > 0
+              ? Math.min(100, Math.round(((lane.progress.done || 0) / lane.progress.total) * 100))
+              : 0;
+          return (
+            <div key={key} className="rounded-xl border border-zinc-800 bg-zinc-900/80 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-zinc-100">{title}</div>
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                    lane.status === "running"
+                      ? "bg-indigo-600 text-white"
+                      : lane.status === "paused"
+                      ? "bg-amber-600 text-white"
+                      : lane.status === "done"
+                      ? "bg-emerald-600 text-white"
+                      : lane.status === "error"
+                      ? "bg-rose-600 text-white"
+                      : "bg-zinc-800 text-zinc-400"
+                  }`}
                 >
-                  <Pause className="h-3.5 w-3.5" /> 暂停
-                </button>
-              ) : (
-                <button
-                  onClick={() => apiFetch("/api/jobs/resume", { method: "POST" }).then(onRefreshJob)}
-                  className="flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-white hover:bg-emerald-500"
-                >
-                  <Play className="h-3.5 w-3.5" /> 继续
-                </button>
+                  {lane.status === "idle" ? badge : `${lane.status} (${lane.kind})`}
+                </span>
+              </div>
+              <div className="mt-1.5 truncate text-[11px] text-zinc-300" title={lane.progress?.message}>
+                {lane.progress?.message || "空闲，可与其他轨道并行启动"}
+                {lane.progress?.speed ? ` · ${lane.progress.speed} 张/秒` : ""}
+                {lane.progress?.speed_mb_s ? ` · ${lane.progress.speed_mb_s} MB/s` : ""}
+              </div>
+              {lane.error && <div className="mt-1 text-[11px] text-rose-400">错误: {lane.error}</div>}
+              {busy && (
+                <>
+                  <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-zinc-800">
+                    <div className="h-full rounded-full bg-indigo-500 transition-all duration-300" style={{ width: `${Math.max(3, pct)}%` }} />
+                  </div>
+                  <div className="mt-2 flex gap-1.5 text-[11px]">
+                    {lane.status === "running" ? (
+                      <button
+                        onClick={() => apiFetch(`/api/jobs/pause?lane=${key}`, { method: "POST" }).then(onRefreshJob)}
+                        className="flex items-center gap-1 rounded bg-amber-600 px-2 py-1 text-white hover:bg-amber-500"
+                      >
+                        <Pause className="h-3 w-3" /> 暂停
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => apiFetch(`/api/jobs/resume?lane=${key}`, { method: "POST" }).then(onRefreshJob)}
+                        className="flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 text-white hover:bg-emerald-500"
+                      >
+                        <Play className="h-3 w-3" /> 继续
+                      </button>
+                    )}
+                    <button
+                      onClick={() => apiFetch(`/api/jobs/cancel?lane=${key}`, { method: "POST" }).then(onRefreshJob)}
+                      className="flex items-center gap-1 rounded bg-rose-600 px-2 py-1 text-white hover:bg-rose-500"
+                    >
+                      <Square className="h-3 w-3" /> 停止
+                    </button>
+                  </div>
+                </>
               )}
-              <button
-                onClick={() => apiFetch("/api/jobs/cancel", { method: "POST" }).then(onRefreshJob)}
-                className="flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-white hover:bg-rose-500"
-              >
-                <Square className="h-3.5 w-3.5" /> 停止(保留已处理进度)
-              </button>
             </div>
-          )}
-        </div>
-        {isRunning && (
-          <div className="mt-3 h-2 overflow-hidden rounded-full bg-zinc-800">
-            <div
-              className="h-full rounded-full bg-indigo-500 transition-all duration-300"
-              style={{ width: `${Math.max(3, pct)}%` }}
-            />
-          </div>
-        )}
+          );
+        })}
       </div>
 
       {/* Step 1: NTQQ Directory Selection & Scanning */}
@@ -212,14 +235,14 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
 
         <div className="mt-3 flex flex-wrap gap-2">
           <button
-            disabled={isRunning || selectedDirs.length === 0}
+            disabled={cpuBusy || selectedDirs.length === 0}
             onClick={() => startTask("/api/pipeline/scan", { root_dirs: selectedDirs })}
             className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
           >
             <Play className="h-3.5 w-3.5" /> 开始增量扫描 + 信息量/虚胖度计算 + 哈希去重
           </button>
           <button
-            disabled={isRunning}
+            disabled={cpuBusy}
             onClick={() => startTask("/api/pipeline/dedup")}
             className="rounded-lg bg-zinc-800 px-3 py-2 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
           >
@@ -228,29 +251,70 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
         </div>
       </div>
 
-      {/* Step 2: AI Feature, Multi-Tagging, NSFW & Clustering Stages */}
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-        <div className="mb-3 flex items-center gap-2 font-semibold text-zinc-100">
-          <Sparkles className="h-5 w-5 text-violet-400" /> 第 2 步：分阶段 AI 向量化、万级打标、四级 NSFW 分级与聚类
+      {/* Step 2: One-Pass Fused All-in-One GPU Pipeline + Individual Stage Controls */}
+      <div className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+        <div className="flex items-center gap-2 font-semibold text-zinc-100">
+          <Sparkles className="h-5 w-5 text-violet-400" /> 第 2 步：AI 向量化、万级打标、四级 NSFW 分级与聚类（支持合批并发 + 与 CPU OCR 并行）
         </div>
+
+        {/* Recommended One-Pass Fused Pipeline Banner */}
+        <div className="rounded-xl border border-indigo-500/40 bg-indigo-950/25 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 text-sm font-bold text-indigo-200">
+                <Zap className="h-4 w-4 text-amber-400" /> 一键合批全能流水线（推荐 · 8G 显存极速模式）
+              </div>
+              <p className="mt-1 text-xs text-zinc-300">
+                多核 CPU 异步预取解码 <strong>一次读盘</strong>，同批直接送入已下载的全部 ONNX 模型并发推理（显存峰值 ~4.5GB），彻底消除重复解码等待；同时可与右侧 <strong>CPU 轨 OCR / 扫描</strong> 并行跑！
+              </p>
+            </div>
+            <button
+              disabled={gpuBusy}
+              onClick={() => startTask("/api/pipeline/fused", fusedOpts)}
+              className="flex shrink-0 items-center gap-1.5 rounded-lg bg-gradient-to-r from-indigo-600 to-violet-600 px-5 py-2.5 text-xs font-semibold text-white shadow-lg hover:from-indigo-500 hover:to-violet-500 disabled:opacity-40"
+            >
+              <Zap className="h-4 w-4" /> 一键全速合批启动
+            </button>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-4 text-xs text-zinc-200">
+            {[
+              ["enable_embed", "SigLIP2 + DINOv2 (1+4切片) + 零样本Tag/美学分"],
+              ["enable_wd14", "WD14 v3 万级细标签 + 四级NSFW"],
+              ["enable_nsfw3d", "三次元/实拍 NSFW 分级"],
+              ["enable_cluster", "结束后自动相似聚类"],
+              ["skip_junk_tiny", "跳过小图碎片(省时)"],
+            ].map(([k, lbl]) => (
+              <label key={k} className="flex cursor-pointer items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={(fusedOpts as any)[k]}
+                  onChange={(e) => setFusedOpts({ ...fusedOpts, [k]: e.target.checked })}
+                  className="accent-indigo-500"
+                />
+                <span>{lbl}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
           <div className="flex flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
             <div>
-              <div className="text-sm font-semibold text-white">2.1 提取视觉底座 + 零样本中文打标</div>
+              <div className="text-sm font-semibold text-white">2.1 单独运行：视觉底座 + 零样本中文打标</div>
               <p className="mt-1 text-xs text-zinc-400">
                 提取 SigLIP 2 + DINOv2 (1+4 局部切片)，瞬间完成大类分类、美观度评分、开放以文搜图与样本精筛底座。
               </p>
             </div>
             <div className="mt-3 flex gap-2">
               <button
-                disabled={isRunning}
+                disabled={gpuBusy}
                 onClick={() => startTask("/api/pipeline/embed")}
                 className="flex-1 rounded-lg bg-indigo-600 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
               >
                 运行特征提取
               </button>
               <button
-                disabled={isRunning}
+                disabled={gpuBusy}
                 onClick={() => startTask("/api/pipeline/zeroshot")}
                 className="rounded-lg bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
               >
@@ -261,7 +325,7 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
 
           <div className="flex flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
             <div>
-              <div className="text-sm font-semibold text-white">2.2 WD14 v3 万级精细打标 + 四级 NSFW</div>
+              <div className="text-sm font-semibold text-white">2.2 单独运行：WD14 v3 万级打标 + 四级 NSFW</div>
               <p className="mt-1 text-xs text-zinc-400">
                 为二次元/插画/CG 打上 10,000+ 角色、服饰、构图中文 Tag 及 General/Sensitive/Questionable/Explicit 分级。
               </p>
@@ -275,7 +339,7 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
               </select>
             </div>
             <button
-              disabled={isRunning}
+              disabled={gpuBusy}
               onClick={() => startTask("/api/pipeline/wd14", { scope: wd14Scope })}
               className="mt-3 w-full rounded-lg bg-pink-600 py-1.5 text-xs font-medium text-white hover:bg-pink-500 disabled:opacity-40"
             >
@@ -285,7 +349,7 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
 
           <div className="flex flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
             <div>
-              <div className="text-sm font-semibold text-white">2.3 三次元 / 实拍 NSFW 精准分级</div>
+              <div className="text-sm font-semibold text-white">2.3 单独运行：三次元 / 实拍 NSFW 精准分级</div>
               <p className="mt-1 text-xs text-zinc-400">
                 专门区分现实实拍照片、Cosplay 与 3D 渲染的四级尺度，并与二次元 NSFW 载体分离。
               </p>
@@ -299,7 +363,7 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
               </select>
             </div>
             <button
-              disabled={isRunning}
+              disabled={gpuBusy}
               onClick={() => startTask("/api/pipeline/nsfw3d", { scope: nsfw3dScope })}
               className="mt-3 w-full rounded-lg bg-rose-600 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-40"
             >
@@ -315,7 +379,7 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
               </p>
             </div>
             <button
-              disabled={isRunning}
+              disabled={gpuBusy}
               onClick={() => startTask("/api/pipeline/cluster", {})}
               className="mt-3 w-full rounded-lg bg-zinc-800 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
             >
@@ -325,17 +389,17 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
 
           <div className="flex flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
             <div>
-              <div className="text-sm font-semibold text-white">2.5 截图 / 文档文字识别 (RapidOCR)</div>
+              <div className="text-sm font-semibold text-white">2.5 截图 / 文档文字识别 (RapidOCR · CPU 并行轨)</div>
               <p className="mt-1 text-xs text-zinc-400">
-                提取聊天记录、教程、账单截图中的文字并建 FTS5 倒排索引，同时自动挂 #含金额订单 #含代码 标签。
+                走独立 CPU 轨道，可与上方 GPU 向量/打标同时运行！提取聊天、教程、账单截图文字并建 FTS5 索引。
               </p>
             </div>
             <button
-              disabled={isRunning}
+              disabled={cpuBusy}
               onClick={() => startTask("/api/pipeline/ocr", { scope: "screenshots_and_docs" })}
               className="mt-3 w-full rounded-lg bg-zinc-800 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
             >
-              提取截图文字索引
+              提取截图文字索引 (可与GPU并行)
             </button>
           </div>
         </div>
@@ -381,7 +445,7 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
               </div>
               {m.id !== "rapidocr" && (
                 <button
-                  disabled={isRunning}
+                  disabled={dlBusy}
                   onClick={() => startTask(`/api/models/${m.id}/download?mirror=${encodeURIComponent(hfMirror)}`)}
                   className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-medium ${
                     m.ready

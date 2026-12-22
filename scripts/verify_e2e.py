@@ -150,6 +150,7 @@ def run_verification() -> None:
                 break
             time.sleep(0.1)
         assert st["status"] == "done", f"Scan failed: {st}"
+        assert "lanes" in st and set(st["lanes"].keys()) == {"gpu", "cpu", "download"}
         scan_res = st["result"]
         print(f"[OK] Unified NTQQ + Legacy Group2/C2C Scan finished: {scan_res}")
         # Verify BOTH NTQQ Thumb AND Legacy Group2 `.jpg.t` paired thumbs were skipped!
