@@ -280,7 +280,22 @@ def run_verification() -> None:
         assert r_undo["restored"] == 1 and Path(top_waste["path"]).exists(), "Undo restore failed!"
         print("[OK] Reversible quarantine move + 100% Undo restore verified")
 
-        # 8. Dashboard stats check
+        # 8. Dashboard stats check & OOM auto-backoff unit test
+        from backend.pipeline.ai_engine import _run_oom_safe
+
+        mb = [8]
+        calls: list[int] = []
+
+        def fake_gpu(sub):
+            calls.append(len(sub))
+            if len(sub) > 2:
+                raise RuntimeError("BFCArena::AllocateRawInternal Available memory of 900MB < 1888MB")
+            return np.ones((len(sub), 4), dtype=np.float32)
+
+        out_oom = _run_oom_safe(list(range(7)), lambda: mb[0], lambda v: mb.__setitem__(0, v), fake_gpu)
+        assert out_oom.shape == (7, 4) and mb[0] == 2
+        print(f"[OK] CUDA OOM automatic micro-batch backoff verified: {calls} -> final mb={mb[0]}")
+
         dash = client.get("/api/dashboard").json()
         assert dash["summary"]["total_count"] >= 7
         print("[OK] Dashboard stats endpoint verified")

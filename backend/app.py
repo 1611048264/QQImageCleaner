@@ -386,7 +386,7 @@ def query_images(req: ImageQueryReq) -> dict[str, Any]:
                 detail="开放语义搜图需要先下载 SigLIP 2 模型并完成特征提取（也可使用标签筛选或 OCR 搜字）",
             )
         cfg = load_config()
-        siglip = SigLIP2Engine(device=cfg.device)
+        siglip = SigLIP2Engine(device="cpu", load_vision=False, load_text=True)
         try:
             q_vec = siglip.encode_texts([req.semantic_query.strip()])[0]
         finally:
@@ -576,7 +576,7 @@ def api_custom_zeroshot_tag(req: CustomZeroShotTagReq) -> dict[str, Any]:
     tname = req.tag_name.strip()
     if ":" not in tname:
         tname = f"custom:{tname}"
-    siglip = SigLIP2Engine(device=cfg.device)
+    siglip = SigLIP2Engine(device="cpu", load_vision=False, load_text=True)
     try:
         q_vec = siglip.encode_texts([req.prompt.strip()])[0]
     finally:

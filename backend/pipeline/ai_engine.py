@@ -53,10 +53,14 @@ from backend.storage.vector_store import VectorStore
 ProgressCallback = Callable[[dict[str, Any]], None]
 
 
-def build_ort_session(onnx_path: Path, device: str = "auto") -> ort.InferenceSession:
-    """Create ONNX Runtime session preferring CUDA (8GB VRAM tuned) with safe CPU fallback."""
+def build_ort_session(
+    onnx_path: Path, device: str = "auto", vram_limit_gb: float = 5.5
+) -> ort.InferenceSession:
+    """Create ONNX Runtime session preferring CUDA (with strict per-session VRAM cap) & CPU fallback."""
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.enable_mem_pattern = True
+    opts.enable_mem_reuse = True
     opts.intra_op_num_threads = max(2, min(8, (os.cpu_count() or 4)))
 
     available = ort.get_available_providers()
@@ -69,7 +73,7 @@ def build_ort_session(onnx_path: Path, device: str = "auto") -> ort.InferenceSes
                 {
                     "device_id": 0,
                     "arena_extend_strategy": "kSameAsRequested",
-                    "gpu_mem_limit": int(6.8 * 1024 * 1024 * 1024),  # Safe cap for 8GB GPU
+                    "gpu_mem_limit": int(max(0.5, vram_limit_gb) * 1024 * 1024 * 1024),
                     "cudnn_conv_algo_search": "HEURISTIC",
                     "do_copy_in_default_stream": True,
                 },
@@ -77,6 +81,39 @@ def build_ort_session(onnx_path: Path, device: str = "auto") -> ort.InferenceSes
         )
     providers.append("CPUExecutionProvider")
     return ort.InferenceSession(str(onnx_path), sess_options=opts, providers=providers)
+
+
+def _is_cuda_oom_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(k in msg for k in ("bfcarena", "allocaterawinternal", "out of memory", "cuda_error_out_of_memory", "available memory"))
+
+
+def _run_oom_safe(
+    items: list[Any],
+    get_mb: Callable[[], int],
+    set_mb: Callable[[int], None],
+    fn: Callable[[list[Any]], np.ndarray],
+) -> np.ndarray:
+    """Run micro-batched inference with automatic halving backoff on CUDA BFCArena OOM."""
+    n = len(items)
+    if n == 0:
+        return np.empty((0, 0), dtype=np.float32)
+    parts: list[np.ndarray] = []
+    pos = 0
+    while pos < n:
+        mb = max(1, get_mb())
+        sub = items[pos : pos + mb]
+        try:
+            parts.append(fn(sub))
+            pos += len(sub)
+        except Exception as exc:
+            if _is_cuda_oom_error(exc) and mb > 1:
+                new_mb = max(1, mb // 2)
+                set_mb(new_mb)
+                gc.collect()
+                continue
+            raise
+    return np.concatenate(parts, axis=0)
 
 
 def _match_input_dtype(arr: np.ndarray, session: ort.InferenceSession, input_idx: int = 0) -> np.ndarray:
@@ -222,31 +259,68 @@ def preprocess_wd14_rgb(img: Image.Image, size: int = 448) -> np.ndarray:
 
 
 class SigLIP2Engine:
-    """Lightweight ONNX wrapper for SigLIP 2 vision + text encoding."""
+    """Lightweight ONNX wrapper for SigLIP 2 vision (GPU) + lazy CPU text encoding (0 VRAM)."""
 
-    def __init__(self, device: str = "auto") -> None:
-        mdir = MODELS_DIR / "siglip2"
-        self.vision_sess = build_ort_session(mdir / "vision_model.onnx", device=device)
-        self.text_sess = build_ort_session(mdir / "text_model.onnx", device=device)
-        self.tokenizer = Tokenizer.from_file(str(mdir / "tokenizer.json"))
-        self.vision_in = self.vision_sess.get_inputs()[0].name
-        self.vision_outs = [o.name for o in self.vision_sess.get_outputs()]
+    def __init__(
+        self,
+        device: str = "auto",
+        *,
+        load_vision: bool = True,
+        load_text: bool = False,
+        vram_limit_gb: float = 2.0,
+        max_batch: int = 32,
+    ) -> None:
+        self.mdir = MODELS_DIR / "siglip2"
+        self.max_batch = max(1, max_batch)
+        self.vision_sess: ort.InferenceSession | None = None
+        self.text_sess: ort.InferenceSession | None = None
+        self.tokenizer: Tokenizer | None = None
+        self.vision_in = ""
+        self.vision_outs: list[str] = []
+        self.text_in = ""
+        self.text_outs: list[str] = []
+        self.max_len = 64
+
+        if load_vision:
+            self.vision_sess = build_ort_session(
+                self.mdir / "vision_model.onnx", device=device, vram_limit_gb=vram_limit_gb
+            )
+            self.vision_in = self.vision_sess.get_inputs()[0].name
+            self.vision_outs = [o.name for o in self.vision_sess.get_outputs()]
+        if load_text:
+            self._ensure_text()
+
+    def _ensure_text(self) -> None:
+        if self.text_sess is not None:
+            return
+        # Run tiny text encoder on CPU: < 100ms for 60 prompts, 0 MB GPU VRAM, never conflicts with GPU!
+        self.text_sess = build_ort_session(self.mdir / "text_model.onnx", device="cpu")
+        self.tokenizer = Tokenizer.from_file(str(self.mdir / "tokenizer.json"))
         self.text_in = self.text_sess.get_inputs()[0].name
         self.text_outs = [o.name for o in self.text_sess.get_outputs()]
-        # Detect expected text sequence length (SigLIP 2 standard = 64)
         shape = self.text_sess.get_inputs()[0].shape
         self.max_len = int(shape[1]) if len(shape) > 1 and isinstance(shape[1], int) else 64
 
-    def encode_images(self, pil_images: list[Image.Image]) -> np.ndarray:
-        batch = np.stack([preprocess_siglip_rgb(im) for im in pil_images], axis=0)
+    def _encode_vision_chunk(self, sub: list[Image.Image]) -> np.ndarray:
+        assert self.vision_sess is not None
+        batch = np.stack([preprocess_siglip_rgb(im) for im in sub], axis=0)
         inp = _match_input_dtype(batch, self.vision_sess, 0)
         outs = self.vision_sess.run(None, {self.vision_in: inp})
         emb = _extract_embedding_output(outs, self.vision_outs)
         norms = np.maximum(np.linalg.norm(emb, axis=-1, keepdims=True), 1e-8)
         return emb / norms
 
+    def encode_images(self, pil_images: list[Image.Image]) -> np.ndarray:
+        return _run_oom_safe(
+            pil_images,
+            lambda: self.max_batch,
+            lambda v: setattr(self, "max_batch", v),
+            self._encode_vision_chunk,
+        )
+
     def encode_texts(self, texts: list[str]) -> np.ndarray:
-        # SigLIP 2 prefers lowercase prompts padded to fixed length 64
+        self._ensure_text()
+        assert self.text_sess is not None and self.tokenizer is not None
         pad_id = self.tokenizer.token_to_id("<pad>")
         if pad_id is None:
             pad_id = self.tokenizer.token_to_id("</s>") or 1
@@ -259,7 +333,6 @@ class SigLIP2Engine:
             ids_batch[i, : len(toks)] = toks
 
         feed: dict[str, Any] = {self.text_in: ids_batch}
-        # Supply attention_mask if the exported text graph expects it
         for inp in self.text_sess.get_inputs()[1:]:
             if "mask" in inp.name.lower():
                 feed[inp.name] = (ids_batch != pad_id).astype(np.int64)
@@ -269,27 +342,36 @@ class SigLIP2Engine:
         return emb / norms
 
     def close(self) -> None:
-        del self.vision_sess
-        del self.text_sess
+        self.vision_sess = None
+        self.text_sess = None
         gc.collect()
 
 
 class DINOv2Engine:
     """Lightweight ONNX wrapper for DINOv2 global + 1+4 local tile encoding."""
 
-    def __init__(self, device: str = "auto") -> None:
+    def __init__(self, device: str = "auto", *, vram_limit_gb: float = 1.5, max_batch: int = 32) -> None:
         mdir = MODELS_DIR / "dinov2"
-        self.sess = build_ort_session(mdir / "model.onnx", device=device)
+        self.max_batch = max(1, max_batch)
+        self.sess = build_ort_session(mdir / "model.onnx", device=device, vram_limit_gb=vram_limit_gb)
         self.in_name = self.sess.get_inputs()[0].name
         self.out_names = [o.name for o in self.sess.get_outputs()]
 
-    def encode_images(self, pil_images: list[Image.Image]) -> np.ndarray:
-        batch = np.stack([preprocess_dino_rgb(im) for im in pil_images], axis=0)
+    def _encode_chunk(self, sub: list[Image.Image]) -> np.ndarray:
+        batch = np.stack([preprocess_dino_rgb(im) for im in sub], axis=0)
         inp = _match_input_dtype(batch, self.sess, 0)
         outs = self.sess.run(None, {self.in_name: inp})
         emb = _extract_embedding_output(outs, self.out_names)
         norms = np.maximum(np.linalg.norm(emb, axis=-1, keepdims=True), 1e-8)
         return emb / norms
+
+    def encode_images(self, pil_images: list[Image.Image]) -> np.ndarray:
+        return _run_oom_safe(
+            pil_images,
+            lambda: self.max_batch,
+            lambda v: setattr(self, "max_batch", v),
+            self._encode_chunk,
+        )
 
     def close(self) -> None:
         del self.sess
@@ -297,11 +379,14 @@ class DINOv2Engine:
 
 
 class WD14TaggerEngine:
-    """WD14 SwinV2 v3 ONNX tagger: 10,000+ tags + characters + native 4-level NSFW ratings."""
+    """WD14 SwinV2 v3 ONNX tagger: 10,000+ tags + characters + native 4-level NSFW ratings.
+    Caps micro-batch at 8 by default because 448x448 FP32 SwinV2 attention activations are ~40MB/image.
+    """
 
-    def __init__(self, device: str = "auto") -> None:
+    def __init__(self, device: str = "auto", *, vram_limit_gb: float = 2.8, max_batch: int = 8) -> None:
         mdir = MODELS_DIR / "wd14_v3"
-        self.sess = build_ort_session(mdir / "model.onnx", device=device)
+        self.max_batch = max(1, max_batch)
+        self.sess = build_ort_session(mdir / "model.onnx", device=device, vram_limit_gb=vram_limit_gb)
         self.in_name = self.sess.get_inputs()[0].name
         in_shape = self.sess.get_inputs()[0].shape
         self.img_size = int(in_shape[1]) if len(in_shape) == 4 and isinstance(in_shape[1], int) else 448
@@ -318,6 +403,11 @@ class WD14TaggerEngine:
         self.general_indices = [i for i, c in enumerate(self.tag_cats) if c == 0]
         self.char_indices = [i for i, c in enumerate(self.tag_cats) if c == 4]
 
+    def _run_chunk(self, sub: list[Image.Image]) -> np.ndarray:
+        batch = np.stack([preprocess_wd14_rgb(im, self.img_size) for im in sub], axis=0)
+        inp = _match_input_dtype(batch, self.sess, 0)
+        return self.sess.run(None, {self.in_name: inp})[0].astype(np.float32)
+
     def predict_batch(
         self,
         pil_images: list[Image.Image],
@@ -325,14 +415,16 @@ class WD14TaggerEngine:
         char_thresh: float = 0.75,
         max_tags: int = 35,
     ) -> list[dict[str, Any]]:
-        batch = np.stack([preprocess_wd14_rgb(im, self.img_size) for im in pil_images], axis=0)
-        inp = _match_input_dtype(batch, self.sess, 0)
-        probs = self.sess.run(None, {self.in_name: inp})[0].astype(np.float32)
+        probs = _run_oom_safe(
+            pil_images,
+            lambda: self.max_batch,
+            lambda v: setattr(self, "max_batch", v),
+            self._run_chunk,
+        )
 
         results: list[dict[str, Any]] = []
         for row in probs:
             ratings = {self.tag_names[i]: float(row[i]) for i in self.rating_indices}
-            # Determine top 4-level rating
             best_rating = max(ratings.items(), key=lambda x: x[1])[0] if ratings else "general"
             nsfw_score = float(
                 ratings.get("explicit", 0.0)
@@ -342,14 +434,12 @@ class WD14TaggerEngine:
             nsfw_score = min(1.0, max(0.0, nsfw_score))
 
             tags: list[tuple[str, str, str, float]] = []
-            # Characters first (high value!)
             char_hits = [(i, float(row[i])) for i in self.char_indices if row[i] >= char_thresh]
             char_hits.sort(key=lambda x: x[1], reverse=True)
             for idx, sc in char_hits[:5]:
                 tname = self.tag_names[idx]
                 tags.append((f"char:{tname}", f"角色:{translate_wd14_tag(tname)}", "char", sc))
 
-            # General fine-grained tags
             gen_hits = [(i, float(row[i])) for i in self.general_indices if row[i] >= general_thresh]
             gen_hits.sort(key=lambda x: x[1], reverse=True)
             for idx, sc in gen_hits[:max_tags]:
@@ -374,9 +464,10 @@ class WD14TaggerEngine:
 class NSFW3DEngine:
     """Dedicated realistic/3D NSFW classifier (Falconsai ViT ONNX)."""
 
-    def __init__(self, device: str = "auto") -> None:
+    def __init__(self, device: str = "auto", *, vram_limit_gb: float = 1.2, max_batch: int = 24) -> None:
         mdir = MODELS_DIR / "nsfw_3d"
-        self.sess = build_ort_session(mdir / "model.onnx", device=device)
+        self.max_batch = max(1, max_batch)
+        self.sess = build_ort_session(mdir / "model.onnx", device=device, vram_limit_gb=vram_limit_gb)
         self.in_name = self.sess.get_inputs()[0].name
         self.nsfw_idx = 1
         cfg_path = mdir / "config.json"
@@ -390,11 +481,18 @@ class NSFW3DEngine:
             except Exception:
                 pass
 
-    def predict_batch(self, pil_images: list[Image.Image]) -> list[tuple[str, float]]:
-        batch = np.stack([preprocess_siglip_rgb(im, 224) for im in pil_images], axis=0)
+    def _run_chunk(self, sub: list[Image.Image]) -> np.ndarray:
+        batch = np.stack([preprocess_siglip_rgb(im, 224) for im in sub], axis=0)
         inp = _match_input_dtype(batch, self.sess, 0)
-        logits = self.sess.run(None, {self.in_name: inp})[0].astype(np.float32)
-        # Softmax
+        return self.sess.run(None, {self.in_name: inp})[0].astype(np.float32)
+
+    def predict_batch(self, pil_images: list[Image.Image]) -> list[tuple[str, float]]:
+        logits = _run_oom_safe(
+            pil_images,
+            lambda: self.max_batch,
+            lambda v: setattr(self, "max_batch", v),
+            self._run_chunk,
+        )
         ex = np.exp(logits - logits.max(axis=-1, keepdims=True))
         probs = ex / np.maximum(ex.sum(axis=-1, keepdims=True), 1e-8)
 
@@ -560,7 +658,7 @@ def run_siglip_zero_shot_tagging(
     if on_progress:
         on_progress({"stage": "zeroshot", "message": "正在用 SigLIP 2 矩阵点积给全库打分类/多维中文Tag/美学分...", "done": 0, "total": vectors.count})
 
-    siglip = SigLIP2Engine(device=cfg.device)
+    siglip = SigLIP2Engine(device="cpu", load_vision=False, load_text=True)
     try:
         cat_vecs = siglip.encode_texts([c[2] for c in CATEGORY_DEFS])
         tag_bank = custom_prompts if custom_prompts else SIGLIP_TAG_BANK
@@ -988,10 +1086,10 @@ def run_fused_ai_pipeline(
         if on_progress:
             on_progress({"stage": "fused", "message": f"正在加载合批模型 ({mode_label})...", "done": 0, "total": total})
 
-        siglip = SigLIP2Engine(device=cfg.device) if use_siglip else None
-        dino = DINOv2Engine(device=cfg.device) if use_dino else None
-        wd14 = WD14TaggerEngine(device=cfg.device) if use_wd14 else None
-        nsfw3d = NSFW3DEngine(device=cfg.device) if use_nsfw3d else None
+        siglip = SigLIP2Engine(device=cfg.device, load_vision=True, load_text=False, vram_limit_gb=1.5, max_batch=24) if use_siglip else None
+        dino = DINOv2Engine(device=cfg.device, vram_limit_gb=1.1, max_batch=24) if use_dino else None
+        wd14 = WD14TaggerEngine(device=cfg.device, vram_limit_gb=2.5, max_batch=8) if use_wd14 else None
+        nsfw3d = NSFW3DEngine(device=cfg.device, vram_limit_gb=1.0, max_batch=24) if use_nsfw3d else None
 
         rating_defs = [
             ("rating:general", "尺度:全年龄", "rating"),
