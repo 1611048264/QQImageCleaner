@@ -1,18 +1,21 @@
 import React, { useEffect, useState } from "react";
-import { Layers, Copy, Check, Trash2, ArrowRight, ChevronLeft, ChevronRight } from "lucide-react";
+import { Layers, Copy, Check, Trash2, ArrowRight, ChevronLeft, ChevronRight, EyeOff } from "lucide-react";
 import { apiFetch, thumbUrl } from "../api";
-import { CATEGORY_LABELS, formatBytes } from "../types";
+import { LightboxModal } from "../components/LightboxModal";
+import { CATEGORY_LABELS, formatBytes, isNsfwRating } from "../types";
 
 interface Props {
   privacyMode: boolean;
   onOpenClusterInGallery: (clusterId: number) => void;
+  onOpenDupGroupInGallery: (dupGroupId: number) => void;
 }
 
-export const ClustersPage: React.FC<Props> = ({ privacyMode, onOpenClusterInGallery }) => {
+export const ClustersPage: React.FC<Props> = ({ privacyMode, onOpenClusterInGallery, onOpenDupGroupInGallery }) => {
   const [mode, setMode] = useState<"clusters" | "duplicates">("clusters");
   const [page, setPage] = useState(1);
   const [data, setData] = useState<any>({ total: 0, items: [] });
   const [loading, setLoading] = useState(false);
+  const [lightboxId, setLightboxId] = useState<number | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -140,26 +143,49 @@ export const ClustersPage: React.FC<Props> = ({ privacyMode, onOpenClusterInGall
                 <span className="text-amber-300">可释放 {formatBytes(g.reclaimable_bytes)}</span>
               </div>
               <div className="grid grid-cols-4 gap-2">
-                {(g.members || []).map((m: any) => (
-                  <div key={m.id} className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
-                    <img src={thumbUrl(m.id)} className="h-24 w-full object-cover" loading="lazy" />
-                    <div className="p-1 text-[10px]">
-                      <div className={m.is_primary_in_dup ? "font-semibold text-emerald-400" : "text-rose-400"}>
-                        {m.is_primary_in_dup ? "★ 保留主图" : "重复副本"}
+                {(g.members || []).map((m: any) => {
+                  const blur = privacyMode && isNsfwRating(m.nsfw_rating);
+                  return (
+                    <div
+                      key={m.id}
+                      onClick={() => setLightboxId(m.id)}
+                      className="cursor-pointer overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 transition hover:border-indigo-500"
+                      title="点击放大查看详情"
+                    >
+                      <div className="relative h-24 w-full">
+                        <img
+                          src={thumbUrl(m.id)}
+                          className={`h-full w-full object-cover ${blur ? "blur-xl brightness-50" : ""}`}
+                          loading="lazy"
+                        />
+                        {blur && <EyeOff className="absolute left-1/2 top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 text-rose-300" />}
                       </div>
-                      <div className="text-zinc-400">
-                        {m.width}×{m.height} · {formatBytes(m.file_size)}
+                      <div className="p-1 text-[10px]">
+                        <div className={m.is_primary_in_dup ? "font-semibold text-emerald-400" : "text-rose-400"}>
+                          {m.is_primary_in_dup ? "★ 保留主图" : "重复副本"}
+                        </div>
+                        <div className="text-zinc-400">
+                          {m.width}×{m.height} · {formatBytes(m.file_size)}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
-              <button
-                onClick={() => markDupTrash(g.dup_group_id)}
-                className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg bg-rose-600/80 py-1.5 text-xs font-medium text-white hover:bg-rose-500"
-              >
-                <Trash2 className="h-3.5 w-3.5" /> 仅保留最高清主图，其余副本标待删
-              </button>
+              <div className="mt-3 flex gap-2">
+                <button
+                  onClick={() => onOpenDupGroupInGallery(g.dup_group_id)}
+                  className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-zinc-800 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+                >
+                  查看组内全部 ({g.count} 张) <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  onClick={() => markDupTrash(g.dup_group_id)}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-rose-600/80 py-1.5 text-xs font-medium text-white hover:bg-rose-500"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> 仅留主图，删其余副本
+                </button>
+              </div>
             </div>
           ))}
         </div>
@@ -185,6 +211,8 @@ export const ClustersPage: React.FC<Props> = ({ privacyMode, onOpenClusterInGall
           下一页 <ChevronRight className="h-3.5 w-3.5" />
         </button>
       </div>
+
+      <LightboxModal imageId={lightboxId} onClose={() => setLightboxId(null)} onStatusChanged={() => load()} />
     </div>
   );
 };

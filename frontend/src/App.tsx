@@ -235,6 +235,10 @@ export const App: React.FC = () => {
               setGalleryInitFilters({ cluster_id: cid });
               setTab("gallery");
             }}
+            onOpenDupGroupInGallery={(gid) => {
+              setGalleryInitFilters({ dup_group_id: gid, sort_by: "file_size" });
+              setTab("gallery");
+            }}
           />
         )}
         {tab === "samples" && <SampleLabPage privacyMode={privacyMode} />}

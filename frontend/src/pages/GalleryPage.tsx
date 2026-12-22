@@ -49,6 +49,7 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
   const [minDup, setMinDup] = useState<string>("");
   const [preset, setPreset] = useState<string>("");
   const [clusterId, setClusterId] = useState<number | null>(null);
+  const [dupGroupId, setDupGroupId] = useState<number | null>(null);
   const [semanticQuery, setSemanticQuery] = useState<string>("");
   const [ocrQuery, setOcrQuery] = useState<string>("");
   const [sortBy, setSortBy] = useState<string>("id");
@@ -99,6 +100,7 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
     setNsfwRatings(initialFilters.nsfw_ratings || []);
     setNsfwMediums(initialFilters.nsfw_mediums || []);
     setClusterId(initialFilters.cluster_id ?? null);
+    setDupGroupId(initialFilters.dup_group_id ?? null);
     setSortBy(initialFilters.sort_by || "id");
     setPage(1);
     onConsumeInitialFilters?.();
@@ -128,6 +130,7 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
       if (minDup !== "") payload.min_dup_count = Number(minDup);
       if (preset) payload.preset = preset;
       if (clusterId != null) payload.cluster_id = clusterId;
+      if (dupGroupId != null) payload.dup_group_id = dupGroupId;
       if (semanticQuery.trim()) payload.semantic_query = semanticQuery.trim();
       if (ocrQuery.trim()) payload.ocr_query = ocrQuery.trim();
 
@@ -147,7 +150,7 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
     }
   }, [
     page, userStatus, categories, nsfwRatings, nsfwMediums, includeTags, excludeTags, includeMode,
-    minSizeKb, minInfo, maxInfo, minAes, minDup, preset, clusterId, semanticQuery, ocrQuery, sortBy, sortDir,
+    minSizeKb, minInfo, maxInfo, minAes, minDup, preset, clusterId, dupGroupId, semanticQuery, ocrQuery, sortBy, sortDir,
   ]);
 
   useEffect(() => {
@@ -275,6 +278,7 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
     setMinDup("");
     setPreset("");
     setClusterId(null);
+    setDupGroupId(null);
     setSemanticQuery("");
     setOcrQuery("");
     setSortBy("id");
@@ -322,8 +326,8 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
           />
         </div>
 
-        {/* Active Preset / Cluster Badge */}
-        {(preset || clusterId !== null) && (
+        {/* Active Preset / Cluster / Dup Group Badge */}
+        {(preset || clusterId !== null || dupGroupId !== null) && (
           <div className="mt-2 flex flex-wrap gap-1">
             {preset && (
               <span className="inline-flex items-center gap-1 rounded bg-indigo-500/20 px-2 py-0.5 text-indigo-200">
@@ -335,6 +339,12 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
               <span className="inline-flex items-center gap-1 rounded bg-indigo-500/20 px-2 py-0.5 text-indigo-200">
                 相似簇 #{clusterId}
                 <X className="h-3 w-3 cursor-pointer" onClick={() => setClusterId(null)} />
+              </span>
+            )}
+            {dupGroupId !== null && (
+              <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-2 py-0.5 text-amber-200">
+                重复组 #{dupGroupId} (全部成员)
+                <X className="h-3 w-3 cursor-pointer" onClick={() => setDupGroupId(null)} />
               </span>
             )}
           </div>
@@ -593,6 +603,21 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
             >
               全选本页
             </button>
+            {dupGroupId !== null && (
+              <button
+                onClick={async () => {
+                  const res = await apiFetch("/api/images/batch-status-filter", {
+                    method: "POST",
+                    body: JSON.stringify({ dup_group_id: dupGroupId, status: "trash", keep_primary_in_dup: true }),
+                  });
+                  alert(`已将本重复组除主图外的 ${res.updated} 张副本标记为待删！`);
+                  fetchImages();
+                }}
+                className="flex items-center gap-1 rounded bg-rose-600/85 px-2.5 py-1 font-medium text-white hover:bg-rose-500"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> 仅留主图，删本组其余副本
+              </button>
+            )}
             {selected.size > 0 && (
               <>
                 <span className="text-indigo-300">已选 {selected.size} 张</span>
@@ -735,9 +760,22 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
                                 </span>
                               )}
                               {img.dup_count > 1 && (
-                                <span className="rounded bg-amber-600/85 px-1.5 py-0.5 text-[10px] text-white">
-                                  ×{img.dup_count}
-                                </span>
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setDupGroupId(img.dup_group_id);
+                                    setSortBy("file_size");
+                                    setPage(1);
+                                  }}
+                                  title="点击查看该重复组的全部图片"
+                                  className="rounded bg-amber-600/90 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-amber-500"
+                                >
+                                  {dupGroupId !== null
+                                    ? img.is_primary_in_dup
+                                      ? "★ 保留主图"
+                                      : "重复副本"
+                                    : `×${img.dup_count}`}
+                                </button>
                               )}
                             </div>
 
