@@ -312,15 +312,30 @@ def _load_tiny_rgb16(thumbs: ThumbStore, image_id: int, cache: OrderedDict[int, 
     return arr
 
 
-def _rgb16_similar(a: np.ndarray | None, b: np.ndarray | None, max_mad: float = 12.0, max_p90: float = 28.0) -> bool:
+def _rgb16_similar(
+    a: np.ndarray | None,
+    b: np.ndarray | None,
+    max_mad: float = 10.0,
+    max_p90: float = 24.0,
+    min_corr: float = 0.92,
+) -> bool:
+    """Verify two 16x16 RGB thumbnails match in both absolute color (MAD/p90) and spatial structure (Pearson r)."""
     if a is None or b is None:
-        return True
+        return False
     diff = np.abs(a - b)
     if float(diff.mean()) > max_mad:
         return False
     if float(np.percentile(diff, 90)) > max_p90:
         return False
-    return True
+    af = a.astype(np.float32).ravel()
+    bf = b.astype(np.float32).ravel()
+    af -= af.mean()
+    bf -= bf.mean()
+    denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
+    if denom < 1e-4:
+        # Both are nearly uniform solid colors -> rely on exact BLAKE3 only, never perceptual merge
+        return False
+    return float(np.dot(af, bf) / denom) >= min_corr
 
 
 def run_dedup_grouping(
