@@ -606,25 +606,45 @@ def api_custom_zeroshot_tag(req: CustomZeroShotTagReq) -> dict[str, Any]:
 @app.get("/api/clusters")
 def api_clusters(
     page: int = 1,
-    page_size: int = 24,
+    page_size: int = 36,
     min_size: int = 2,
     category: str = "all",
     hide_nsfw: bool = True,
+    sort_by: str = "count",
+    sort_dir: str = "desc",
+    preview_limit: int = 9,
 ) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
     return db.list_clusters(
-        page=page,
-        page_size=max(1, min(page_size, 200)),
-        min_size=min_size,
+        page=max(1, page),
+        page_size=max(1, min(page_size, 500)),
+        min_size=max(1, min_size),
         category=category,
         hide_nsfw=hide_nsfw,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+        preview_limit=max(1, min(preview_limit, 24)),
     )
 
 
 @app.get("/api/duplicates")
-def api_duplicates(page: int = 1, page_size: int = 24, hide_nsfw: bool = True) -> dict[str, Any]:
+def api_duplicates(
+    page: int = 1,
+    page_size: int = 36,
+    hide_nsfw: bool = True,
+    sort_by: str = "reclaimable_bytes",
+    sort_dir: str = "desc",
+    preview_limit: int = 8,
+) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
-    return db.list_duplicate_groups(page=page, page_size=max(1, min(page_size, 200)), hide_nsfw=hide_nsfw)
+    return db.list_duplicate_groups(
+        page=max(1, page),
+        page_size=max(1, min(page_size, 500)),
+        hide_nsfw=hide_nsfw,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+        preview_limit=max(1, min(preview_limit, 24)),
+    )
 
 
 # =====================================================================

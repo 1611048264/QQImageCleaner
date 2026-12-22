@@ -806,10 +806,13 @@ class Database:
         self,
         *,
         page: int = 1,
-        page_size: int = 24,
+        page_size: int = 36,
         min_size: int = 2,
         category: str | None = None,
         hide_nsfw: bool = True,
+        sort_by: str = "count",
+        sort_dir: str = "desc",
+        preview_limit: int = 9,
     ) -> dict[str, Any]:
         where = ["corrupted = 0", "cluster_id >= 0"]
         params: list[Any] = []
@@ -819,6 +822,24 @@ class Database:
         if hide_nsfw:
             where.append("nsfw_rating IN ('general', 'sensitive')")
         where_sql = " AND ".join(where)
+
+        allowed_sorts = {
+            "count": "count",
+            "total_bytes": "total_bytes",
+            "unreviewed_count": "unreviewed_count",
+            "avg_waste": "avg_waste",
+            "avg_aesthetic": "avg_aesthetic",
+            "avg_info": "avg_info",
+            "keep_count": "keep_count",
+            "trash_count": "trash_count",
+            "cluster_id": "cluster_id",
+        }
+        order_col = allowed_sorts.get(sort_by, "count")
+        direction = "ASC" if sort_dir.lower() == "asc" else "DESC"
+        if order_col == "cluster_id":
+            order_clause = f"cluster_id {direction}"
+        else:
+            order_clause = f"{order_col} {direction}, count DESC, cluster_id ASC"
 
         with self.read() as conn:
             total = conn.execute(
@@ -841,14 +862,16 @@ class Database:
                     COALESCE(SUM(file_size), 0) AS total_bytes,
                     AVG(info_score) AS avg_info,
                     AVG(aesthetic_score) AS avg_aesthetic,
+                    AVG(waste_score) AS avg_waste,
                     SUM(CASE WHEN user_status='keep' THEN 1 ELSE 0 END) AS keep_count,
                     SUM(CASE WHEN user_status='trash' THEN 1 ELSE 0 END) AS trash_count,
+                    SUM(CASE WHEN user_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed_count,
                     MIN(primary_category) AS sample_category
                 FROM images
                 WHERE {where_sql}
                 GROUP BY cluster_id
                 HAVING COUNT(*) >= ?
-                ORDER BY count DESC
+                ORDER BY {order_clause}
                 LIMIT ? OFFSET ?
                 """,
                 [*params, min_size, page_size, offset],
@@ -861,24 +884,55 @@ class Database:
                     f"""
                     SELECT id, nsfw_rating, user_status FROM images
                     WHERE {where_sql} AND cluster_id = ?
-                    ORDER BY aesthetic_score DESC LIMIT 6
+                    ORDER BY aesthetic_score DESC, id DESC LIMIT ?
                     """,
-                    [*params, g["cluster_id"]],
+                    [*params, g["cluster_id"], preview_limit],
                 ).fetchall()
                 d["preview_ids"] = [t["id"] for t in thumbs]
                 d["avg_info"] = round(float(d["avg_info"] or 0), 1)
                 d["avg_aesthetic"] = round(float(d["avg_aesthetic"] or 0), 1)
+                d["avg_waste"] = round(float(d["avg_waste"] or 0), 1)
                 result.append(d)
 
-        return {"total": total, "page": page, "page_size": page_size, "items": result}
+        return {
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "sort_by": order_col,
+            "sort_dir": direction.lower(),
+            "preview_limit": preview_limit,
+            "items": result,
+        }
 
     def list_duplicate_groups(
-        self, *, page: int = 1, page_size: int = 24, hide_nsfw: bool = True
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 36,
+        hide_nsfw: bool = True,
+        sort_by: str = "reclaimable_bytes",
+        sort_dir: str = "desc",
+        preview_limit: int = 8,
     ) -> dict[str, Any]:
         where = ["corrupted = 0", "dup_group_id > 0", "dup_count > 1"]
         if hide_nsfw:
             where.append("nsfw_rating IN ('general', 'sensitive')")
         where_sql = " AND ".join(where)
+
+        allowed_sorts = {
+            "reclaimable_bytes": "reclaimable_bytes",
+            "count": "count",
+            "total_bytes": "total_bytes",
+            "unreviewed_count": "unreviewed_count",
+            "dup_group_id": "dup_group_id",
+        }
+        order_col = allowed_sorts.get(sort_by, "reclaimable_bytes")
+        direction = "ASC" if sort_dir.lower() == "asc" else "DESC"
+        if order_col == "dup_group_id":
+            order_clause = f"dup_group_id {direction}"
+        else:
+            order_clause = f"{order_col} {direction}, count DESC, dup_group_id ASC"
+
         with self.read() as conn:
             total = conn.execute(
                 f"SELECT COUNT(DISTINCT dup_group_id) FROM images WHERE {where_sql}"
@@ -890,12 +944,13 @@ class Database:
                     dup_group_id,
                     COUNT(*) AS count,
                     COALESCE(SUM(file_size), 0) AS total_bytes,
-                    COALESCE(SUM(CASE WHEN is_primary_in_dup=0 THEN file_size ELSE 0 END), 0) AS reclaimable_bytes
+                    COALESCE(SUM(CASE WHEN is_primary_in_dup=0 THEN file_size ELSE 0 END), 0) AS reclaimable_bytes,
+                    SUM(CASE WHEN user_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed_count
                 FROM images
                 WHERE {where_sql}
                 GROUP BY dup_group_id
                 HAVING COUNT(*) > 1
-                ORDER BY reclaimable_bytes DESC, count DESC
+                ORDER BY {order_clause}
                 LIMIT ? OFFSET ?
                 """,
                 (page_size, offset),
@@ -908,10 +963,18 @@ class Database:
                     """
                     SELECT id, filename, file_size, width, height, is_primary_in_dup, user_status, nsfw_rating
                     FROM images WHERE dup_group_id=? AND corrupted=0
-                    ORDER BY is_primary_in_dup DESC, file_size DESC LIMIT 8
+                    ORDER BY is_primary_in_dup DESC, file_size DESC LIMIT ?
                     """,
-                    (g["dup_group_id"],),
+                    (g["dup_group_id"], preview_limit),
                 ).fetchall()
                 d["members"] = [dict(m) for m in members]
                 items.append(d)
-        return {"total": total, "page": page, "page_size": page_size, "items": items}
+        return {
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "sort_by": order_col,
+            "sort_dir": direction.lower(),
+            "preview_limit": preview_limit,
+            "items": items,
+        }

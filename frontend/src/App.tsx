@@ -29,6 +29,8 @@ const IDLE_JOB: JobState = {
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<string>("dashboard");
+  const [clustersMounted, setClustersMounted] = useState<boolean>(false);
+  const [galleryBackToClusters, setGalleryBackToClusters] = useState<string | null>(null);
   const [privacyMode, setPrivacyMode] = useState<boolean>(true);
   const [nsfwPinRequired, setNsfwPinRequired] = useState<boolean>(false);
   const [authRequired, setAuthRequired] = useState<boolean>(false);
@@ -71,10 +73,17 @@ export const App: React.FC = () => {
     return () => clearInterval(timer);
   }, [authed]);
 
+  const navigateTab = (nextTab: string) => {
+    if (nextTab === "clusters") setClustersMounted(true);
+    if (nextTab === "gallery") setGalleryBackToClusters(null);
+    setTab(nextTab);
+  };
+
   // Global Boss Key (P) toggles Privacy Mode immediately!
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key.toLowerCase() === "p") {
         togglePrivacyMode();
       }
@@ -168,7 +177,7 @@ export const App: React.FC = () => {
               return (
                 <button
                   key={n.id}
-                  onClick={() => setTab(n.id)}
+                  onClick={() => navigateTab(n.id)}
                   className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                     tab === n.id
                       ? "bg-indigo-600 text-white"
@@ -186,7 +195,7 @@ export const App: React.FC = () => {
         <div className="flex items-center gap-2">
           {jobBusy && (
             <button
-              onClick={() => setTab("pipeline")}
+              onClick={() => navigateTab("pipeline")}
               className="flex items-center gap-1.5 rounded-full border border-indigo-500/40 bg-indigo-500/15 px-3 py-1 text-[11px] text-indigo-200"
             >
               <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-400" />
@@ -218,9 +227,10 @@ export const App: React.FC = () => {
         {tab === "dashboard" && (
           <DashboardPage
             privacyMode={privacyMode}
-            onJumpTab={(t) => setTab(t)}
+            onJumpTab={(t) => navigateTab(t)}
             onJumpGallery={(f) => {
               setGalleryInitFilters(f);
+              setGalleryBackToClusters(null);
               setTab("gallery");
             }}
           />
@@ -230,20 +240,27 @@ export const App: React.FC = () => {
             privacyMode={privacyMode}
             initialFilters={galleryInitFilters}
             onConsumeInitialFilters={() => setGalleryInitFilters(null)}
+            backToClustersLabel={galleryBackToClusters}
+            onBackToClusters={() => navigateTab("clusters")}
           />
         )}
-        {tab === "clusters" && (
-          <ClustersPage
-            privacyMode={privacyMode}
-            onOpenClusterInGallery={(cid) => {
-              setGalleryInitFilters({ cluster_id: cid });
-              setTab("gallery");
-            }}
-            onOpenDupGroupInGallery={(gid) => {
-              setGalleryInitFilters({ dup_group_id: gid, sort_by: "file_size" });
-              setTab("gallery");
-            }}
-          />
+        {clustersMounted && (
+          <div className={tab === "clusters" ? "block" : "hidden"}>
+            <ClustersPage
+              active={tab === "clusters"}
+              privacyMode={privacyMode}
+              onOpenClusterInGallery={(cid) => {
+                setGalleryInitFilters({ cluster_id: cid });
+                setGalleryBackToClusters("返回相似簇");
+                setTab("gallery");
+              }}
+              onOpenDupGroupInGallery={(gid) => {
+                setGalleryInitFilters({ dup_group_id: gid, sort_by: "file_size" });
+                setGalleryBackToClusters("返回重复组");
+                setTab("gallery");
+              }}
+            />
+          </div>
         )}
         {tab === "samples" && <SampleLabPage privacyMode={privacyMode} />}
         {tab === "pipeline" && <PipelinePage job={job} onRefreshJob={pollJob} />}

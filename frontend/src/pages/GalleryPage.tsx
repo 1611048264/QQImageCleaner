@@ -31,12 +31,20 @@ interface Props {
   privacyMode: boolean;
   initialFilters?: Record<string, any> | null;
   onConsumeInitialFilters?: () => void;
+  backToClustersLabel?: string | null;
+  onBackToClusters?: () => void;
 }
 
 const GALLERY_PAGE_SIZE_KEY = "qqvault_gallery_page_size";
 const GALLERY_PAGE_SIZE_OPTIONS = [60, 120, 240, 500, 1000, 2000] as const;
 
-export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onConsumeInitialFilters }) => {
+export const GalleryPage: React.FC<Props> = ({
+  privacyMode,
+  initialFilters,
+  onConsumeInitialFilters,
+  backToClustersLabel,
+  onBackToClusters,
+}) => {
   // Filters
   const [userStatus, setUserStatus] = useState<string>("all");
   const [categories, setCategories] = useState<string[]>([]);
@@ -654,6 +662,14 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
         {/* Top Action & Sort Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/80 px-4 py-2 text-xs">
           <div className="flex items-center gap-3">
+            {backToClustersLabel && onBackToClusters && (
+              <button
+                onClick={onBackToClusters}
+                className="flex items-center gap-1 rounded-lg border border-indigo-500/50 bg-indigo-600/20 px-2.5 py-1 font-medium text-indigo-200 hover:bg-indigo-600/35"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" /> {backToClustersLabel}
+              </button>
+            )}
             <span className="font-medium text-zinc-200">
               命中 <strong className="text-indigo-300">{total.toLocaleString()}</strong> 张 ({formatBytes(totalBytes)})
             </span>
