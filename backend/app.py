@@ -397,7 +397,7 @@ def query_images(req: ImageQueryReq) -> dict[str, Any]:
 
     return db.query_images(
         page=req.page,
-        page_size=min(req.page_size, 240),
+        page_size=max(1, min(req.page_size, 2000)),
         user_status=req.user_status,
         categories=req.categories,
         nsfw_ratings=req.nsfw_ratings,
@@ -614,7 +614,7 @@ def api_clusters(
     db, _, _ = ctx.ensure_ready()
     return db.list_clusters(
         page=page,
-        page_size=page_size,
+        page_size=max(1, min(page_size, 200)),
         min_size=min_size,
         category=category,
         hide_nsfw=hide_nsfw,
@@ -624,7 +624,7 @@ def api_clusters(
 @app.get("/api/duplicates")
 def api_duplicates(page: int = 1, page_size: int = 24, hide_nsfw: bool = True) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
-    return db.list_duplicate_groups(page=page, page_size=page_size, hide_nsfw=hide_nsfw)
+    return db.list_duplicate_groups(page=page, page_size=max(1, min(page_size, 200)), hide_nsfw=hide_nsfw)
 
 
 # =====================================================================

@@ -532,33 +532,35 @@ class Database:
                     for it in items:
                         it["search_score"] = round(float(candidate_scores.get(it["id"], 0.0)), 4)
 
-            # Attach top tags for returned items
+            # Attach top tags for returned items (chunked to stay within SQLite variable limits)
             if items:
                 ids = [it["id"] for it in items]
-                ph = ",".join("?" * len(ids))
-                tag_rows = conn.execute(
-                    f"""
-                    SELECT it.image_id, t.name, t.zh_name, t.namespace, it.score, it.source
-                    FROM image_tags it
-                    JOIN tags t ON t.id = it.tag_id
-                    WHERE it.image_id IN ({ph})
-                    ORDER BY it.score DESC
-                    """,
-                    ids,
-                ).fetchall()
                 tag_map: dict[int, list[dict[str, Any]]] = {}
-                for tr in tag_rows:
-                    lst = tag_map.setdefault(tr["image_id"], [])
-                    if len(lst) < 12:
-                        lst.append(
-                            {
-                                "name": tr["name"],
-                                "zh_name": tr["zh_name"] or tr["name"],
-                                "namespace": tr["namespace"],
-                                "score": round(float(tr["score"]), 3),
-                                "source": tr["source"],
-                            }
-                        )
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    tag_rows = conn.execute(
+                        f"""
+                        SELECT it.image_id, t.name, t.zh_name, t.namespace, it.score, it.source
+                        FROM image_tags it
+                        JOIN tags t ON t.id = it.tag_id
+                        WHERE it.image_id IN ({ph})
+                        ORDER BY it.score DESC
+                        """,
+                        chunk,
+                    ).fetchall()
+                    for tr in tag_rows:
+                        lst = tag_map.setdefault(tr["image_id"], [])
+                        if len(lst) < 12:
+                            lst.append(
+                                {
+                                    "name": tr["name"],
+                                    "zh_name": tr["zh_name"] or tr["name"],
+                                    "namespace": tr["namespace"],
+                                    "score": round(float(tr["score"]), 3),
+                                    "source": tr["source"],
+                                }
+                            )
                 for it in items:
                     it["tags"] = tag_map.get(it["id"], [])
 

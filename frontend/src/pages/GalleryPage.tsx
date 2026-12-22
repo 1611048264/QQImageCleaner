@@ -33,6 +33,9 @@ interface Props {
   onConsumeInitialFilters?: () => void;
 }
 
+const GALLERY_PAGE_SIZE_KEY = "qqvault_gallery_page_size";
+const GALLERY_PAGE_SIZE_OPTIONS = [60, 120, 240, 500, 1000, 2000] as const;
+
 export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onConsumeInitialFilters }) => {
   // Filters
   const [userStatus, setUserStatus] = useState<string>("all");
@@ -56,7 +59,29 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
   const [sortBy, setSortBy] = useState<string>("id");
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
   const [page, setPage] = useState<number>(1);
-  const pageSize = 120;
+  const [pageSize, setPageSize] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(GALLERY_PAGE_SIZE_KEY));
+      if (GALLERY_PAGE_SIZE_OPTIONS.includes(saved as (typeof GALLERY_PAGE_SIZE_OPTIONS)[number])) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 120;
+  });
+
+  const handlePageSizeChange = (nextSize: number) => {
+    setPageSize(nextSize);
+    setPage(1);
+    setLightboxIdx(null);
+    setLightboxOverrideId(null);
+    try {
+      localStorage.setItem(GALLERY_PAGE_SIZE_KEY, String(nextSize));
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   // Data
   const [items, setItems] = useState<ImageItem[]>([]);
@@ -154,7 +179,7 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
       setLoading(false);
     }
   }, [
-    page, userStatus, categories, nsfwRatings, nsfwMediums, includeTags, excludeTags, includeMode,
+    page, pageSize, userStatus, categories, nsfwRatings, nsfwMediums, includeTags, excludeTags, includeMode,
     minSizeKb, minInfo, maxInfo, minAes, minDup, preset, dupMode, clusterId, dupGroupId, semanticQuery, ocrQuery, sortBy, sortDir,
   ]);
 
@@ -862,9 +887,23 @@ export const GalleryPage: React.FC<Props> = ({ privacyMode, initialFilters, onCo
         </div>
 
         {/* Pagination Footer */}
-        <div className="flex items-center justify-between border-t border-zinc-800 bg-zinc-900/70 px-4 py-2 text-xs text-zinc-400">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 bg-zinc-900/70 px-4 py-2 text-xs text-zinc-400">
           <span>快捷键: 单击多选 · Shift 区间选 · 双击看详情 · K 保留 · D 待删 · Ctrl+A 全选</span>
           <div className="flex items-center gap-2">
+            <label className="flex items-center gap-1.5 text-zinc-400">
+              <span>每页</span>
+              <select
+                value={pageSize}
+                onChange={(e) => handlePageSizeChange(Number(e.target.value))}
+                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+              >
+                {GALLERY_PAGE_SIZE_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt} 张
+                  </option>
+                ))}
+              </select>
+            </label>
             <button
               disabled={page <= 1}
               onClick={() => setPage((p) => Math.max(1, p - 1))}

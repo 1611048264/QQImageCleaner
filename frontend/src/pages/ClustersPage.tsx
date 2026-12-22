@@ -10,20 +10,44 @@ interface Props {
   onOpenDupGroupInGallery: (dupGroupId: number) => void;
 }
 
+const CLUSTERS_PAGE_SIZE_KEY = "qqvault_clusters_page_size";
+const CLUSTERS_PAGE_SIZE_OPTIONS = [12, 18, 36, 60, 100] as const;
+
 export const ClustersPage: React.FC<Props> = ({ privacyMode, onOpenClusterInGallery, onOpenDupGroupInGallery }) => {
   const [mode, setMode] = useState<"clusters" | "duplicates">("clusters");
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(CLUSTERS_PAGE_SIZE_KEY));
+      if (CLUSTERS_PAGE_SIZE_OPTIONS.includes(saved as (typeof CLUSTERS_PAGE_SIZE_OPTIONS)[number])) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 18;
+  });
   const [data, setData] = useState<any>({ total: 0, items: [] });
   const [loading, setLoading] = useState(false);
   const [lightboxId, setLightboxId] = useState<number | null>(null);
+
+  const handlePageSizeChange = (nextSize: number) => {
+    setPageSize(nextSize);
+    setPage(1);
+    try {
+      localStorage.setItem(CLUSTERS_PAGE_SIZE_KEY, String(nextSize));
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const load = async () => {
     setLoading(true);
     try {
       const url =
         mode === "clusters"
-          ? `/api/clusters?page=${page}&page_size=18&hide_nsfw=${privacyMode}`
-          : `/api/duplicates?page=${page}&page_size=18&hide_nsfw=${privacyMode}`;
+          ? `/api/clusters?page=${page}&page_size=${pageSize}&hide_nsfw=${privacyMode}`
+          : `/api/duplicates?page=${page}&page_size=${pageSize}&hide_nsfw=${privacyMode}`;
       const res = await apiFetch(url);
       setData(res);
     } finally {
@@ -33,7 +57,7 @@ export const ClustersPage: React.FC<Props> = ({ privacyMode, onOpenClusterInGall
 
   useEffect(() => {
     load();
-  }, [mode, page, privacyMode]);
+  }, [mode, page, pageSize, privacyMode]);
 
   const markCluster = async (clusterId: number, status: string) => {
     await apiFetch("/api/images/batch-status-filter", {
@@ -51,7 +75,7 @@ export const ClustersPage: React.FC<Props> = ({ privacyMode, onOpenClusterInGall
     load();
   };
 
-  const totalPages = Math.max(1, Math.ceil((data.total || 0) / 18));
+  const totalPages = Math.max(1, Math.ceil((data.total || 0) / pageSize));
 
   return (
     <div className="mx-auto max-w-7xl space-y-5 p-6">
@@ -192,7 +216,21 @@ export const ClustersPage: React.FC<Props> = ({ privacyMode, onOpenClusterInGall
       )}
 
       {/* Pagination */}
-      <div className="flex items-center justify-center gap-3 text-xs">
+      <div className="flex flex-wrap items-center justify-center gap-3 text-xs">
+        <label className="flex items-center gap-1.5 text-zinc-400">
+          <span>每页</span>
+          <select
+            value={pageSize}
+            onChange={(e) => handlePageSizeChange(Number(e.target.value))}
+            className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+          >
+            {CLUSTERS_PAGE_SIZE_OPTIONS.map((opt) => (
+              <option key={opt} value={opt}>
+                {opt} 组
+              </option>
+            ))}
+          </select>
+        </label>
         <button
           disabled={page <= 1}
           onClick={() => setPage((p) => p - 1)}

@@ -11,6 +11,8 @@ import {
   Check,
   Scissors,
   EyeOff,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import { apiFetch, sampleItemImgUrl, thumbUrl } from "../api";
 import { formatBytes, isNsfwRating, SampleItem, SampleProject } from "../types";
@@ -114,6 +116,9 @@ const SampleCropCard: React.FC<{
   );
 };
 
+const SAMPLE_PAGE_SIZE_KEY = "qqvault_sample_page_size";
+const SAMPLE_PAGE_SIZE_OPTIONS = [60, 120, 180, 400, 1000] as const;
+
 export const SampleLabPage: React.FC<Props> = ({ privacyMode }) => {
   const [projects, setProjects] = useState<SampleProject[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
@@ -123,6 +128,28 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode }) => {
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState("");
   const [minScore, setMinScore] = useState<number>(0.55);
+  const [page, setPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(SAMPLE_PAGE_SIZE_KEY));
+      if (SAMPLE_PAGE_SIZE_OPTIONS.includes(saved as (typeof SAMPLE_PAGE_SIZE_OPTIONS)[number])) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 180;
+  });
+
+  const handlePageSizeChange = (nextSize: number) => {
+    setPageSize(nextSize);
+    setPage(1);
+    try {
+      localStorage.setItem(SAMPLE_PAGE_SIZE_KEY, String(nextSize));
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const loadProjects = async () => {
     const res = await apiFetch("/api/samples/projects");
@@ -183,10 +210,11 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode }) => {
     try {
       const res = await apiFetch(`/api/samples/projects/${activeProject.id}/search`, {
         method: "POST",
-        body: JSON.stringify({ top_k: 400, use_active_learning: useActiveLearning }),
+        body: JSON.stringify({ top_k: Math.max(600, pageSize), use_active_learning: useActiveLearning }),
       });
       setResults(res.results || []);
       setSearchMeta(res);
+      setPage(1);
     } catch (e: any) {
       setError(e.message);
     } finally {
@@ -222,6 +250,9 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode }) => {
   };
 
   const filteredResults = results.filter((r) => r.match_score >= minScore);
+  const totalPages = Math.max(1, Math.ceil(filteredResults.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedResults = filteredResults.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   return (
     <div className="mx-auto max-w-7xl space-y-5 p-6">
@@ -374,9 +405,26 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode }) => {
                       max={0.95}
                       step={0.05}
                       value={minScore}
-                      onChange={(e) => setMinScore(Number(e.target.value))}
+                      onChange={(e) => {
+                        setMinScore(Number(e.target.value));
+                        setPage(1);
+                      }}
                       className="w-28 accent-indigo-500"
                     />
+                  </label>
+                  <label className="flex items-center gap-1.5 text-zinc-300">
+                    <span>每页</span>
+                    <select
+                      value={pageSize}
+                      onChange={(e) => handlePageSizeChange(Number(e.target.value))}
+                      className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                    >
+                      {SAMPLE_PAGE_SIZE_OPTIONS.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt} 张
+                        </option>
+                      ))}
+                    </select>
                   </label>
                   <button
                     onClick={() => applyHits(true)}
@@ -388,7 +436,7 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode }) => {
               </div>
 
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
-                {filteredResults.slice(0, 180).map((r) => {
+                {pagedResults.map((r) => {
                   const blur = privacyMode && isNsfwRating(r.nsfw_rating);
                   return (
                     <div
@@ -443,6 +491,28 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode }) => {
                   );
                 })}
               </div>
+
+              {totalPages > 1 && (
+                <div className="flex items-center justify-center gap-3 pt-2 text-xs">
+                  <button
+                    disabled={safePage <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    className="flex items-center gap-1 rounded bg-zinc-800 px-3 py-1.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" /> 上一页
+                  </button>
+                  <span className="font-mono text-zinc-300">
+                    第 {safePage} / {totalPages} 页
+                  </span>
+                  <button
+                    disabled={safePage >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                    className="flex items-center gap-1 rounded bg-zinc-800 px-3 py-1.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+                  >
+                    下一页 <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
