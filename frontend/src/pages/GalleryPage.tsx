@@ -45,11 +45,11 @@ export const GalleryPage: React.FC<Props> = ({
   backToClustersLabel,
   onBackToClusters,
 }) => {
-  // Filters
-  const [userStatus, setUserStatus] = useState<string>("all");
-  const [categories, setCategories] = useState<string[]>([]);
-  const [nsfwRatings, setNsfwRatings] = useState<string[]>([]);
-  const [nsfwMediums, setNsfwMediums] = useState<string[]>([]);
+  // Filters (initialize directly from initialFilters so the first query already uses deep-link filters)
+  const [userStatus, setUserStatus] = useState<string>(() => initialFilters?.user_status || "all");
+  const [categories, setCategories] = useState<string[]>(() => initialFilters?.categories || []);
+  const [nsfwRatings, setNsfwRatings] = useState<string[]>(() => initialFilters?.nsfw_ratings || []);
+  const [nsfwMediums, setNsfwMediums] = useState<string[]>(() => initialFilters?.nsfw_mediums || []);
   const [includeTags, setIncludeTags] = useState<string[]>([]);
   const [excludeTags, setExcludeTags] = useState<string[]>([]);
   const [includeMode, setIncludeMode] = useState<"AND" | "OR">("AND");
@@ -58,13 +58,13 @@ export const GalleryPage: React.FC<Props> = ({
   const [maxInfo, setMaxInfo] = useState<string>("");
   const [minAes, setMinAes] = useState<string>("");
   const [minDup, setMinDup] = useState<string>("");
-  const [preset, setPreset] = useState<string>("");
+  const [preset, setPreset] = useState<string>(() => initialFilters?.preset || "");
   const [dupMode, setDupMode] = useState<"all" | "only_dup" | "extra_dup" | "primary">("all");
-  const [clusterId, setClusterId] = useState<number | null>(null);
-  const [dupGroupId, setDupGroupId] = useState<number | null>(null);
+  const [clusterId, setClusterId] = useState<number | null>(() => initialFilters?.cluster_id ?? null);
+  const [dupGroupId, setDupGroupId] = useState<number | null>(() => initialFilters?.dup_group_id ?? null);
   const [semanticQuery, setSemanticQuery] = useState<string>("");
   const [ocrQuery, setOcrQuery] = useState<string>("");
-  const [sortBy, setSortBy] = useState<string>("id");
+  const [sortBy, setSortBy] = useState<string>(() => initialFilters?.sort_by || "id");
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
   const [page, setPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(() => {
@@ -127,9 +127,26 @@ export const GalleryPage: React.FC<Props> = ({
     return () => window.removeEventListener("resize", updateCols);
   }, []);
 
+  // Track initialFilters already consumed on mount + latest query request to prevent stale responses overwriting newer ones
+  const initialFiltersOnMountRef = useRef<Record<string, any> | null>(initialFilters ?? null);
+  const fetchReqIdRef = useRef<number>(0);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
+  }, []);
+
   // Consume deep-link filters from Dashboard or Clusters
   useEffect(() => {
     if (!initialFilters) return;
+    if (initialFiltersOnMountRef.current === initialFilters) {
+      initialFiltersOnMountRef.current = null;
+      onConsumeInitialFilters?.();
+      return;
+    }
+    setUserStatus(initialFilters.user_status || "all");
     setPreset(initialFilters.preset || "");
     setCategories(initialFilters.categories || []);
     setNsfwRatings(initialFilters.nsfw_ratings || []);
@@ -142,6 +159,11 @@ export const GalleryPage: React.FC<Props> = ({
   }, [initialFilters]);
 
   const fetchImages = useCallback(async () => {
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+    const reqId = ++fetchReqIdRef.current;
+
     setLoading(true);
     setError("");
     try {
@@ -175,16 +197,21 @@ export const GalleryPage: React.FC<Props> = ({
       const res = await apiFetch("/api/images/query", {
         method: "POST",
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
+      if (reqId !== fetchReqIdRef.current) return;
       setItems(res.items || []);
       setTotal(res.total || 0);
       setTotalBytes(res.total_bytes || 0);
       setSelected(new Set());
       scrollParentRef.current?.scrollTo({ top: 0 });
     } catch (e: any) {
+      if (e?.name === "AbortError" || reqId !== fetchReqIdRef.current) return;
       setError(e.message);
     } finally {
-      setLoading(false);
+      if (reqId === fetchReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [
     page, pageSize, userStatus, categories, nsfwRatings, nsfwMediums, includeTags, excludeTags, includeMode,
