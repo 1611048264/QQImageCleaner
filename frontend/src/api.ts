@@ -32,22 +32,37 @@ export async function apiFetch<T = any>(path: string, init: RequestInit = {}): P
   return resp.json();
 }
 
-export function thumbUrl(id: number): string {
+let activeLibraryCacheKey = "";
+
+export function setActiveLibraryCacheKey(key: string): void {
+  activeLibraryCacheKey = (key || "").trim();
+}
+
+export function getActiveLibraryCacheKey(): string {
+  return activeLibraryCacheKey;
+}
+
+function buildMediaUrl(path: string): string {
+  const params = new URLSearchParams();
+  if (activeLibraryCacheKey) params.set("lib", activeLibraryCacheKey);
   const t = getStoredToken();
-  return `/api/images/${id}/thumb${t ? `?token=${encodeURIComponent(t)}` : ""}`;
+  if (t) params.set("token", t);
+  const qs = params.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+export function thumbUrl(id: number): string {
+  return buildMediaUrl(`/api/images/${id}/thumb`);
 }
 
 export function previewUrl(id: number): string {
-  const t = getStoredToken();
-  return `/api/images/${id}/preview${t ? `?token=${encodeURIComponent(t)}` : ""}`;
+  return buildMediaUrl(`/api/images/${id}/preview`);
 }
 
 export function originalUrl(id: number): string {
-  const t = getStoredToken();
-  return `/api/images/${id}/original${t ? `?token=${encodeURIComponent(t)}` : ""}`;
+  return buildMediaUrl(`/api/images/${id}/original`);
 }
 
 export function sampleItemImgUrl(itemId: number): string {
-  const t = getStoredToken();
-  return `/api/samples/items/${itemId}/image${t ? `?token=${encodeURIComponent(t)}` : ""}`;
+  return buildMediaUrl(`/api/samples/items/${itemId}/image`);
 }

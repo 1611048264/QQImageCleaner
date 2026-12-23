@@ -310,6 +310,22 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
           >
             同步磁盘删除（清理失效记录）
           </button>
+          <button
+            disabled={cpuBusy}
+            onClick={() => {
+              if (
+                window.confirm(
+                  "将根据磁盘原图重新生成当前图库全部缩略图（并刷新浏览器缓存版本号），彻底解决缩略图与原图不符的问题。\n\n绝不丢失已有 AI 向量、标签与审核标注，是否继续？"
+                )
+              ) {
+                startTask("/api/pipeline/rebuild-thumbs");
+              }
+            }}
+            className="rounded-lg border border-sky-500/35 bg-sky-600/15 px-3 py-2 text-xs text-sky-200 hover:bg-sky-600/30 disabled:opacity-40"
+            title="从磁盘原图重新生成全部 LMDB 缩略图并自动刷新缓存版本号"
+          >
+            重建缩略图缓存
+          </button>
         </div>
       </div>
 

@@ -185,3 +185,33 @@ export function formatBytes(bytes: number): string {
 export function isNsfwRating(rating?: string): boolean {
   return rating === "questionable" || rating === "explicit";
 }
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+/** Format Unix timestamp (seconds) as local "YYYY-MM-DD HH:mm:ss". */
+export function formatMtime(mtime?: number | null): string {
+  if (!mtime || !Number.isFinite(mtime) || mtime <= 86400) return "-";
+  const d = new Date(mtime * 1000);
+  if (Number.isNaN(d.getTime())) return "-";
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+/** Format Unix timestamp (seconds) as local "YYYY-MM-DD". */
+export function formatMtimeShort(mtime?: number | null): string {
+  if (!mtime || !Number.isFinite(mtime) || mtime <= 86400) return "-";
+  const d = new Date(mtime * 1000);
+  if (Number.isNaN(d.getTime())) return "-";
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+/** Format a modification-time span for cluster / duplicate group cards. */
+export function formatMtimeRange(minMtime?: number | null, maxMtime?: number | null): string {
+  const sMax = formatMtimeShort(maxMtime);
+  const sMin = formatMtimeShort(minMtime);
+  if (sMax === "-" && sMin === "-") return "-";
+  if (sMin === "-" || sMin === sMax) return sMax;
+  if (sMax === "-") return sMin;
+  return `${sMin} ~ ${sMax}`;
+}

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from backend.config import AppConfig
 from backend.pipeline.metrics import ImageAnalysisResult, analyze_image_file, hamming_distance64
@@ -604,6 +604,7 @@ def run_prune_missing_pipeline(
                 conn.execute(f"DELETE FROM image_tags WHERE image_id IN ({ph})", chunk)
                 conn.execute(f"DELETE FROM images_fts WHERE rowid IN ({ph})", chunk)
                 conn.execute(f"DELETE FROM nsfw_manual_labels WHERE image_id IN ({ph})", chunk)
+                conn.execute(f"DELETE FROM category_manual_labels WHERE image_id IN ({ph})", chunk)
                 conn.execute(f"DELETE FROM sample_labels WHERE image_id IN ({ph})", chunk)
                 removed += len(chunk)
         for i in range(0, len(missing_ids), 500):
@@ -634,4 +635,78 @@ def run_prune_missing_pipeline(
         "dedup": dedup_stats,
         "elapsed_sec": elapsed,
         "message": msg,
+    }
+
+
+def _build_single_thumb(path_str: str, max_side: int, quality: int) -> bytes | None:
+    try:
+        raw = Path(path_str).read_bytes()
+        with Image.open(io.BytesIO(raw)) as im:
+            im.seek(0)
+            rgb = ImageOps.exif_transpose(im).convert("RGB")
+            rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, format="WEBP", quality=quality, method=4)
+            return buf.getvalue()
+    except Exception:
+        return None
+
+
+def run_rebuild_thumbs_pipeline(
+    db: Database,
+    thumbs: ThumbStore,
+    cfg: AppConfig,
+    *,
+    stop_event: threading.Event | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Regenerate fresh 256px WebP LMDB thumbnails for every alive image directly from disk files."""
+    t0 = time.time()
+    with db.read() as conn:
+        rows = conn.execute("SELECT id, path FROM images WHERE corrupted = 0 ORDER BY id ASC").fetchall()
+    total = len(rows)
+    if total == 0:
+        return {"rebuilt": 0, "failed": 0, "elapsed_sec": 0.0}
+
+    rebuilt = 0
+    failed = 0
+    done = 0
+    workers = max(2, min(16, int(cfg.scan_workers or 8)))
+    max_side = int(cfg.thumb_max_side or 256)
+    quality = int(cfg.thumb_quality or 78)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for s in range(0, total, 200):
+            if stop_event and stop_event.is_set():
+                break
+            chunk = rows[s : s + 200]
+            results = list(pool.map(lambda r: (int(r["id"]), _build_single_thumb(r["path"], max_side, quality)), chunk))
+            pairs: list[tuple[int, bytes]] = []
+            for iid, data in results:
+                if data:
+                    pairs.append((iid, data))
+                    rebuilt += 1
+                else:
+                    failed += 1
+            if pairs:
+                thumbs.put_many(pairs)
+            done += len(chunk)
+            if on_progress:
+                spd = done / max(0.05, time.time() - t0)
+                on_progress(
+                    {
+                        "stage": "rebuild_thumbs",
+                        "message": f"正在从原图重建缩略图缓存 ({done:,}/{total:,})",
+                        "done": done,
+                        "total": total,
+                        "speed": round(spd, 1),
+                    }
+                )
+
+    elapsed = round(time.time() - t0, 2)
+    return {
+        "rebuilt": rebuilt,
+        "failed": failed,
+        "elapsed_sec": elapsed,
+        "message": f"缩略图缓存重建完成 ({elapsed}s)：成功 {rebuilt:,} 张，跳过/失败 {failed:,} 张",
     }

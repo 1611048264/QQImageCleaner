@@ -67,6 +67,10 @@ export const CategoryTrainerModal: React.FC<Props> = ({
   const [scope, setScope] = useState<"trained_classes_only" | "all">("trained_classes_only");
   const [minConf, setMinConf] = useState(0.5);
   const [regC, setRegC] = useState(1.0);
+  const [useGeometry, setUseGeometry] = useState(true);
+  const [geomWeight, setGeomWeight] = useState(0.35);
+  const [useMtime, setUseMtime] = useState(false);
+  const [timeWeight, setTimeWeight] = useState(0.25);
   const [preserveManual, setPreserveManual] = useState(true);
   const [preserveSpecial, setPreserveSpecial] = useState(true);
 
@@ -239,6 +243,10 @@ export const CategoryTrainerModal: React.FC<Props> = ({
           reg_c: regC,
           scope,
           min_confidence: minConf,
+          use_geometry: useGeometry,
+          geom_weight: geomWeight,
+          use_mtime: useMtime,
+          time_weight: timeWeight,
           preserve_manual: preserveManual,
           preserve_junk_tiny: preserveSpecial,
           preserve_animated_meme: preserveSpecial,
@@ -776,6 +784,55 @@ export const CategoryTrainerModal: React.FC<Props> = ({
                   <option value={5.0}>5.0 (高拟合)</option>
                 </select>
               </label>
+
+              <label className="flex cursor-pointer items-center gap-1.5 text-zinc-300" title="把图片宽 X、高 Y、长宽比与像素规模融入分类器，极度擅长区分手机竖屏截图、16:9 横屏游戏/壁纸、方形表情包与小图">
+                <input
+                  type="checkbox"
+                  checked={useGeometry}
+                  onChange={(e) => setUseGeometry(e.target.checked)}
+                  className="accent-sky-500"
+                />
+                <span>融合尺寸/比例 (X/Y)</span>
+              </label>
+
+              {useGeometry && (
+                <select
+                  value={geomWeight}
+                  onChange={(e) => setGeomWeight(Number(e.target.value))}
+                  title="尺寸/比例几何特征相对于视觉向量的权重"
+                  className="rounded border border-sky-500/40 bg-zinc-950 px-1.5 py-1 text-sky-200"
+                >
+                  <option value={0.15}>尺寸权重 15% (辅助)</option>
+                  <option value={0.35}>尺寸权重 35% (均衡推荐)</option>
+                  <option value={0.7}>尺寸权重 70% (强按画幅)</option>
+                </select>
+              )}
+
+              <label
+                className="flex cursor-pointer items-center gap-1.5 text-zinc-300"
+                title="把文件修改时间（年代趋势、月份、星期、时段）一并融入分类器，适合不同类别集中在特定时期的图库"
+              >
+                <input
+                  type="checkbox"
+                  checked={useMtime}
+                  onChange={(e) => setUseMtime(e.target.checked)}
+                  className="accent-amber-500"
+                />
+                <span>融合修改时间 (mtime)</span>
+              </label>
+
+              {useMtime && (
+                <select
+                  value={timeWeight}
+                  onChange={(e) => setTimeWeight(Number(e.target.value))}
+                  title="修改时间特征相对于视觉向量的权重"
+                  className="rounded border border-amber-500/40 bg-zinc-950 px-1.5 py-1 text-amber-200"
+                >
+                  <option value={0.15}>时间权重 15% (辅助)</option>
+                  <option value={0.25}>时间权重 25% (均衡)</option>
+                  <option value={0.5}>时间权重 50% (强按时期)</option>
+                </select>
+              )}
 
               <label className="flex cursor-pointer items-center gap-1.5 text-zinc-300">
                 <input

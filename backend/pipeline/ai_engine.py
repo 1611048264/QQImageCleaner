@@ -39,6 +39,11 @@ from backend.data_dicts.zh_tags import (
     SIGLIP_TAG_BANK,
     translate_wd14_tag,
 )
+from backend.pipeline.geometry import (
+    build_clustering_time_features,
+    build_geometry_features,
+    l2_normalize_geometry,
+)
 from backend.pipeline.models_registry import is_model_ready
 from backend.storage.database import (
     STAGE_CLUSTERED,
@@ -1793,6 +1798,8 @@ def run_fused_ai_pipeline(
                 n_clusters=cfg.cluster_n_clusters or None,
                 target_cluster_size=cfg.cluster_target_size,
                 dino_weight=cfg.cluster_dino_weight,
+                size_weight=cfg.cluster_size_weight,
+                time_weight=cfg.cluster_time_weight,
                 merge_threshold=cfg.cluster_merge_threshold,
                 merge_linkage=cfg.cluster_merge_linkage,
                 min_member_sim=cfg.cluster_min_member_sim,
@@ -1962,6 +1969,8 @@ def run_clustering_pipeline(
     n_clusters: int | None = None,
     target_cluster_size: int = 80,
     dino_weight: float = 0.45,
+    size_weight: float = 0.0,
+    time_weight: float = 0.0,
     merge_threshold: float = 0.78,
     merge_linkage: str = "average",
     min_member_sim: float = 0.0,
@@ -1990,7 +1999,7 @@ def run_clustering_pipeline(
 
     with db.read() as conn:
         db_rows = conn.execute(
-            f"SELECT id, primary_category FROM images WHERE {where_sql}"
+            f"SELECT id, primary_category, width, height, file_size, mtime FROM images WHERE {where_sql}"
         ).fetchall()
 
     if len(db_rows) < 2:
@@ -1999,12 +2008,22 @@ def run_clustering_pipeline(
         return {"clustered": 0, "n_clusters": 0, "message": "符合条件的已向量化图片不足 2 张"}
 
     id_to_idx = vectors.id_to_index_map()
-    pairs: list[tuple[int, int, str]] = []
+    pairs: list[tuple[int, int, str, int, int, int, float]] = []
     for r in db_rows:
         iid = int(r["id"])
         eidx = id_to_idx.get(iid)
         if eidx is not None:
-            pairs.append((eidx, iid, str(r["primary_category"] or "uncategorized")))
+            pairs.append(
+                (
+                    eidx,
+                    iid,
+                    str(r["primary_category"] or "uncategorized"),
+                    int(r["width"] or 0),
+                    int(r["height"] or 0),
+                    int(r["file_size"] or 0),
+                    float(r["mtime"] or 0.0),
+                )
+            )
     pairs.sort(key=lambda x: x[0])
 
     total = len(pairs)
@@ -2031,6 +2050,26 @@ def run_clustering_pipeline(
         )
 
     ids, mat, used_dino = vectors.get_clustering_features(dino_weight=dino_weight, indices=sel_indices)
+    sw = max(0.0, min(0.6, float(size_weight)))
+    tw = max(0.0, min(0.6, float(time_weight)))
+    if sw + tw > 0.75:
+        scale_aux = 0.75 / (sw + tw)
+        sw *= scale_aux
+        tw *= scale_aux
+    vis_w = max(0.25, 1.0 - sw - tw)
+    if sw > 1e-4 or tw > 1e-4:
+        blocks = [mat * np.float32(np.sqrt(vis_w))]
+        if sw > 1e-4:
+            g_raw = build_geometry_features(
+                [p[3] for p in pairs],
+                [p[4] for p in pairs],
+                [p[5] for p in pairs],
+            )
+            blocks.append(l2_normalize_geometry(g_raw) * np.float32(np.sqrt(sw)))
+        if tw > 1e-4:
+            t_norm = build_clustering_time_features([p[6] for p in pairs])
+            blocks.append(t_norm * np.float32(np.sqrt(tw)))
+        mat = np.concatenate(blocks, axis=1)
 
     if within_category:
         cat_groups: dict[str, list[int]] = {}
@@ -2114,6 +2153,10 @@ def run_clustering_pipeline(
         if used_dino
         else "仅 SigLIP 2"
     )
+    if sw > 1e-4:
+        feat_desc += f" + 尺寸/比例 {round(sw * 100)}%"
+    if tw > 1e-4:
+        feat_desc += f" + 修改时间 {round(tw * 100)}%"
     merge_desc = (
         f"初始 {stats['initial_k']} 簇 → 合并后 {stats['merged_k']} 簇 (阈值 {merge_threshold:.2f})"
         if 0.0 < merge_threshold < 1.0
@@ -2138,6 +2181,8 @@ def run_clustering_pipeline(
         "outliers": stats["outliers"],
         "used_dino": used_dino,
         "dino_weight": round(float(dino_weight), 3),
+        "size_weight": round(float(sw), 3),
+        "time_weight": round(float(tw), 3),
         "merge_threshold": round(float(merge_threshold), 3),
         "merge_linkage": merge_linkage,
         "nn_sim_p50": stats["nn_sim_p50"],

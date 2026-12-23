@@ -27,6 +27,8 @@ import {
   CATEGORY_LABELS,
   EDITABLE_CATEGORIES,
   formatBytes,
+  formatMtime,
+  formatMtimeShort,
   ImageItem,
   isNsfwRating,
   NSFW_MEDIUM_LABELS,
@@ -67,6 +69,32 @@ export const GalleryPage: React.FC<Props> = ({
   const [maxInfo, setMaxInfo] = useState<string>("");
   const [minAes, setMinAes] = useState<string>("");
   const [minDup, setMinDup] = useState<string>("");
+  const [minWidth, setMinWidth] = useState<string>("");
+  const [maxWidth, setMaxWidth] = useState<string>("");
+  const [minHeight, setMinHeight] = useState<string>("");
+  const [maxHeight, setMaxHeight] = useState<string>("");
+  const [minAspect, setMinAspect] = useState<string>("");
+  const [maxAspect, setMaxAspect] = useState<string>("");
+  const [orientation, setOrientation] = useState<string>("");
+  const [mtimeFromDate, setMtimeFromDate] = useState<string>("");
+  const [mtimeToDate, setMtimeToDate] = useState<string>("");
+  const [timelineMonths, setTimelineMonths] = useState<
+    Array<{
+      month: string;
+      start_date: string;
+      end_date: string;
+      start_ts: number;
+      end_ts: number;
+      count: number;
+      total_bytes: number;
+    }>
+  >([]);
+  const [topResolutions, setTopResolutions] = useState<
+    Array<{ width: number; height: number; label: string; aspect_ratio: number; count: number; total_bytes: number }>
+  >([]);
+  const [bulkFilterCat, setBulkFilterCat] = useState<string>("");
+  const [bulkFilterStatus, setBulkFilterStatus] = useState<string>("none");
+  const [bulkFilterBusy, setBulkFilterBusy] = useState<boolean>(false);
   const [preset, setPreset] = useState<string>(() => initialFilters?.preset || "");
   const [dupMode, setDupMode] = useState<"all" | "only_dup" | "extra_dup" | "primary">("all");
   const [clusterId, setClusterId] = useState<number | null>(() => initialFilters?.cluster_id ?? null);
@@ -177,6 +205,50 @@ export const GalleryPage: React.FC<Props> = ({
     onConsumeInitialFilters?.();
   }, [initialFilters]);
 
+  const buildActiveFilterPayload = useCallback(() => {
+    const payload: Record<string, any> = {
+      user_status: userStatus,
+      include_tags_mode: includeMode,
+    };
+    if (categories.length) payload.categories = categories;
+    if (nsfwRatings.length) payload.nsfw_ratings = nsfwRatings;
+    if (nsfwMediums.length) payload.nsfw_mediums = nsfwMediums;
+    if (includeTags.length) payload.include_tags = includeTags;
+    if (excludeTags.length) payload.exclude_tags = excludeTags;
+    if (minSizeKb !== "") payload.min_size = Number(minSizeKb) * 1024;
+    if (minInfo !== "") payload.min_info = Number(minInfo);
+    if (maxInfo !== "") payload.max_info = Number(maxInfo);
+    if (minAes !== "") payload.min_aesthetic = Number(minAes);
+    if (minDup !== "") payload.min_dup_count = Number(minDup);
+    if (minWidth !== "") payload.min_width = Number(minWidth);
+    if (maxWidth !== "") payload.max_width = Number(maxWidth);
+    if (minHeight !== "") payload.min_height = Number(minHeight);
+    if (maxHeight !== "") payload.max_height = Number(maxHeight);
+    if (minAspect !== "") payload.min_aspect = Number(minAspect);
+    if (maxAspect !== "") payload.max_aspect = Number(maxAspect);
+    if (orientation) payload.orientation = orientation;
+    if (mtimeFromDate) {
+      const ts = new Date(`${mtimeFromDate}T00:00:00`).getTime();
+      if (!Number.isNaN(ts)) payload.mtime_from = ts / 1000;
+    }
+    if (mtimeToDate) {
+      const ts = new Date(`${mtimeToDate}T23:59:59.999`).getTime();
+      if (!Number.isNaN(ts)) payload.mtime_to = ts / 1000;
+    }
+    if (preset) payload.preset = preset;
+    if (dupMode === "only_dup") payload.only_duplicates = true;
+    else if (dupMode === "extra_dup") payload.only_extra_duplicates = true;
+    else if (dupMode === "primary") payload.primary_only = true;
+    if (clusterId != null) payload.cluster_id = clusterId;
+    if (dupGroupId != null) payload.dup_group_id = dupGroupId;
+    if (ocrQuery.trim()) payload.ocr_query = ocrQuery.trim();
+    return payload;
+  }, [
+    userStatus, categories, nsfwRatings, nsfwMediums, includeTags, excludeTags, includeMode,
+    minSizeKb, minInfo, maxInfo, minAes, minDup, minWidth, maxWidth, minHeight, maxHeight,
+    minAspect, maxAspect, orientation, mtimeFromDate, mtimeToDate, preset, dupMode, clusterId, dupGroupId, ocrQuery,
+  ]);
+
   const fetchImages = useCallback(async () => {
     fetchAbortRef.current?.abort();
     const controller = new AbortController();
@@ -187,31 +259,13 @@ export const GalleryPage: React.FC<Props> = ({
     setError("");
     try {
       const payload: Record<string, any> = {
+        ...buildActiveFilterPayload(),
         page,
         page_size: pageSize,
-        user_status: userStatus,
-        include_tags_mode: includeMode,
         sort_by: sortBy,
         sort_dir: sortDir,
       };
-      if (categories.length) payload.categories = categories;
-      if (nsfwRatings.length) payload.nsfw_ratings = nsfwRatings;
-      if (nsfwMediums.length) payload.nsfw_mediums = nsfwMediums;
-      if (includeTags.length) payload.include_tags = includeTags;
-      if (excludeTags.length) payload.exclude_tags = excludeTags;
-      if (minSizeKb !== "") payload.min_size = Number(minSizeKb) * 1024;
-      if (minInfo !== "") payload.min_info = Number(minInfo);
-      if (maxInfo !== "") payload.max_info = Number(maxInfo);
-      if (minAes !== "") payload.min_aesthetic = Number(minAes);
-      if (minDup !== "") payload.min_dup_count = Number(minDup);
-      if (preset) payload.preset = preset;
-      if (dupMode === "only_dup") payload.only_duplicates = true;
-      else if (dupMode === "extra_dup") payload.only_extra_duplicates = true;
-      else if (dupMode === "primary") payload.primary_only = true;
-      if (clusterId != null) payload.cluster_id = clusterId;
-      if (dupGroupId != null) payload.dup_group_id = dupGroupId;
       if (semanticQuery.trim()) payload.semantic_query = semanticQuery.trim();
-      if (ocrQuery.trim()) payload.ocr_query = ocrQuery.trim();
 
       const res = await apiFetch("/api/images/query", {
         method: "POST",
@@ -232,10 +286,7 @@ export const GalleryPage: React.FC<Props> = ({
         setLoading(false);
       }
     }
-  }, [
-    page, pageSize, userStatus, categories, nsfwRatings, nsfwMediums, includeTags, excludeTags, includeMode,
-    minSizeKb, minInfo, maxInfo, minAes, minDup, preset, dupMode, clusterId, dupGroupId, semanticQuery, ocrQuery, sortBy, sortDir,
-  ]);
+  }, [buildActiveFilterPayload, page, pageSize, semanticQuery, sortBy, sortDir]);
 
   useEffect(() => {
     fetchImages();
@@ -276,6 +327,16 @@ export const GalleryPage: React.FC<Props> = ({
 
   useEffect(() => {
     loadSampleProjects();
+    apiFetch("/api/resolutions/top?limit=24")
+      .then((res) => setTopResolutions(res.resolutions || []))
+      .catch(() => {
+        // ignore
+      });
+    apiFetch("/api/timeline/months?limit=48")
+      .then((res) => setTimelineMonths(res.months || []))
+      .catch(() => {
+        // ignore
+      });
   }, [loadSampleProjects]);
 
   const rows = useMemo(() => {
@@ -457,6 +518,50 @@ export const GalleryPage: React.FC<Props> = ({
     return () => window.removeEventListener("keydown", onKey);
   }, [lightboxIdx, selected, items]);
 
+  const applyBulkCategoryByFilter = async () => {
+    if (!bulkFilterCat || total <= 0) return;
+    if (semanticQuery.trim()) {
+      alert("当前开启了开放语义搜图，请先清空语义搜索框，再按尺寸/精确筛选条件执行全量归类。");
+      return;
+    }
+    const catLabel = CATEGORY_LABELS[bulkFilterCat] || bulkFilterCat;
+    const statusText =
+      bulkFilterStatus === "keep"
+        ? "，并同时标记为【保留】"
+        : bulkFilterStatus === "trash"
+        ? "，并同时标记为【待删】"
+        : "";
+    if (
+      !window.confirm(
+        `确定将当前筛选命中的全部 ${total.toLocaleString()} 张图片统一归类为「${catLabel}」${statusText}，并锁定加入专属大类训练集吗？`
+      )
+    ) {
+      return;
+    }
+    setBulkFilterBusy(true);
+    setError("");
+    try {
+      const res = await apiFetch("/api/images/batch-category-filter", {
+        method: "POST",
+        body: JSON.stringify({
+          ...buildActiveFilterPayload(),
+          category: bulkFilterCat,
+          target_status: bulkFilterStatus === "none" ? null : bulkFilterStatus,
+        }),
+      });
+      const msg = `已按当前筛选全量归类 ${Number(res.updated || 0).toLocaleString()} 张为「${catLabel}」${
+        res.status_updated ? `（同步更新审核状态 ${Number(res.status_updated).toLocaleString()} 张）` : ""
+      }并锁定加入大类训练集`;
+      setFeatureNotice(msg);
+      window.setTimeout(() => setFeatureNotice((cur) => (cur === msg ? "" : cur)), 5500);
+      fetchImages();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBulkFilterBusy(false);
+    }
+  };
+
   const resetFilters = () => {
     setUserStatus("all");
     setCategories([]);
@@ -469,6 +574,15 @@ export const GalleryPage: React.FC<Props> = ({
     setMaxInfo("");
     setMinAes("");
     setMinDup("");
+    setMinWidth("");
+    setMaxWidth("");
+    setMinHeight("");
+    setMaxHeight("");
+    setMinAspect("");
+    setMaxAspect("");
+    setOrientation("");
+    setMtimeFromDate("");
+    setMtimeToDate("");
     setPreset("");
     setDupMode("all");
     setClusterId(null);
@@ -720,6 +834,282 @@ export const GalleryPage: React.FC<Props> = ({
             placeholder="美观度 ≥ (0-100，如 70 筛精品)"
             className="w-full rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
           />
+        </div>
+
+        {/* Image Dimensions (X/Y), Aspect Ratio, Top Resolutions & Bulk Filter Classify */}
+        <div className="mt-3 space-y-2 border-b border-zinc-800 pb-3">
+          <div className="flex items-center justify-between">
+            <span className="font-medium text-zinc-400">尺寸 (X / Y) · 比例 · 高频分辨率</span>
+            {(minWidth || maxWidth || minHeight || maxHeight || minAspect || maxAspect || orientation) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMinWidth("");
+                  setMaxWidth("");
+                  setMinHeight("");
+                  setMaxHeight("");
+                  setMinAspect("");
+                  setMaxAspect("");
+                  setOrientation("");
+                  setPage(1);
+                }}
+                className="text-[10px] text-sky-400 hover:text-sky-300"
+              >
+                清除尺寸
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-3 gap-1">
+            {[
+              ["", "全部方向"],
+              ["landscape", "横图 X>Y"],
+              ["portrait", "竖图 Y>X"],
+              ["square", "方图 1:1"],
+              ["long_vertical", "长竖图"],
+              ["wide_banner", "超宽图"],
+            ].map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => {
+                  setOrientation(k);
+                  setPage(1);
+                }}
+                className={`rounded px-1 py-1 text-center text-[10px] ${
+                  orientation === k
+                    ? "bg-sky-600 font-medium text-white"
+                    : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <input
+              type="number"
+              value={minWidth}
+              onChange={(e) => { setMinWidth(e.target.value); setPage(1); }}
+              placeholder="宽 X ≥ (px)"
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+            />
+            <input
+              type="number"
+              value={maxWidth}
+              onChange={(e) => { setMaxWidth(e.target.value); setPage(1); }}
+              placeholder="宽 X ≤ (px)"
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+            />
+            <input
+              type="number"
+              value={minHeight}
+              onChange={(e) => { setMinHeight(e.target.value); setPage(1); }}
+              placeholder="高 Y ≥ (px)"
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+            />
+            <input
+              type="number"
+              value={maxHeight}
+              onChange={(e) => { setMaxHeight(e.target.value); setPage(1); }}
+              placeholder="高 Y ≤ (px)"
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+            />
+            <input
+              type="number"
+              step="0.1"
+              value={minAspect}
+              onChange={(e) => { setMinAspect(e.target.value); setPage(1); }}
+              placeholder="宽/高 ≥ (如 1.7)"
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+            />
+            <input
+              type="number"
+              step="0.1"
+              value={maxAspect}
+              onChange={(e) => { setMaxAspect(e.target.value); setPage(1); }}
+              placeholder="宽/高 ≤ (如 0.6)"
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+            />
+          </div>
+
+          {topResolutions.length > 0 && (
+            <div className="space-y-1">
+              <div className="text-[10px] text-zinc-500">高频精确分辨率（单击锁定 / 再点取消）:</div>
+              <div className="flex max-h-24 flex-wrap gap-1 overflow-y-auto pr-0.5">
+                {topResolutions.map((r) => {
+                  const isExact =
+                    minWidth === String(r.width) &&
+                    maxWidth === String(r.width) &&
+                    minHeight === String(r.height) &&
+                    maxHeight === String(r.height);
+                  return (
+                    <button
+                      key={r.label}
+                      type="button"
+                      title={`比例 ${r.aspect_ratio}:1 · 共 ${r.count.toLocaleString()} 张 (${formatBytes(r.total_bytes)})`}
+                      onClick={() => {
+                        if (isExact) {
+                          setMinWidth("");
+                          setMaxWidth("");
+                          setMinHeight("");
+                          setMaxHeight("");
+                        } else {
+                          setMinWidth(String(r.width));
+                          setMaxWidth(String(r.width));
+                          setMinHeight(String(r.height));
+                          setMaxHeight(String(r.height));
+                          setOrientation("");
+                        }
+                        setPage(1);
+                      }}
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                        isExact
+                          ? "bg-sky-600 font-semibold text-white"
+                          : "bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                      }`}
+                    >
+                      {r.label} <span className={isExact ? "text-sky-100" : "text-zinc-500"}>({r.count})</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Modification Time (mtime) Filter & Timeline Months */}
+          <div className="space-y-1.5 border-t border-zinc-800/80 pt-2">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-zinc-400">修改时间 (mtime) 筛选</span>
+              {(mtimeFromDate || mtimeToDate) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMtimeFromDate("");
+                    setMtimeToDate("");
+                    setPage(1);
+                  }}
+                  className="text-[10px] text-amber-400 hover:text-amber-300"
+                >
+                  清除时间
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <input
+                type="date"
+                value={mtimeFromDate}
+                onChange={(e) => { setMtimeFromDate(e.target.value); setPage(1); }}
+                title="修改时间起始日期（含当天）"
+                className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-1 text-[11px] text-zinc-100"
+              />
+              <input
+                type="date"
+                value={mtimeToDate}
+                onChange={(e) => { setMtimeToDate(e.target.value); setPage(1); }}
+                title="修改时间截止日期（含当天）"
+                className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-1 text-[11px] text-zinc-100"
+              />
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {[
+                [7, "近 7 天"],
+                [30, "近 30 天"],
+                [365, "近 1 年"],
+              ].map(([days, lbl]) => (
+                <button
+                  key={String(days)}
+                  type="button"
+                  onClick={() => {
+                    const now = new Date();
+                    const past = new Date(now.getTime() - Number(days) * 86400 * 1000);
+                    const fmt = (d: Date) =>
+                      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+                    setMtimeFromDate(fmt(past));
+                    setMtimeToDate(fmt(now));
+                    setPage(1);
+                  }}
+                  className="rounded bg-zinc-900 py-0.5 text-center text-[10px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            {timelineMonths.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[10px] text-zinc-500">按修改月份快选（单击锁定 / 再点取消）:</div>
+                <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto pr-0.5">
+                  {timelineMonths.map((m) => {
+                    const active = mtimeFromDate === m.start_date && mtimeToDate === m.end_date;
+                    return (
+                      <button
+                        key={m.month}
+                        type="button"
+                        title={`${m.month} · 共 ${m.count.toLocaleString()} 张 (${formatBytes(m.total_bytes)})`}
+                        onClick={() => {
+                          if (active) {
+                            setMtimeFromDate("");
+                            setMtimeToDate("");
+                          } else {
+                            setMtimeFromDate(m.start_date);
+                            setMtimeToDate(m.end_date);
+                          }
+                          setPage(1);
+                        }}
+                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                          active
+                            ? "bg-amber-600 font-semibold text-white"
+                            : "bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                        }`}
+                      >
+                        {m.month} <span className={active ? "text-amber-100" : "text-zinc-500"}>({m.count})</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* One-click Bulk Classify for ALL images matching active filters */}
+          {total > 0 && (
+            <div className="space-y-1.5 rounded-lg border border-sky-500/25 bg-sky-950/15 p-2">
+              <div className="text-[10px] font-medium text-sky-300">
+                命中 {total.toLocaleString()} 张一键全量归类（含翻页外）:
+              </div>
+              <div className="flex gap-1">
+                <select
+                  value={bulkFilterCat}
+                  onChange={(e) => setBulkFilterCat(e.target.value)}
+                  className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
+                >
+                  <option value="">选择目标大类...</option>
+                  {EDITABLE_CATEGORIES.map((ck) => (
+                    <option key={ck} value={ck}>
+                      {CATEGORY_LABELS[ck]}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={bulkFilterStatus}
+                  onChange={(e) => setBulkFilterStatus(e.target.value)}
+                  title="归类时是否同步修改审核状态"
+                  className="w-20 rounded border border-zinc-700 bg-zinc-950 px-1 py-1 text-[10px] text-zinc-300"
+                >
+                  <option value="none">仅改大类</option>
+                  <option value="keep">+保留</option>
+                  <option value="trash">+待删</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                disabled={!bulkFilterCat || bulkFilterBusy}
+                onClick={applyBulkCategoryByFilter}
+                className="w-full rounded bg-sky-600 py-1 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+              >
+                {bulkFilterBusy ? "正在全量归类..." : `全量归类当前 ${total.toLocaleString()} 张`}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Multi-Tag Boolean Picker (Include AND/OR + Exclude NOT) */}
@@ -1042,10 +1432,14 @@ export const GalleryPage: React.FC<Props> = ({
               {semanticQuery.trim() && <option value="score">语义相关度</option>}
               {clusterId !== null && <option value="cluster_sim">与本簇中心相似度（升序=离群优先）</option>}
               <option value="dup_group">按重复组相邻排列</option>
+              <option value="mtime">修改时间（最新/最早）</option>
               <option value="waste_score">空间浪费分（大而水优先）</option>
               <option value="aesthetic_score">美观度（好看优先）</option>
               <option value="info_score">信息量分</option>
               <option value="file_size">文件体积</option>
+              <option value="width">宽度 X (像素)</option>
+              <option value="height">高度 Y (像素)</option>
+              <option value="aspect_ratio">长宽比 (X/Y)</option>
               <option value="dup_count">重复出现次数</option>
               <option value="nsfw_score">NSFW 指数</option>
               <option value="id">扫描顺序</option>
@@ -1199,12 +1593,20 @@ export const GalleryPage: React.FC<Props> = ({
                           </div>
 
                           {/* Card Footer Metrics */}
-                          <div className="space-y-1 border-t border-zinc-800/80 bg-zinc-900/95 p-2 text-[10px]">
-                            <div className="flex items-center justify-between text-zinc-300">
+                          <div className="space-y-0.5 border-t border-zinc-800/80 bg-zinc-900/95 px-2 py-1.5 text-[10px]">
+                            <div className="flex items-center justify-between gap-1 text-zinc-300">
                               <span className="truncate font-medium">
                                 {CATEGORY_LABELS[img.primary_category] || img.primary_category}
                               </span>
-                              <span className="shrink-0 font-mono text-zinc-400">{formatBytes(img.file_size)}</span>
+                              <span className="shrink-0 font-mono text-[9px] text-zinc-400">
+                                {img.width}×{img.height}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between text-[9px] text-zinc-500">
+                              <span className="font-mono" title={`修改时间: ${formatMtime(img.mtime)}`}>
+                                {formatMtimeShort(img.mtime)}
+                              </span>
+                              <span className="font-mono text-zinc-400">{formatBytes(img.file_size)}</span>
                             </div>
                             <div className="flex items-center justify-between text-zinc-400">
                               <span>信息 <b className="text-sky-300">{img.info_score.toFixed(0)}</b></span>

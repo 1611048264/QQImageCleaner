@@ -8,6 +8,8 @@ export interface ClusterParams {
   n_clusters: number;
   target_cluster_size: number;
   dino_weight: number;
+  size_weight: number;
+  time_weight: number;
   merge_enabled: boolean;
   merge_threshold: number;
   merge_linkage: "average" | "complete" | "single";
@@ -23,6 +25,8 @@ const DEFAULT_PARAMS: ClusterParams = {
   n_clusters: 300,
   target_cluster_size: 80,
   dino_weight: 0.45,
+  size_weight: 0.0,
+  time_weight: 0.0,
   merge_enabled: true,
   merge_threshold: 0.78,
   merge_linkage: "average",
@@ -48,6 +52,8 @@ const PRESETS: PresetItem[] = [
     patch: {
       k_mode: "auto",
       dino_weight: 0.5,
+      size_weight: 0.0,
+      time_weight: 0.0,
       merge_enabled: true,
       merge_threshold: 0.72,
       merge_linkage: "average",
@@ -62,6 +68,40 @@ const PRESETS: PresetItem[] = [
     patch: {
       k_mode: "auto",
       dino_weight: 0.45,
+      size_weight: 0.0,
+      time_weight: 0.0,
+      merge_enabled: true,
+      merge_threshold: 0.78,
+      merge_linkage: "average",
+      min_member_sim: 0.0,
+      within_category: false,
+    },
+  },
+  {
+    id: "split_by_size",
+    label: "按尺寸/横竖屏分层",
+    desc: "融入 25% 宽高比例特征，自动把手机竖屏截图、16:9 横屏壁纸和方形表情包分开成簇",
+    patch: {
+      k_mode: "auto",
+      dino_weight: 0.45,
+      size_weight: 0.25,
+      time_weight: 0.0,
+      merge_enabled: true,
+      merge_threshold: 0.78,
+      merge_linkage: "average",
+      min_member_sim: 0.0,
+      within_category: false,
+    },
+  },
+  {
+    id: "split_by_time",
+    label: "按修改时间/连拍分段",
+    desc: "融入 25% 修改时间邻近权重，把同一时期/同一天的连拍照片和批量截图更紧密地聚在一起",
+    patch: {
+      k_mode: "auto",
+      dino_weight: 0.45,
+      size_weight: 0.0,
+      time_weight: 0.25,
       merge_enabled: true,
       merge_threshold: 0.78,
       merge_linkage: "average",
@@ -77,6 +117,8 @@ const PRESETS: PresetItem[] = [
       k_mode: "target_size",
       target_cluster_size: 40,
       dino_weight: 0.55,
+      size_weight: 0.1,
+      time_weight: 0.0,
       merge_enabled: true,
       merge_threshold: 0.85,
       merge_linkage: "complete",
@@ -91,6 +133,8 @@ const PRESETS: PresetItem[] = [
     patch: {
       k_mode: "auto",
       dino_weight: 0.45,
+      size_weight: 0.0,
+      time_weight: 0.0,
       merge_enabled: false,
       merge_threshold: 0.78,
       merge_linkage: "average",
@@ -126,6 +170,8 @@ export const ClusterParamsPanel: React.FC<Props> = ({ job, onRefreshJob, compact
           n_clusters: Number(c.cluster_n_clusters) > 0 ? Number(c.cluster_n_clusters) : 300,
           target_cluster_size: Number(c.cluster_target_size) >= 2 ? Number(c.cluster_target_size) : 80,
           dino_weight: typeof c.cluster_dino_weight === "number" ? c.cluster_dino_weight : 0.45,
+          size_weight: typeof c.cluster_size_weight === "number" ? c.cluster_size_weight : 0.0,
+          time_weight: typeof c.cluster_time_weight === "number" ? c.cluster_time_weight : 0.0,
           merge_enabled: mt > 0 && mt < 1,
           merge_threshold: mt > 0 && mt < 1 ? mt : 0.78,
           merge_linkage:
@@ -168,6 +214,8 @@ export const ClusterParamsPanel: React.FC<Props> = ({ job, onRefreshJob, compact
     n_clusters: params.k_mode === "fixed" ? Math.max(2, Math.min(5000, Number(params.n_clusters) || 100)) : 0,
     target_cluster_size: Math.max(2, Math.min(50000, Number(params.target_cluster_size) || 80)),
     dino_weight: Number(params.dino_weight.toFixed(2)),
+    size_weight: Number(params.size_weight.toFixed(2)),
+    time_weight: Number(params.time_weight.toFixed(2)),
     merge_threshold: params.merge_enabled ? Number(params.merge_threshold.toFixed(2)) : 0,
     merge_linkage: params.merge_linkage,
     min_member_sim: Number(params.min_member_sim.toFixed(2)),
@@ -207,6 +255,8 @@ export const ClusterParamsPanel: React.FC<Props> = ({ job, onRefreshJob, compact
           cluster_n_clusters: p.n_clusters,
           cluster_target_size: p.target_cluster_size,
           cluster_dino_weight: p.dino_weight,
+          cluster_size_weight: p.size_weight,
+          cluster_time_weight: p.time_weight,
           cluster_merge_threshold: p.merge_threshold,
           cluster_merge_linkage: p.merge_linkage,
           cluster_min_member_sim: p.min_member_sim,
@@ -475,6 +525,93 @@ export const ClusterParamsPanel: React.FC<Props> = ({ job, onRefreshJob, compact
               />
               <span>仅对「未审核」图片重新聚类</span>
             </label>
+          </div>
+        </div>
+
+        {/* 7 & 8. Auxiliary Geometry (X/Y) & Modification Time (mtime) Weights */}
+        <div className="grid grid-cols-1 gap-3 md:col-span-2 md:grid-cols-2 xl:col-span-3">
+          <div className="space-y-1.5 rounded-lg border border-sky-500/25 bg-sky-950/15 p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-1 font-medium text-zinc-200">
+              <span>图片尺寸 / 比例权重 (X/Y)</span>
+              <div className="flex items-center gap-1">
+                {[
+                  [0, "0%"],
+                  [0.15, "15%"],
+                  [0.25, "25%"],
+                  [0.4, "40%"],
+                ].map(([val, lbl]) => (
+                  <button
+                    key={String(val)}
+                    type="button"
+                    onClick={() => setParams({ ...params, size_weight: Number(val) })}
+                    className={`rounded px-1.5 py-0.5 text-[10px] ${
+                      Math.abs(params.size_weight - Number(val)) < 0.01
+                        ? "bg-sky-600 text-white"
+                        : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+                <span className="ml-0.5 font-mono text-sky-300">
+                  {params.size_weight <= 0.001 ? "关" : `${Math.round(params.size_weight * 100)}%`}
+                </span>
+              </div>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={0.55}
+              step={0.05}
+              value={params.size_weight}
+              onChange={(e) => setParams({ ...params, size_weight: Number(e.target.value) })}
+              className="w-full accent-sky-500"
+            />
+            <p className="text-[10px] leading-relaxed text-zinc-400">
+              调高后手机竖屏截图（1080×2400）、16:9 横屏游戏壁纸与方形表情包自动分开成簇。
+            </p>
+          </div>
+
+          <div className="space-y-1.5 rounded-lg border border-amber-500/25 bg-amber-950/15 p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-1 font-medium text-zinc-200">
+              <span>修改时间邻近权重 (mtime)</span>
+              <div className="flex items-center gap-1">
+                {[
+                  [0, "0%"],
+                  [0.15, "15%"],
+                  [0.25, "25%"],
+                  [0.4, "40%"],
+                ].map(([val, lbl]) => (
+                  <button
+                    key={String(val)}
+                    type="button"
+                    onClick={() => setParams({ ...params, time_weight: Number(val) })}
+                    className={`rounded px-1.5 py-0.5 text-[10px] ${
+                      Math.abs(params.time_weight - Number(val)) < 0.01
+                        ? "bg-amber-600 text-white"
+                        : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+                <span className="ml-0.5 font-mono text-amber-300">
+                  {params.time_weight <= 0.001 ? "关" : `${Math.round(params.time_weight * 100)}%`}
+                </span>
+              </div>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={0.55}
+              step={0.05}
+              value={params.time_weight}
+              onChange={(e) => setParams({ ...params, time_weight: Number(e.target.value) })}
+              className="w-full accent-amber-500"
+            />
+            <p className="text-[10px] leading-relaxed text-zinc-400">
+              调高后同一时期/同天保存的连拍照片与批量截图会聚拢，不同年代的图片更容易分开。
+            </p>
           </div>
         </div>
       </div>

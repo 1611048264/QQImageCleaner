@@ -26,6 +26,7 @@ from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.preprocessing import StandardScaler
 
 from backend.pipeline.ai_engine import compute_cluster_member_similarities
+from backend.pipeline.geometry import GEOM_DIM, TIME_DIM, build_geometry_features, build_time_features
 from backend.storage.database import Database
 from backend.storage.vector_store import VectorStore
 
@@ -262,12 +263,14 @@ def get_category_calibration_samples(
                     scale_arr = data["scale"].astype(np.float32)
                     coef_arr = data["coef"].astype(np.float32)
                     intercept_arr = data["intercept"].astype(np.float32)
+                    saved_has_geom = bool(int(data["use_geometry"])) if "use_geometry" in data.files else None
+                    saved_has_time = bool(int(data["use_mtime"])) if "use_mtime" in data.files else False
 
                     with db.read() as conn:
                         if cluster_id is not None and cluster_id >= 0:
                             cand_rows = conn.execute(
                                 """
-                                SELECT id FROM images
+                                SELECT id, width, height, file_size, mtime FROM images
                                 WHERE corrupted=0 AND embedding_idx >= 0 AND cluster_id = ?
                                   AND NOT EXISTS (SELECT 1 FROM category_manual_labels m WHERE m.image_id = images.id)
                                 """,
@@ -276,22 +279,49 @@ def get_category_calibration_samples(
                         else:
                             cand_rows = conn.execute(
                                 """
-                                SELECT id FROM images
+                                SELECT id, width, height, file_size, mtime FROM images
                                 WHERE corrupted=0 AND embedding_idx >= 0
                                   AND NOT EXISTS (SELECT 1 FROM category_manual_labels m WHERE m.image_id = images.id)
                                 """
                             ).fetchall()
                     id2idx = vectors.id_to_index_map()
-                    pairs = sorted((id2idx[int(r["id"])], int(r["id"])) for r in cand_rows if int(r["id"]) in id2idx)
+                    pairs = sorted(
+                        (
+                            id2idx[int(r["id"])],
+                            int(r["id"]),
+                            int(r["width"] or 0),
+                            int(r["height"] or 0),
+                            int(r["file_size"] or 0),
+                            float(r["mtime"] or 0.0),
+                        )
+                        for r in cand_rows
+                        if int(r["id"]) in id2idx
+                    )
                     if pairs:
                         idx_arr = np.fromiter((p[0] for p in pairs), dtype=np.int64, count=len(pairs))
                         id_arr = np.fromiter((p[1] for p in pairs), dtype=np.int64, count=len(pairs))
+                        w_arr = np.fromiter((p[2] for p in pairs), dtype=np.int32, count=len(pairs))
+                        h_arr = np.fromiter((p[3] for p in pairs), dtype=np.int32, count=len(pairs))
+                        sz_arr = np.fromiter((p[4] for p in pairs), dtype=np.int64, count=len(pairs))
+                        mt_arr = np.fromiter((p[5] for p in pairs), dtype=np.float64, count=len(pairs))
                         confs = np.empty(len(pairs), dtype=np.float32)
                         preds = np.empty(len(pairs), dtype=np.int32)
                         chunk_sz = 32768
                         for s in range(0, len(pairs), chunk_sz):
                             e = min(s + chunk_sz, len(pairs))
                             xb = vectors.get_combined_features(idx_arr[s:e].tolist())
+                            need_g = (
+                                saved_has_geom
+                                if saved_has_geom is not None
+                                else (int(mean_arr.shape[0]) == xb.shape[1] + GEOM_DIM)
+                            )
+                            parts = [xb]
+                            if need_g:
+                                parts.append(build_geometry_features(w_arr[s:e], h_arr[s:e], sz_arr[s:e]))
+                            if saved_has_time:
+                                parts.append(build_time_features(mt_arr[s:e]))
+                            if len(parts) > 1:
+                                xb = np.concatenate(parts, axis=1)
                             pb = _predict_proba_numpy(xb, mean_arr, scale_arr, coef_arr, intercept_arr, len(classes))
                             best_k = np.argmax(pb, axis=1)
                             preds[s:e] = best_k
@@ -372,25 +402,33 @@ def get_category_calibration_samples(
 
 
 def _diverse_subsample_per_class(
-    items_by_cls: dict[str, list[tuple[int, int]]],  # cat -> [(emb_idx, cluster_id), ...]
+    items_by_cls: dict[str, list[tuple[int, int, int, int, int, float]]],  # cat -> [(emb_idx, cluster_id, w, h, fsize, mtime), ...]
     max_per_class: int = 400,
-) -> tuple[list[int], list[str]]:
+) -> tuple[list[int], list[str], list[int], list[int], list[int], list[float]]:
     """Round-robin sample across clusters so a single huge relabeled cluster cannot dominate training."""
     selected_idx: list[int] = []
     selected_lbl: list[str] = []
+    selected_w: list[int] = []
+    selected_h: list[int] = []
+    selected_sz: list[int] = []
+    selected_mt: list[float] = []
     for cat, pairs in items_by_cls.items():
         if len(pairs) <= max_per_class:
-            for eidx, _ in pairs:
+            for eidx, _, w, h, fsz, mt in pairs:
                 selected_idx.append(eidx)
                 selected_lbl.append(cat)
+                selected_w.append(w)
+                selected_h.append(h)
+                selected_sz.append(fsz)
+                selected_mt.append(mt)
             continue
 
-        by_cluster: dict[int, list[int]] = defaultdict(list)
-        for eidx, cid in pairs:
-            by_cluster[cid].append(eidx)
+        by_cluster: dict[int, list[tuple[int, int, int, int, float]]] = defaultdict(list)
+        for eidx, cid, w, h, fsz, mt in pairs:
+            by_cluster[cid].append((eidx, w, h, fsz, mt))
 
         buckets = [v for _, v in sorted(by_cluster.items(), key=lambda kv: -len(kv[1]))]
-        picked: list[int] = []
+        picked: list[tuple[int, int, int, int, float]] = []
         pos = 0
         while len(picked) < max_per_class:
             added_any = False
@@ -403,10 +441,14 @@ def _diverse_subsample_per_class(
             if not added_any:
                 break
             pos += 1
-        for eidx in picked:
+        for eidx, w, h, fsz, mt in picked:
             selected_idx.append(eidx)
             selected_lbl.append(cat)
-    return selected_idx, selected_lbl
+            selected_w.append(w)
+            selected_h.append(h)
+            selected_sz.append(fsz)
+            selected_mt.append(mt)
+    return selected_idx, selected_lbl, selected_w, selected_h, selected_sz, selected_mt
 
 
 def train_and_apply_category_classifier(
@@ -417,12 +459,16 @@ def train_and_apply_category_classifier(
     reg_c: float = 1.0,
     scope: str = "trained_classes_only",  # trained_classes_only | all
     min_confidence: float = 0.50,
+    use_geometry: bool = True,
+    geom_weight: float = 0.35,
+    use_mtime: bool = False,
+    time_weight: float = 0.25,
     preserve_manual: bool = True,
     preserve_junk_tiny: bool = True,
     preserve_animated_meme: bool = True,
     apply_to_library: bool = True,
 ) -> dict[str, Any]:
-    """Train custom category classifier from manual labels and optionally re-classify library."""
+    """Train custom category classifier from manual labels (visual + X/Y geometry + optional mtime) and optionally re-classify library."""
     t0 = time.time()
     if vectors.count < 4:
         raise ValueError("尚未完成视觉特征提取（SigLIP 2 / DINOv2），无法训练专属大类分类器")
@@ -430,7 +476,7 @@ def train_and_apply_category_classifier(
     with db.read() as conn:
         label_rows = conn.execute(
             """
-            SELECT m.image_id, m.category, i.cluster_id
+            SELECT m.image_id, m.category, i.cluster_id, i.width, i.height, i.file_size, i.mtime
             FROM category_manual_labels m
             JOIN images i ON i.id = m.image_id
             WHERE i.corrupted = 0 AND i.embedding_idx >= 0
@@ -438,12 +484,21 @@ def train_and_apply_category_classifier(
         ).fetchall()
 
     id2idx = vectors.id_to_index_map()
-    by_cls: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    by_cls: dict[str, list[tuple[int, int, int, int, int, float]]] = defaultdict(list)
     for r in label_rows:
         iid = int(r["image_id"])
         cat = str(r["category"])
         if iid in id2idx and cat in CATEGORY_ORDER:
-            by_cls[cat].append((id2idx[iid], int(r["cluster_id"])))
+            by_cls[cat].append(
+                (
+                    id2idx[iid],
+                    int(r["cluster_id"]),
+                    int(r["width"] or 0),
+                    int(r["height"] or 0),
+                    int(r["file_size"] or 0),
+                    float(r["mtime"] or 0.0),
+                )
+            )
 
     raw_counts = {c: len(v) for c, v in by_cls.items()}
     valid_classes = [c for c in CATEGORY_ORDER if raw_counts.get(c, 0) >= 2]
@@ -453,13 +508,43 @@ def train_and_apply_category_classifier(
         )
 
     filtered_by_cls = {c: by_cls[c] for c in valid_classes}
-    train_indices, train_labels_str = _diverse_subsample_per_class(filtered_by_cls, max_per_class=400)
+    train_indices, train_labels_str, tr_w, tr_h, tr_sz, tr_mt = _diverse_subsample_per_class(
+        filtered_by_cls, max_per_class=400
+    )
     cls_to_i = {c: i for i, c in enumerate(valid_classes)}
     y_train = np.asarray([cls_to_i[s] for s in train_labels_str], dtype=np.int32)
-    x_train = vectors.get_combined_features(train_indices)
+    x_vis = vectors.get_combined_features(train_indices)
+    vis_dim = int(x_vis.shape[1])
+
+    gw = max(0.0, min(1.0, float(geom_weight))) if use_geometry else 0.0
+    tw = max(0.0, min(1.0, float(time_weight))) if use_mtime else 0.0
+    eff_geom = bool(use_geometry and gw > 1e-4)
+    eff_time = bool(use_mtime and tw > 1e-4)
+
+    feat_parts = [x_vis]
+    g_slice: slice | None = None
+    t_slice: slice | None = None
+    g_factor = 1.0
+    t_factor = 1.0
+    cur_col = vis_dim
+    if eff_geom:
+        feat_parts.append(build_geometry_features(tr_w, tr_h, tr_sz))
+        g_slice = slice(cur_col, cur_col + GEOM_DIM)
+        g_factor = float(np.sqrt(max(1.0, vis_dim / float(GEOM_DIM)) * gw))
+        cur_col += GEOM_DIM
+    if eff_time:
+        feat_parts.append(build_time_features(tr_mt))
+        t_slice = slice(cur_col, cur_col + TIME_DIM)
+        t_factor = float(np.sqrt(max(1.0, vis_dim / float(TIME_DIM)) * tw))
+        cur_col += TIME_DIM
+    x_train = np.concatenate(feat_parts, axis=1) if len(feat_parts) > 1 else x_vis
 
     scaler = StandardScaler()
     x_train_s = scaler.fit_transform(x_train)
+    if g_slice is not None:
+        x_train_s[:, g_slice] *= g_factor
+    if t_slice is not None:
+        x_train_s[:, t_slice] *= t_factor
     c_val = max(0.05, min(20.0, float(reg_c)))
     clf = _make_logistic(c_val)
 
@@ -478,11 +563,23 @@ def train_and_apply_category_classifier(
 
     mean_arr = scaler.mean_.astype(np.float32)
     scale_arr = np.where(scaler.scale_ > 1e-8, scaler.scale_, 1.0).astype(np.float32)
+    if g_slice is not None:
+        scale_arr[g_slice] /= g_factor
+    if t_slice is not None:
+        scale_arr[t_slice] /= t_factor
     coef_arr = clf.coef_.astype(np.float32)
     intercept_arr = clf.intercept_.astype(np.float32)
 
     npz_path, meta_path = _model_paths(project_dir)
-    np.savez(npz_path, mean=mean_arr, scale=scale_arr, coef=coef_arr, intercept=intercept_arr)
+    np.savez(
+        npz_path,
+        mean=mean_arr,
+        scale=scale_arr,
+        coef=coef_arr,
+        intercept=intercept_arr,
+        use_geometry=np.int8(1 if eff_geom else 0),
+        use_mtime=np.int8(1 if eff_time else 0),
+    )
 
     meta: dict[str, Any] = {
         "classes": valid_classes,
@@ -491,6 +588,10 @@ def train_and_apply_category_classifier(
         "reg_c": c_val,
         "scope": scope,
         "min_confidence": round(float(min_confidence), 3),
+        "use_geometry": eff_geom,
+        "geom_weight": round(gw, 3),
+        "use_mtime": eff_time,
+        "time_weight": round(tw, 3),
         "train_accuracy": train_acc,
         "cv_accuracy": cv_acc,
         "trained_at": time.time(),
@@ -507,10 +608,10 @@ def train_and_apply_category_classifier(
         trained_set = set(valid_classes)
         with db.read() as conn:
             all_rows = conn.execute(
-                "SELECT id, primary_category, is_animated FROM images WHERE corrupted=0 AND embedding_idx >= 0"
+                "SELECT id, primary_category, is_animated, width, height, file_size, mtime FROM images WHERE corrupted=0 AND embedding_idx >= 0"
             ).fetchall()
 
-        targets: list[tuple[int, int, str]] = []  # (emb_idx, img_id, cur_cat)
+        targets: list[tuple[int, int, str, int, int, int, float]] = []  # (emb_idx, img_id, cur_cat, w, h, fsize, mtime)
         for r in all_rows:
             iid = int(r["id"])
             if iid not in id2idx:
@@ -524,7 +625,17 @@ def train_and_apply_category_classifier(
                 continue
             if scope != "all" and cur_cat not in trained_set and cur_cat != "uncategorized":
                 continue
-            targets.append((id2idx[iid], iid, cur_cat))
+            targets.append(
+                (
+                    id2idx[iid],
+                    iid,
+                    cur_cat,
+                    int(r["width"] or 0),
+                    int(r["height"] or 0),
+                    int(r["file_size"] or 0),
+                    float(r["mtime"] or 0.0),
+                )
+            )
 
         tmap = db.ensure_tags([(f"cat:{c}", CATEGORY_ZH.get(c, c), "cat") for c in valid_classes])
         min_conf = max(0.0, min(0.99, float(min_confidence)))
@@ -534,13 +645,20 @@ def train_and_apply_category_classifier(
             batch = targets[s : s + chunk_size]
             b_idx = [b[0] for b in batch]
             x_b = vectors.get_combined_features(b_idx)
+            b_parts = [x_b]
+            if eff_geom:
+                b_parts.append(build_geometry_features([b[3] for b in batch], [b[4] for b in batch], [b[5] for b in batch]))
+            if eff_time:
+                b_parts.append(build_time_features([b[6] for b in batch]))
+            if len(b_parts) > 1:
+                x_b = np.concatenate(b_parts, axis=1)
             probs = _predict_proba_numpy(x_b, mean_arr, scale_arr, coef_arr, intercept_arr, len(valid_classes))
 
             updates: list[tuple[str, int]] = []
             changed_ids: list[int] = []
             tag_rows: list[tuple[int, int, float, str]] = []
 
-            for i, (_, iid, cur_cat) in enumerate(batch):
+            for i, (_, iid, cur_cat, _, _, _, _) in enumerate(batch):
                 row_p = probs[i]
                 best_k = int(np.argmax(row_p))
                 best_p = float(row_p[best_k])

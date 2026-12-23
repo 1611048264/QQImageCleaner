@@ -17,7 +17,7 @@ import {
   RotateCcw,
   Check,
 } from "lucide-react";
-import { apiFetch, setStoredToken } from "./api";
+import { apiFetch, getActiveLibraryCacheKey, setActiveLibraryCacheKey, setStoredToken } from "./api";
 import { DashboardPage } from "./pages/DashboardPage";
 import { GalleryPage } from "./pages/GalleryPage";
 import { ClustersPage } from "./pages/ClustersPage";
@@ -41,6 +41,7 @@ export const App: React.FC = () => {
   const [nsfwPinRequired, setNsfwPinRequired] = useState<boolean>(false);
   const [authRequired, setAuthRequired] = useState<boolean>(false);
   const [authed, setAuthed] = useState<boolean>(true);
+  const [bootReady, setBootReady] = useState<boolean>(false);
   const [loginPwd, setLoginPwd] = useState<string>("");
   const [loginErr, setLoginErr] = useState<string>("");
   const [job, setJob] = useState<JobState>(IDLE_JOB);
@@ -60,6 +61,10 @@ export const App: React.FC = () => {
     try {
       const info = await apiFetch("/api/system/info");
       if (info?.active_project) setActiveProject(info.active_project);
+      if (info?.library_uid && info.library_uid !== getActiveLibraryCacheKey()) {
+        setActiveLibraryCacheKey(info.library_uid);
+        setProjectEpoch((n) => n + 1);
+      }
       setPinnedProject(!!info?.pinned_project);
       if (Array.isArray(info?.projects) && info.projects.length > 0) {
         setProjects(info.projects);
@@ -92,6 +97,7 @@ export const App: React.FC = () => {
       const res = await apiFetch(`/api/system/projects/${encodeURIComponent(clean)}`, {
         method: "POST",
       });
+      if (res?.library_uid) setActiveLibraryCacheKey(res.library_uid);
       setActiveProject(res.active_project || clean);
       setNewProjName("");
       setProjMenuOpen(false);
@@ -114,9 +120,10 @@ export const App: React.FC = () => {
     }
     setProjBusy(true);
     try {
-      await apiFetch(`/api/system/projects/${encodeURIComponent(activeProject)}/reset`, {
+      const res = await apiFetch(`/api/system/projects/${encodeURIComponent(activeProject)}/reset`, {
         method: "POST",
       });
+      if (res?.library_uid) setActiveLibraryCacheKey(res.library_uid);
       setProjMenuOpen(false);
       resetPagesForLibraryChange();
       await loadProjectList();
@@ -153,12 +160,16 @@ export const App: React.FC = () => {
   const checkAuth = async () => {
     try {
       const st = await apiFetch("/api/auth/status");
+      if (st?.library_uid) setActiveLibraryCacheKey(st.library_uid);
+      if (st?.active_project) setActiveProject(st.active_project);
       setAuthRequired(!!st.auth_required);
       setAuthed(!!st.authenticated);
       setNsfwPinRequired(!!st.nsfw_pin_required);
       setPrivacyMode(st.default_privacy_mode !== false);
     } catch {
       // ignore
+    } finally {
+      setBootReady(true);
     }
   };
 
@@ -167,6 +178,16 @@ export const App: React.FC = () => {
     try {
       const st = await apiFetch<JobState>("/api/jobs/current");
       setJob(st);
+      const cpuResUid = st?.lanes?.cpu?.result?.library_uid;
+      if (
+        st?.lanes?.cpu?.kind === "rebuild_thumbs" &&
+        st?.lanes?.cpu?.status === "done" &&
+        cpuResUid &&
+        cpuResUid !== getActiveLibraryCacheKey()
+      ) {
+        setActiveLibraryCacheKey(cpuResUid);
+        setProjectEpoch((n) => n + 1);
+      }
     } catch {
       // ignore
     }
@@ -456,6 +477,10 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <main className="flex-1">
+        {!bootReady ? (
+          <div className="py-20 text-center text-xs text-zinc-500">正在初始化图库连接...</div>
+        ) : (
+          <>
         {tab === "dashboard" && (
           <DashboardPage
             key={`dash-${projectEpoch}`}
@@ -514,6 +539,8 @@ export const App: React.FC = () => {
           <PipelinePage key={`pip-${projectEpoch}`} job={job} privacyMode={privacyMode} onRefreshJob={pollJob} />
         )}
         {tab === "export" && <ExportPage key={`exp-${projectEpoch}`} />}
+          </>
+        )}
       </main>
     </div>
   );

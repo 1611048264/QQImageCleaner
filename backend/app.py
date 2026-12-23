@@ -63,7 +63,12 @@ from backend.pipeline.nsfw_trainer import (
     train_and_apply_nsfw_model,
 )
 from backend.pipeline.sample_search import apply_feature_model_to_library, run_sample_search
-from backend.pipeline.scanner import run_dedup_grouping, run_prune_missing_pipeline, run_scan_pipeline
+from backend.pipeline.scanner import (
+    run_dedup_grouping,
+    run_prune_missing_pipeline,
+    run_rebuild_thumbs_pipeline,
+    run_scan_pipeline,
+)
 from backend.storage.database import Database
 from backend.storage.thumb_store import ThumbStore
 from backend.storage.vector_store import VectorStore
@@ -93,6 +98,24 @@ def _safe_rmtree_contents(target_dir: Path) -> None:
             child.unlink(missing_ok=True)
 
 
+def _load_or_create_library_uid(project_dir: Path, *, force_new: bool = False) -> str:
+    """Return a unique per-library/per-reset cache key so browser caches never mix thumbnails across libraries."""
+    uid_file = project_dir / ".library_uid"
+    if not force_new and uid_file.exists():
+        try:
+            existing = uid_file.read_text(encoding="utf-8").strip()
+            if existing:
+                return existing
+        except Exception:
+            pass
+    uid = uuid.uuid4().hex[:12]
+    try:
+        uid_file.write_text(uid, encoding="utf-8")
+    except Exception:
+        pass
+    return uid
+
+
 class AppContext:
     """Holds active project storage handles and background job manager with safe atomic swapping."""
 
@@ -105,10 +128,16 @@ class AppContext:
         self.pinned_project: str = os.environ.get("QQVAULT_PROJECT", "").strip()
         self.project_name: str = ""
         self.project_dir: Path = get_project_dir(self.pinned_project or None)
+        self.library_uid: str = ""
         self.db: Database | None = None
         self.thumbs: ThumbStore | None = None
         self.vectors: VectorStore | None = None
         self.switch_project(self.pinned_project or load_config().active_project)
+
+    def rotate_library_uid(self) -> str:
+        with self._lock:
+            self.library_uid = _load_or_create_library_uid(self.project_dir, force_new=True)
+            return self.library_uid
 
     def try_enter_request(self) -> bool:
         with self._req_cond:
@@ -178,6 +207,7 @@ class AppContext:
             old_db, old_thumbs, old_vectors = self.db, self.thumbs, self.vectors
             self.project_dir = target_dir
             self.project_name = target_dir.name
+            self.library_uid = _load_or_create_library_uid(target_dir)
             self.db = new_db
             self.thumbs = new_thumbs
             self.vectors = new_vectors
@@ -203,6 +233,7 @@ class AppContext:
                 _safe_rmtree_contents(cur_dir)
             finally:
                 new_db, new_thumbs, new_vectors = self._create_handle_triplet(cur_dir)
+                self.library_uid = _load_or_create_library_uid(cur_dir, force_new=True)
                 self.db = new_db
                 self.thumbs = new_thumbs
                 self.vectors = new_vectors
@@ -303,6 +334,8 @@ class ConfigPatchReq(BaseModel):
     cluster_n_clusters: int | None = None
     cluster_target_size: int | None = None
     cluster_dino_weight: float | None = None
+    cluster_size_weight: float | None = None
+    cluster_time_weight: float | None = None
     cluster_merge_threshold: float | None = None
     cluster_merge_linkage: str | None = None
     cluster_min_member_sim: float | None = None
@@ -339,6 +372,15 @@ class ImageQueryReq(BaseModel):
     max_aesthetic: float | None = None
     min_dim: int | None = None
     max_dim: int | None = None
+    min_width: int | None = None
+    max_width: int | None = None
+    min_height: int | None = None
+    max_height: int | None = None
+    min_aspect: float | None = None
+    max_aspect: float | None = None
+    orientation: str | None = None
+    mtime_from: float | None = None
+    mtime_to: float | None = None
     min_dup_count: int | None = None
     rel_month: str | None = None
     cluster_id: int | None = None
@@ -401,6 +443,10 @@ class SampleSearchReq(BaseModel):
     queue_mode: str = "top"  # top | uncertain | labeled
     reg_c: float = 0.5
     full_library_scan: bool = True
+    use_geometry: bool = False
+    geom_weight: float = 0.30
+    use_mtime: bool = False
+    time_weight: float = 0.25
 
 
 class SampleLabelReq(BaseModel):
@@ -427,6 +473,10 @@ class SampleApplyAllReq(BaseModel):
     add_tag: bool = True
     tag_name: str = ""
     reg_c: float = 0.5
+    use_geometry: bool = False
+    geom_weight: float = 0.30
+    use_mtime: bool = False
+    time_weight: float = 0.25
     include_labeled_pos: bool = True
     exclude_labeled_neg: bool = True
 
@@ -442,6 +492,8 @@ class ClusterPipelineReq(BaseModel):
     n_clusters: int | None = None
     target_cluster_size: int | None = None
     dino_weight: float | None = None
+    size_weight: float | None = None
+    time_weight: float | None = None
     merge_threshold: float | None = None
     merge_linkage: str | None = None
     min_member_sim: float | None = None
@@ -481,10 +533,50 @@ class CategoryTrainReq(BaseModel):
     reg_c: float = 1.0
     scope: str = "trained_classes_only"  # trained_classes_only | all
     min_confidence: float = 0.50
+    use_geometry: bool = True
+    geom_weight: float = 0.35
+    use_mtime: bool = False
+    time_weight: float = 0.25
     preserve_manual: bool = True
     preserve_junk_tiny: bool = True
     preserve_animated_meme: bool = True
     apply_to_library: bool = True
+
+
+class BatchCategoryFilterReq(BaseModel):
+    category: str
+    target_status: str | None = None  # optional: none | keep | trash | unreviewed
+    user_status: str | None = None
+    categories: list[str] | None = None
+    nsfw_ratings: list[str] | None = None
+    nsfw_mediums: list[str] | None = None
+    include_tags: list[str] | None = None
+    include_tags_mode: str = "AND"
+    exclude_tags: list[str] | None = None
+    min_size: int | None = None
+    max_size: int | None = None
+    min_info: float | None = None
+    max_info: float | None = None
+    min_aesthetic: float | None = None
+    min_dim: int | None = None
+    max_dim: int | None = None
+    min_width: int | None = None
+    max_width: int | None = None
+    min_height: int | None = None
+    max_height: int | None = None
+    min_aspect: float | None = None
+    max_aspect: float | None = None
+    orientation: str | None = None
+    mtime_from: float | None = None
+    mtime_to: float | None = None
+    min_dup_count: int | None = None
+    cluster_id: int | None = None
+    dup_group_id: int | None = None
+    primary_only: bool = False
+    only_duplicates: bool = False
+    only_extra_duplicates: bool = False
+    preset: str | None = None
+    ocr_query: str | None = None
 
 
 class NsfwTrainReq(BaseModel):
@@ -545,6 +637,8 @@ def auth_status(request: Request) -> dict[str, Any]:
         "authenticated": authed,
         "nsfw_pin_required": bool(cfg.nsfw_pin),
         "default_privacy_mode": cfg.default_privacy_mode,
+        "active_project": ctx.project_name,
+        "library_uid": ctx.library_uid,
     }
 
 
@@ -582,6 +676,7 @@ def system_info() -> dict[str, Any]:
         "hardware": detect_hardware_info(),
         "config": cfg.model_dump(),
         "active_project": ctx.project_name,
+        "library_uid": ctx.library_uid,
         "pinned_project": bool(ctx.pinned_project),
         "projects": projects,
         "storage": {
@@ -607,7 +702,7 @@ def switch_project(project_name: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"ok": True, "active_project": ctx.project_name}
+    return {"ok": True, "active_project": ctx.project_name, "library_uid": ctx.library_uid}
 
 
 @app.post("/api/system/projects/{project_name}/reset")
@@ -618,7 +713,12 @@ def reset_project(project_name: str) -> dict[str, Any]:
         ctx.reset_current_project()
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"ok": True, "active_project": ctx.project_name, "message": f"图库「{ctx.project_name}」已清空重置"}
+    return {
+        "ok": True,
+        "active_project": ctx.project_name,
+        "library_uid": ctx.library_uid,
+        "message": f"图库「{ctx.project_name}」已清空重置",
+    }
 
 
 @app.delete("/api/system/projects/{project_name}")
@@ -707,6 +807,15 @@ def query_images(req: ImageQueryReq) -> dict[str, Any]:
         max_aesthetic=req.max_aesthetic,
         min_dim=req.min_dim,
         max_dim=req.max_dim,
+        min_width=req.min_width,
+        max_width=req.max_width,
+        min_height=req.min_height,
+        max_height=req.max_height,
+        min_aspect=req.min_aspect,
+        max_aspect=req.max_aspect,
+        orientation=req.orientation,
+        mtime_from=req.mtime_from,
+        mtime_to=req.mtime_to,
         min_dup_count=req.min_dup_count,
         rel_month=req.rel_month,
         cluster_id=req.cluster_id,
@@ -735,20 +844,49 @@ def get_image(image_id: int) -> dict[str, Any]:
 
 
 @app.get("/api/images/{image_id}/thumb")
-def get_image_thumb(image_id: int) -> Response:
-    _, thumbs, _ = ctx.ensure_ready()
+def get_image_thumb(image_id: int, lib: str = Query(default="")) -> Response:
+    db, thumbs, _ = ctx.ensure_ready()
     data = thumbs.get(image_id)
     if not data:
+        # Lazily regenerate thumbnail if missing from LMDB while file still exists on disk
+        detail = db.get_image_detail(image_id)
+        if detail:
+            src = Path(detail["path"])
+            if src.exists():
+                try:
+                    raw = src.read_bytes()
+                    with Image.open(io.BytesIO(raw)) as im:
+                        im.seek(0)
+                        rgb = ImageOps.exif_transpose(im).convert("RGB")
+                        cfg = load_config()
+                        rgb.thumbnail((cfg.thumb_max_side, cfg.thumb_max_side), Image.Resampling.LANCZOS)
+                        buf = io.BytesIO()
+                        rgb.save(buf, format="WEBP", quality=cfg.thumb_quality, method=4)
+                        data = buf.getvalue()
+                        thumbs.put(image_id, data)
+                except Exception:
+                    data = None
+    if not data:
         raise HTTPException(status_code=404, detail="缩略图不存在")
+    cur_uid = ctx.library_uid
+    headers = (
+        {"Cache-Control": "private, max-age=86400", "ETag": f'"{cur_uid}-{image_id}"'}
+        if (lib and lib == cur_uid)
+        else {"Cache-Control": "no-store, no-cache, must-revalidate"}
+    )
     return Response(
         content=data,
         media_type="image/webp",
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers=headers,
     )
 
 
 @app.get("/api/images/{image_id}/preview")
-def get_image_preview(image_id: int, max_side: int = Query(default=1600, ge=256, le=3840)) -> Response:
+def get_image_preview(
+    image_id: int,
+    max_side: int = Query(default=1600, ge=256, le=3840),
+    lib: str = Query(default=""),
+) -> Response:
     """Bandwidth-friendly medium WebP preview for remote lightbox viewing."""
     db, thumbs, _ = ctx.ensure_ready()
     detail = db.get_image_detail(image_id)
@@ -759,13 +897,13 @@ def get_image_preview(image_id: int, max_side: int = Query(default=1600, ge=256,
         # Fall back to cached LMDB thumb
         t = thumbs.get(image_id)
         if t:
-            return Response(content=t, media_type="image/webp")
+            return Response(content=t, media_type="image/webp", headers={"Cache-Control": "no-store"})
         raise HTTPException(status_code=404, detail="原图文件已不存在")
 
     # Serve animated GIFs directly so animation plays in lightbox
     if detail.get("is_animated") and detail.get("file_size", 0) <= 8 * 1024 * 1024:
         mt = mimetypes.guess_type("x" + (detail.get("real_ext") or ".gif"))[0] or "image/gif"
-        return Response(content=src.read_bytes(), media_type=mt)
+        return Response(content=src.read_bytes(), media_type=mt, headers={"Cache-Control": "no-store"})
 
     try:
         raw = src.read_bytes()
@@ -776,15 +914,21 @@ def get_image_preview(image_id: int, max_side: int = Query(default=1600, ge=256,
                 rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
             rgb.save(buf, format="WEBP", quality=86, method=4)
+            cur_uid = ctx.library_uid
+            headers = (
+                {"Cache-Control": "private, max-age=3600", "ETag": f'"{cur_uid}-p-{image_id}"'}
+                if (lib and lib == cur_uid)
+                else {"Cache-Control": "no-store, no-cache, must-revalidate"}
+            )
             return Response(
                 content=buf.getvalue(),
                 media_type="image/webp",
-                headers={"Cache-Control": "public, max-age=3600"},
+                headers=headers,
             )
     except Exception:
         t = thumbs.get(image_id)
         if t:
-            return Response(content=t, media_type="image/webp")
+            return Response(content=t, media_type="image/webp", headers={"Cache-Control": "no-store"})
         raise HTTPException(status_code=500, detail="解码预览图失败")
 
 
@@ -1054,6 +1198,74 @@ def api_set_cluster_category(cluster_id: int, req: ClusterCategoryReq) -> dict[s
     }
 
 
+@app.get("/api/resolutions/top")
+def api_top_resolutions(limit: int = Query(default=24, ge=5, le=100)) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    return {"resolutions": db.list_top_resolutions(limit=limit)}
+
+
+@app.get("/api/timeline/months")
+def api_timeline_months(limit: int = Query(default=48, ge=5, le=200)) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    return {"months": db.list_mtime_months(limit=limit)}
+
+
+@app.post("/api/images/batch-category-filter")
+def api_batch_category_by_filter(req: BatchCategoryFilterReq) -> dict[str, Any]:
+    """Batch-assign primary_category (and optional review status) to ALL images matching active Gallery/dimension filters."""
+    db, _, _ = ctx.ensure_ready()
+    ids = db.query_matching_image_ids(
+        user_status=req.user_status,
+        categories=req.categories,
+        nsfw_ratings=req.nsfw_ratings,
+        nsfw_mediums=req.nsfw_mediums,
+        include_tags=req.include_tags,
+        include_tags_mode=req.include_tags_mode,
+        exclude_tags=req.exclude_tags,
+        min_size=req.min_size,
+        max_size=req.max_size,
+        min_info=req.min_info,
+        max_info=req.max_info,
+        min_aesthetic=req.min_aesthetic,
+        min_dim=req.min_dim,
+        max_dim=req.max_dim,
+        min_width=req.min_width,
+        max_width=req.max_width,
+        min_height=req.min_height,
+        max_height=req.max_height,
+        min_aspect=req.min_aspect,
+        max_aspect=req.max_aspect,
+        orientation=req.orientation,
+        mtime_from=req.mtime_from,
+        mtime_to=req.mtime_to,
+        min_dup_count=req.min_dup_count,
+        cluster_id=req.cluster_id,
+        dup_group_id=req.dup_group_id,
+        primary_only=req.primary_only,
+        only_duplicates=req.only_duplicates,
+        only_extra_duplicates=req.only_extra_duplicates,
+        preset=req.preset,
+        ocr_query=req.ocr_query,
+    )
+    if not ids:
+        return {"ok": True, "matched": 0, "updated": 0, "status_updated": 0, "category": req.category}
+    try:
+        updated = db.set_manual_category_labels(ids, req.category)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    st_updated = 0
+    if req.target_status in ("keep", "trash", "unreviewed", "ignore"):
+        st_updated = db.batch_update_status(ids, req.target_status)
+    return {
+        "ok": True,
+        "matched": len(ids),
+        "updated": updated,
+        "status_updated": st_updated,
+        "category": req.category,
+        "manual_counts": db.get_manual_category_stats(),
+    }
+
+
 @app.post("/api/category/manual-label")
 def api_category_manual_label(req: ManualCategoryLabelReq) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
@@ -1107,6 +1319,10 @@ def api_category_trainer_train(req: CategoryTrainReq = CategoryTrainReq()) -> di
             reg_c=req.reg_c,
             scope=req.scope,
             min_confidence=req.min_confidence,
+            use_geometry=req.use_geometry,
+            geom_weight=req.geom_weight,
+            use_mtime=req.use_mtime,
+            time_weight=req.time_weight,
             preserve_manual=req.preserve_manual,
             preserve_junk_tiny=req.preserve_junk_tiny,
             preserve_animated_meme=req.preserve_animated_meme,
@@ -1287,6 +1503,10 @@ def api_sample_search(project_id: int, req: SampleSearchReq) -> dict[str, Any]:
             queue_mode=req.queue_mode,
             reg_c=req.reg_c,
             full_library_scan=req.full_library_scan,
+            use_geometry=req.use_geometry,
+            geom_weight=req.geom_weight,
+            use_mtime=req.use_mtime,
+            time_weight=req.time_weight,
         )
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1370,6 +1590,10 @@ def api_sample_apply_all(project_id: int, req: SampleApplyAllReq) -> dict[str, A
             add_tag=req.add_tag,
             tag_name=req.tag_name,
             reg_c=req.reg_c,
+            use_geometry=req.use_geometry,
+            geom_weight=req.geom_weight,
+            use_mtime=req.use_mtime,
+            time_weight=req.time_weight,
             include_labeled_pos=req.include_labeled_pos,
             exclude_labeled_neg=req.exclude_labeled_neg,
         )
@@ -1502,6 +1726,23 @@ def api_start_prune_missing() -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@app.post("/api/pipeline/rebuild-thumbs")
+def api_start_rebuild_thumbs() -> dict[str, Any]:
+    """Rebuild all LMDB thumbnails directly from disk source images and rotate cache UID."""
+    db, thumbs, _ = ctx.ensure_ready()
+    cfg = load_config()
+
+    def _run(stop: Any, _p: Any, prog: Any) -> dict[str, Any]:
+        res = run_rebuild_thumbs_pipeline(db, thumbs, cfg, stop_event=stop, on_progress=prog)
+        res["library_uid"] = ctx.rotate_library_uid()
+        return res
+
+    try:
+        return ctx.jobs.start("rebuild_thumbs", _run, lane="cpu")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.post("/api/pipeline/fused")
 def api_start_fused(req: FusedPipelineReq = FusedPipelineReq()) -> dict[str, Any]:
     db, _, vectors = ctx.ensure_ready()
@@ -1612,6 +1853,16 @@ def api_start_cluster(req: ClusterPipelineReq = ClusterPipelineReq()) -> dict[st
         if req.dino_weight is not None
         else cfg.cluster_dino_weight
     )
+    size_weight = (
+        max(0.0, min(0.6, float(req.size_weight)))
+        if req.size_weight is not None
+        else cfg.cluster_size_weight
+    )
+    time_weight = (
+        max(0.0, min(0.6, float(req.time_weight)))
+        if req.time_weight is not None
+        else cfg.cluster_time_weight
+    )
     merge_threshold = (
         max(0.0, min(0.99, float(req.merge_threshold)))
         if req.merge_threshold is not None
@@ -1643,6 +1894,8 @@ def api_start_cluster(req: ClusterPipelineReq = ClusterPipelineReq()) -> dict[st
                 "cluster_n_clusters": int(n_clusters or 0),
                 "cluster_target_size": target_cluster_size,
                 "cluster_dino_weight": dino_weight,
+                "cluster_size_weight": size_weight,
+                "cluster_time_weight": time_weight,
                 "cluster_merge_threshold": merge_threshold,
                 "cluster_merge_linkage": merge_linkage,
                 "cluster_min_member_sim": min_member_sim,
@@ -1663,6 +1916,8 @@ def api_start_cluster(req: ClusterPipelineReq = ClusterPipelineReq()) -> dict[st
                 n_clusters=n_clusters,
                 target_cluster_size=target_cluster_size,
                 dino_weight=dino_weight,
+                size_weight=size_weight,
+                time_weight=time_weight,
                 merge_threshold=merge_threshold,
                 merge_linkage=merge_linkage,
                 min_member_sim=min_member_sim,
@@ -1773,4 +2028,7 @@ if WEB_DIST_DIR.exists() and (WEB_DIST_DIR / "index.html").exists():
         target = WEB_DIST_DIR / full_path
         if full_path and target.exists() and target.is_file():
             return FileResponse(target)
-        return FileResponse(WEB_DIST_DIR / "index.html")
+        return FileResponse(
+            WEB_DIST_DIR / "index.html",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )

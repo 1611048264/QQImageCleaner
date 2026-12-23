@@ -22,6 +22,7 @@ import {
   CATEGORY_LABELS,
   EDITABLE_CATEGORIES,
   formatBytes,
+  formatMtime,
   ImageItem,
   NSFW_MEDIUM_LABELS,
   NSFW_RATING_LABELS,
@@ -465,6 +466,10 @@ export const LightboxModal: React.FC<Props> = ({
               <span className="text-zinc-500">体积: </span>
               <span className="text-zinc-200">{formatBytes(detail.file_size)}</span>
             </div>
+            <div className="col-span-2">
+              <span className="text-zinc-500">修改时间: </span>
+              <span className="font-mono text-zinc-200">{formatMtime(detail.mtime)}</span>
+            </div>
             <div className="col-span-2 flex items-center justify-between gap-2">
               <span className="shrink-0 text-zinc-500">
                 图像大类{detail.category_manual ? <span className="ml-1 text-emerald-400">✓人工</span> : ""}:
@@ -574,12 +579,20 @@ export const LightboxModal: React.FC<Props> = ({
                             </span>
                           </div>
 
-                          <div className="mt-0.5 flex items-center gap-1 text-[10px] text-zinc-400">
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] text-zinc-400">
                             <span className="shrink-0 text-indigo-300">
                               {SOURCE_TYPE_LABELS[dup.source_type] || dup.source_type}
                             </span>
                             <span>·</span>
-                            <span className="truncate">{dup.rel_month || "-"}</span>
+                            <span className="font-mono text-zinc-300" title="文件修改时间 (mtime)">
+                              {formatMtime(dup.mtime)}
+                            </span>
+                            {dup.rel_month && (
+                              <>
+                                <span>·</span>
+                                <span className="truncate">{dup.rel_month}</span>
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>

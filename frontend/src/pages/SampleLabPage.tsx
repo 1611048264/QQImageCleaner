@@ -133,6 +133,10 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode, onJumpGalleryWithT
   const [newName, setNewName] = useState("");
   const [textQuery, setTextQuery] = useState("");
   const [regC, setRegC] = useState<number>(0.5);
+  const [useGeometry, setUseGeometry] = useState<boolean>(false);
+  const [geomWeight, setGeomWeight] = useState<number>(0.3);
+  const [useMtime, setUseMtime] = useState<boolean>(false);
+  const [timeWeight, setTimeWeight] = useState<number>(0.25);
   const [queueMode, setQueueMode] = useState<QueueMode>("top");
 
   const [results, setResults] = useState<any[]>([]);
@@ -265,6 +269,10 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode, onJumpGalleryWithT
           text_query: opts?.textPrompt ?? "",
           queue_mode: qMode,
           reg_c: regC,
+          use_geometry: useGeometry,
+          geom_weight: geomWeight,
+          use_mtime: useMtime,
+          time_weight: timeWeight,
           full_library_scan: opts?.fullScan ?? true,
         }),
       });
@@ -368,6 +376,10 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode, onJumpGalleryWithT
           target_status: targetStatus,
           add_tag: targetStatus === "none" ? true : applyWithTag,
           reg_c: regC,
+          use_geometry: useGeometry,
+          geom_weight: geomWeight,
+          use_mtime: useMtime,
+          time_weight: timeWeight,
           include_labeled_pos: true,
           exclude_labeled_neg: true,
         }),
@@ -513,6 +525,56 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode, onJumpGalleryWithT
                     <option value={2.0}>2.0 (紧贴)</option>
                   </select>
                 </label>
+
+                <label
+                  className="flex cursor-pointer items-center gap-1 text-[11px] text-zinc-300"
+                  title="开启后将图片宽 X / 高 Y / 长宽比一并纳入训练，适合专门筛选手机长截图、特定分辨率游戏图或 16:9 横屏壁纸"
+                >
+                  <input
+                    type="checkbox"
+                    checked={useGeometry}
+                    onChange={(e) => setUseGeometry(e.target.checked)}
+                    className="accent-sky-500"
+                  />
+                  <span>融合尺寸(X/Y)</span>
+                </label>
+                {useGeometry && (
+                  <select
+                    value={geomWeight}
+                    onChange={(e) => setGeomWeight(Number(e.target.value))}
+                    title="尺寸/比例几何特征权重"
+                    className="rounded border border-sky-500/40 bg-zinc-950 px-1.5 py-1 text-[11px] text-sky-200"
+                  >
+                    <option value={0.15}>15% 轻</option>
+                    <option value={0.3}>30% 中</option>
+                    <option value={0.6}>60% 强</option>
+                  </select>
+                )}
+
+                <label
+                  className="flex cursor-pointer items-center gap-1 text-[11px] text-zinc-300"
+                  title="开启后将文件修改时间（mtime）一并纳入训练，适合筛选集中在某一时期的图片批次"
+                >
+                  <input
+                    type="checkbox"
+                    checked={useMtime}
+                    onChange={(e) => setUseMtime(e.target.checked)}
+                    className="accent-amber-500"
+                  />
+                  <span>融合修改时间</span>
+                </label>
+                {useMtime && (
+                  <select
+                    value={timeWeight}
+                    onChange={(e) => setTimeWeight(Number(e.target.value))}
+                    title="修改时间特征权重"
+                    className="rounded border border-amber-500/40 bg-zinc-950 px-1.5 py-1 text-[11px] text-amber-200"
+                  >
+                    <option value={0.15}>15% 轻</option>
+                    <option value={0.25}>25% 中</option>
+                    <option value={0.5}>50% 强</option>
+                  </select>
+                )}
 
                 <button
                   disabled={searching || !canTrainFull}

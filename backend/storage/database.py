@@ -155,6 +155,8 @@ CREATE INDEX IF NOT EXISTS idx_images_waste ON images(waste_score DESC);
 CREATE INDEX IF NOT EXISTS idx_images_info ON images(info_score DESC);
 CREATE INDEX IF NOT EXISTS idx_images_aesthetic ON images(aesthetic_score DESC);
 CREATE INDEX IF NOT EXISTS idx_images_size ON images(file_size DESC);
+CREATE INDEX IF NOT EXISTS idx_images_mtime ON images(mtime DESC);
+CREATE INDEX IF NOT EXISTS idx_images_dims ON images(width, height);
 CREATE INDEX IF NOT EXISTS idx_images_cluster ON images(cluster_id);
 CREATE INDEX IF NOT EXISTS idx_images_blake3 ON images(blake3_hash);
 CREATE INDEX IF NOT EXISTS idx_images_dup ON images(dup_group_id, is_primary_in_dup);
@@ -326,6 +328,15 @@ class Database:
         max_aesthetic: float | None = None,
         min_dim: int | None = None,
         max_dim: int | None = None,
+        min_width: int | None = None,
+        max_width: int | None = None,
+        min_height: int | None = None,
+        max_height: int | None = None,
+        min_aspect: float | None = None,
+        max_aspect: float | None = None,
+        orientation: str | None = None,
+        mtime_from: float | None = None,
+        mtime_to: float | None = None,
         min_dup_count: int | None = None,
         rel_month: str | None = None,
         cluster_id: int | None = None,
@@ -341,6 +352,7 @@ class Database:
         cluster_sim_scores: dict[int, float] | None = None,
         sort_by: str = "id",
         sort_dir: str = "desc",
+        ids_only: bool = False,
     ) -> dict[str, Any]:
         where: list[str] = []
         params: list[Any] = []
@@ -432,6 +444,43 @@ class Database:
         if max_dim is not None:
             where.append("MAX(i.width, i.height) <= ?")
             params.append(max_dim)
+        if min_width is not None:
+            where.append("i.width >= ?")
+            params.append(int(min_width))
+        if max_width is not None:
+            where.append("i.width <= ?")
+            params.append(int(max_width))
+        if min_height is not None:
+            where.append("i.height >= ?")
+            params.append(int(min_height))
+        if max_height is not None:
+            where.append("i.height <= ?")
+            params.append(int(max_height))
+        ar_expr = "(CASE WHEN i.height > 0 THEN (CAST(i.width AS REAL) / i.height) ELSE i.aspect_ratio END)"
+        if min_aspect is not None:
+            where.append(f"{ar_expr} >= ?")
+            params.append(float(min_aspect))
+        if max_aspect is not None:
+            where.append(f"{ar_expr} <= ?")
+            params.append(float(max_aspect))
+        if orientation == "landscape":
+            where.append(f"i.width > i.height AND {ar_expr} > 1.12")
+        elif orientation == "portrait":
+            where.append(f"i.height > i.width AND {ar_expr} < 0.89")
+        elif orientation == "square":
+            where.append(f"i.width > 0 AND i.height > 0 AND {ar_expr} >= 0.89 AND {ar_expr} <= 1.12")
+        elif orientation == "long_vertical":
+            where.append(f"i.width > 0 AND i.height > 0 AND {ar_expr} <= 0.56")
+        elif orientation == "wide_banner":
+            where.append(f"i.width > 0 AND i.height > 0 AND {ar_expr} >= 1.9")
+        if mtime_from is not None or mtime_to is not None:
+            where.append("i.mtime > 0")
+        if mtime_from is not None:
+            where.append("i.mtime >= ?")
+            params.append(float(mtime_from))
+        if mtime_to is not None:
+            where.append("i.mtime <= ?")
+            params.append(float(mtime_to))
         if min_dup_count is not None:
             where.append("i.dup_count >= ?")
             params.append(min_dup_count)
@@ -519,6 +568,8 @@ class Database:
             "dup_count": "i.dup_count",
             "nsfw_score": "i.nsfw_score",
             "width": "i.width",
+            "height": "i.height",
+            "aspect_ratio": ar_expr,
         }
         order_col = allowed_sorts.get(sort_by, "i.id")
         direction = "ASC" if sort_dir.lower() == "asc" else "DESC"
@@ -532,6 +583,15 @@ class Database:
             order_clause = f"{order_col} {direction}, i.id DESC"
 
         with self.read() as conn:
+            if ids_only:
+                id_rows = conn.execute(f"SELECT i.id FROM images i WHERE {where_sql}", params).fetchall()
+                return {
+                    "total": len(id_rows),
+                    "total_bytes": 0,
+                    "page": 1,
+                    "page_size": len(id_rows),
+                    "items": [{"id": int(r["id"])} for r in id_rows],
+                }
             stats = conn.execute(
                 f"SELECT COUNT(*) AS cnt, COALESCE(SUM(i.file_size), 0) AS bytes FROM images i WHERE {where_sql}",
                 params,
@@ -945,6 +1005,159 @@ class Database:
                 updated += cur.rowcount
         return {"updated": updated, "new_cluster_id": target_cid}
 
+    def list_top_resolutions(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Return the most frequent exact (width x height) pixel dimensions in the library."""
+        lim = max(5, min(100, int(limit)))
+        with self.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT width, height, COUNT(*) AS count, COALESCE(SUM(file_size), 0) AS total_bytes
+                FROM images
+                WHERE corrupted = 0 AND width > 0 AND height > 0
+                GROUP BY width, height
+                ORDER BY count DESC, total_bytes DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            w, h = int(r["width"]), int(r["height"])
+            out.append(
+                {
+                    "width": w,
+                    "height": h,
+                    "label": f"{w}×{h}",
+                    "aspect_ratio": round(w / max(1, h), 2),
+                    "count": int(r["count"]),
+                    "total_bytes": int(r["total_bytes"]),
+                }
+            )
+        return out
+
+    def list_mtime_months(self, *, limit: int = 48) -> list[dict[str, Any]]:
+        """Return image counts grouped by modification-time (mtime) YYYY-MM month in local timezone."""
+        from datetime import datetime, timedelta
+
+        lim = max(5, min(200, int(limit)))
+        with self.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    strftime('%Y-%m', mtime, 'unixepoch', 'localtime') AS ym,
+                    COUNT(*) AS count,
+                    COALESCE(SUM(file_size), 0) AS total_bytes,
+                    MIN(mtime) AS min_mtime,
+                    MAX(mtime) AS max_mtime
+                FROM images
+                WHERE corrupted = 0 AND mtime > 86400
+                GROUP BY ym
+                ORDER BY ym DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            ym = str(r["ym"] or "")
+            if len(ym) != 7 or ym[4] != "-":
+                continue
+            try:
+                y, m = int(ym[:4]), int(ym[5:7])
+                dt_start = datetime(y, m, 1)
+                dt_end = datetime(y + 1, 1, 1) if m == 12 else datetime(y, m + 1, 1)
+                last_day = (dt_end - timedelta(days=1)).day
+                out.append(
+                    {
+                        "month": ym,
+                        "start_date": f"{y:04d}-{m:02d}-01",
+                        "end_date": f"{y:04d}-{m:02d}-{last_day:02d}",
+                        "start_ts": dt_start.timestamp(),
+                        "end_ts": dt_end.timestamp() - 0.001,
+                        "count": int(r["count"]),
+                        "total_bytes": int(r["total_bytes"]),
+                        "min_mtime": float(r["min_mtime"] or 0),
+                        "max_mtime": float(r["max_mtime"] or 0),
+                    }
+                )
+            except Exception:
+                continue
+        return out
+
+    def query_matching_image_ids(
+        self,
+        *,
+        user_status: str | None = None,
+        categories: list[str] | None = None,
+        nsfw_ratings: list[str] | None = None,
+        nsfw_mediums: list[str] | None = None,
+        include_tags: list[str] | None = None,
+        include_tags_mode: str = "AND",
+        exclude_tags: list[str] | None = None,
+        min_size: int | None = None,
+        max_size: int | None = None,
+        min_info: float | None = None,
+        max_info: float | None = None,
+        min_aesthetic: float | None = None,
+        min_dim: int | None = None,
+        max_dim: int | None = None,
+        min_width: int | None = None,
+        max_width: int | None = None,
+        min_height: int | None = None,
+        max_height: int | None = None,
+        min_aspect: float | None = None,
+        max_aspect: float | None = None,
+        orientation: str | None = None,
+        mtime_from: float | None = None,
+        mtime_to: float | None = None,
+        min_dup_count: int | None = None,
+        cluster_id: int | None = None,
+        dup_group_id: int | None = None,
+        primary_only: bool = False,
+        only_duplicates: bool = False,
+        only_extra_duplicates: bool = False,
+        preset: str | None = None,
+        ocr_query: str | None = None,
+    ) -> list[int]:
+        """Return all alive image IDs matching Gallery filters (used for bulk dimension/filter classification)."""
+        res = self.query_images(
+            page=1,
+            page_size=2_000_000,
+            user_status=user_status,
+            categories=categories,
+            nsfw_ratings=nsfw_ratings,
+            nsfw_mediums=nsfw_mediums,
+            include_tags=include_tags,
+            include_tags_mode=include_tags_mode,
+            exclude_tags=exclude_tags,
+            min_size=min_size,
+            max_size=max_size,
+            min_info=min_info,
+            max_info=max_info,
+            min_aesthetic=min_aesthetic,
+            min_dim=min_dim,
+            max_dim=max_dim,
+            min_width=min_width,
+            max_width=max_width,
+            min_height=min_height,
+            max_height=max_height,
+            min_aspect=min_aspect,
+            max_aspect=max_aspect,
+            orientation=orientation,
+            mtime_from=mtime_from,
+            mtime_to=mtime_to,
+            min_dup_count=min_dup_count,
+            cluster_id=cluster_id,
+            dup_group_id=dup_group_id,
+            primary_only=primary_only,
+            only_duplicates=only_duplicates,
+            only_extra_duplicates=only_extra_duplicates,
+            preset=preset,
+            ocr_query=ocr_query,
+            ids_only=True,
+        )
+        return [int(it["id"]) for it in res["items"]]
+
     def batch_update_status(self, image_ids: list[int], status: str) -> int:
         if not image_ids or status not in ("unreviewed", "keep", "trash", "ignore"):
             return 0
@@ -1162,6 +1375,8 @@ class Database:
             "avg_info": "avg_info",
             "keep_count": "keep_count",
             "trash_count": "trash_count",
+            "max_mtime": "max_mtime",
+            "min_mtime": "min_mtime",
             "cluster_id": "cluster_id",
         }
         order_col = allowed_sorts.get(sort_by, "count")
@@ -1195,7 +1410,9 @@ class Database:
                     AVG(waste_score) AS avg_waste,
                     SUM(CASE WHEN user_status='keep' THEN 1 ELSE 0 END) AS keep_count,
                     SUM(CASE WHEN user_status='trash' THEN 1 ELSE 0 END) AS trash_count,
-                    SUM(CASE WHEN user_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed_count
+                    SUM(CASE WHEN user_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed_count,
+                    COALESCE(MAX(mtime), 0) AS max_mtime,
+                    COALESCE(MIN(CASE WHEN mtime > 0 THEN mtime END), 0) AS min_mtime
                 FROM images
                 WHERE {where_sql}
                 GROUP BY cluster_id
@@ -1289,6 +1506,7 @@ class Database:
             "count": "count",
             "total_bytes": "total_bytes",
             "unreviewed_count": "unreviewed_count",
+            "max_mtime": "max_mtime",
             "dup_group_id": "dup_group_id",
         }
         order_col = allowed_sorts.get(sort_by, "reclaimable_bytes")
@@ -1310,7 +1528,9 @@ class Database:
                     COUNT(*) AS count,
                     COALESCE(SUM(file_size), 0) AS total_bytes,
                     COALESCE(SUM(CASE WHEN is_primary_in_dup=0 THEN file_size ELSE 0 END), 0) AS reclaimable_bytes,
-                    SUM(CASE WHEN user_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed_count
+                    SUM(CASE WHEN user_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed_count,
+                    COALESCE(MAX(mtime), 0) AS max_mtime,
+                    COALESCE(MIN(CASE WHEN mtime > 0 THEN mtime END), 0) AS min_mtime
                 FROM images
                 WHERE {where_sql}
                 GROUP BY dup_group_id
@@ -1326,7 +1546,7 @@ class Database:
                 d = dict(g)
                 members = conn.execute(
                     """
-                    SELECT id, filename, file_size, width, height, is_primary_in_dup, user_status, nsfw_rating
+                    SELECT id, filename, file_size, width, height, mtime, is_primary_in_dup, user_status, nsfw_rating
                     FROM images WHERE dup_group_id=? AND corrupted=0
                     ORDER BY is_primary_in_dup DESC, file_size DESC LIMIT ?
                     """,

@@ -20,7 +20,15 @@ import { apiFetch, thumbUrl } from "../api";
 import { CategoryTrainerModal } from "../components/CategoryTrainerModal";
 import { ClusterParamsPanel } from "../components/ClusterParamsPanel";
 import { LightboxModal } from "../components/LightboxModal";
-import { CATEGORY_LABELS, EDITABLE_CATEGORIES, formatBytes, isNsfwRating, JobState } from "../types";
+import {
+  CATEGORY_LABELS,
+  EDITABLE_CATEGORIES,
+  formatBytes,
+  formatMtime,
+  formatMtimeRange,
+  isNsfwRating,
+  JobState,
+} from "../types";
 
 interface Props {
   active: boolean;
@@ -74,6 +82,8 @@ const RetryThumb: React.FC<{ id: number; className?: string }> = ({ id, classNam
 const CLUSTER_SORT_OPTIONS = [
   { value: "count", label: "图片张数" },
   { value: "total_bytes", label: "占用空间" },
+  { value: "max_mtime", label: "最新修改时间" },
+  { value: "min_mtime", label: "最早修改时间" },
   { value: "unreviewed_count", label: "未审核数" },
   { value: "avg_waste", label: "空间浪费分" },
   { value: "avg_aesthetic", label: "平均美观度" },
@@ -87,6 +97,7 @@ const DUP_SORT_OPTIONS = [
   { value: "reclaimable_bytes", label: "可释放空间" },
   { value: "count", label: "重复张数" },
   { value: "total_bytes", label: "总占用空间" },
+  { value: "max_mtime", label: "最新修改时间" },
   { value: "unreviewed_count", label: "未审核数" },
   { value: "dup_group_id", label: "重复组编号" },
 ] as const;
@@ -1071,6 +1082,14 @@ export const ClustersPage: React.FC<Props> = ({
                                     <b className="text-rose-400">{g.trash_count}</b>
                                   </span>
                                 </div>
+                                {(g.max_mtime > 86400 || g.min_mtime > 86400) && (
+                                  <div
+                                    className="mt-0.5 font-mono text-[10px] text-zinc-500"
+                                    title={`最早修改: ${formatMtime(g.min_mtime)} / 最新修改: ${formatMtime(g.max_mtime)}`}
+                                  >
+                                    修改时间: {formatMtimeRange(g.min_mtime, g.max_mtime)}
+                                  </div>
+                                )}
 
                                 <div className="mt-2.5 flex gap-1.5 text-xs">
                                   <button
@@ -1146,6 +1165,7 @@ export const ClustersPage: React.FC<Props> = ({
                                   <span className="text-amber-300">
                                     可释放 {formatBytes(g.reclaimable_bytes)}
                                     {typeof g.unreviewed_count === "number" ? ` · 未审 ${g.unreviewed_count}` : ""}
+                                    {g.max_mtime > 86400 ? ` · ${formatMtimeRange(g.min_mtime, g.max_mtime)}` : ""}
                                   </span>
                                 </div>
                                 <div className="grid grid-cols-4 gap-1.5">

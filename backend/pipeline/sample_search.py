@@ -31,6 +31,7 @@ from sklearn.preprocessing import StandardScaler
 
 from backend.config import AppConfig, resolve_engine_device
 from backend.pipeline.ai_engine import DINOv2Engine, SigLIP2Engine
+from backend.pipeline.geometry import GEOM_DIM, TIME_DIM, build_geometry_features, build_time_features
 from backend.pipeline.models_registry import is_model_ready
 from backend.storage.database import Database
 from backend.storage.vector_store import VectorStore
@@ -149,23 +150,52 @@ def _hydrate_hits(
     return enriched
 
 
+def _fetch_geom_map(db: Database, image_ids: list[int]) -> dict[int, tuple[int, int, int]]:
+    out: dict[int, tuple[int, int, int]] = {}
+    if not image_ids:
+        return out
+    with db.read() as conn:
+        for i in range(0, len(image_ids), 500):
+            chunk = image_ids[i : i + 500]
+            ph = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT id, width, height, file_size, mtime FROM images WHERE id IN ({ph})", chunk
+            ).fetchall():
+                out[int(r["id"])] = (
+                    int(r["width"] or 0),
+                    int(r["height"] or 0),
+                    int(r["file_size"] or 0),
+                    float(r["mtime"] or 0.0),
+                )
+    return out
+
+
 def _train_feature_classifier(
+    db: Database,
     vectors: VectorStore,
     pos_ids: list[int],
     neg_ids: list[int],
     reg_c: float,
     save_path: Path,
+    *,
+    use_geometry: bool = False,
+    geom_weight: float = 0.30,
+    use_mtime: bool = False,
+    time_weight: float = 0.25,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     id2idx = vectors.id_to_index_map()
     train_indices: list[int] = []
+    train_ids: list[int] = []
     train_y: list[int] = []
     for iid in pos_ids:
         if iid in id2idx:
             train_indices.append(id2idx[iid])
+            train_ids.append(iid)
             train_y.append(1)
     for iid in neg_ids:
         if iid in id2idx:
             train_indices.append(id2idx[iid])
+            train_ids.append(iid)
             train_y.append(0)
 
     n_pos = sum(train_y)
@@ -175,11 +205,44 @@ def _train_feature_classifier(
             f"有效已向量化标注样本不足（当前正样本 {n_pos} / 负样本 {n_neg}），至少需要正、负各 ≥ 2 张"
         )
 
-    x_train = vectors.get_combined_features(train_indices)
+    x_vis = vectors.get_combined_features(train_indices)
+    vis_dim = int(x_vis.shape[1])
     y_train = np.asarray(train_y, dtype=np.int32)
+
+    gw = max(0.0, min(1.0, float(geom_weight))) if use_geometry else 0.0
+    tw = max(0.0, min(1.0, float(time_weight))) if use_mtime else 0.0
+    eff_geom = bool(use_geometry and gw > 1e-4)
+    eff_time = bool(use_mtime and tw > 1e-4)
+
+    feat_parts = [x_vis]
+    g_slice: slice | None = None
+    t_slice: slice | None = None
+    g_factor = 1.0
+    t_factor = 1.0
+    cur_col = vis_dim
+    gmap = _fetch_geom_map(db, train_ids) if (eff_geom or eff_time) else {}
+    if eff_geom:
+        tw_l = [gmap.get(i, (0, 0, 0, 0.0))[0] for i in train_ids]
+        th_l = [gmap.get(i, (0, 0, 0, 0.0))[1] for i in train_ids]
+        tsz_l = [gmap.get(i, (0, 0, 0, 0.0))[2] for i in train_ids]
+        feat_parts.append(build_geometry_features(tw_l, th_l, tsz_l))
+        g_slice = slice(cur_col, cur_col + GEOM_DIM)
+        g_factor = float(np.sqrt(max(1.0, vis_dim / float(GEOM_DIM)) * gw))
+        cur_col += GEOM_DIM
+    if eff_time:
+        tmt_l = [gmap.get(i, (0, 0, 0, 0.0))[3] for i in train_ids]
+        feat_parts.append(build_time_features(tmt_l))
+        t_slice = slice(cur_col, cur_col + TIME_DIM)
+        t_factor = float(np.sqrt(max(1.0, vis_dim / float(TIME_DIM)) * tw))
+        cur_col += TIME_DIM
+    x_train = np.concatenate(feat_parts, axis=1) if len(feat_parts) > 1 else x_vis
 
     scaler = StandardScaler()
     x_train_s = scaler.fit_transform(x_train)
+    if g_slice is not None:
+        x_train_s[:, g_slice] *= g_factor
+    if t_slice is not None:
+        x_train_s[:, t_slice] *= t_factor
     c_val = max(0.05, min(20.0, float(reg_c)))
     lr_params = inspect.signature(LogisticRegression.__init__).parameters
     if "alpha" in lr_params:
@@ -201,14 +264,30 @@ def _train_feature_classifier(
 
     mean_arr = scaler.mean_.astype(np.float32)
     scale_arr = np.where(scaler.scale_ > 1e-8, scaler.scale_, 1.0).astype(np.float32)
+    if g_slice is not None:
+        scale_arr[g_slice] /= g_factor
+    if t_slice is not None:
+        scale_arr[t_slice] /= t_factor
     coef_arr = clf.coef_.astype(np.float32)
     intercept_arr = clf.intercept_.astype(np.float32)
-    np.savez(save_path, mean=mean_arr, scale=scale_arr, coef=coef_arr, intercept=intercept_arr)
+    np.savez(
+        save_path,
+        mean=mean_arr,
+        scale=scale_arr,
+        coef=coef_arr,
+        intercept=intercept_arr,
+        use_geometry=np.int8(1 if eff_geom else 0),
+        use_mtime=np.int8(1 if eff_time else 0),
+    )
 
     meta = {
         "pos_count": n_pos,
         "neg_count": n_neg,
         "reg_c": c_val,
+        "use_geometry": eff_geom,
+        "geom_weight": round(gw, 3),
+        "use_mtime": eff_time,
+        "time_weight": round(tw, 3),
         "train_accuracy": train_acc,
         "cv_accuracy": cv_acc,
         "trained_at": time.time(),
@@ -223,16 +302,26 @@ def _score_entire_library(
     scale_arr: np.ndarray,
     coef_arr: np.ndarray,
     intercept_arr: np.ndarray,
+    *,
+    use_geometry: bool | None = None,
+    use_mtime: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Score every alive embedded image in SQLite with the trained feature classifier (chunked BLAS)."""
     with db.read() as conn:
-        alive_ids = {
-            int(r["id"])
-            for r in conn.execute("SELECT id FROM images WHERE corrupted=0 AND embedding_idx >= 0").fetchall()
+        alive_map = {
+            int(r["id"]): (
+                int(r["width"] or 0),
+                int(r["height"] or 0),
+                int(r["file_size"] or 0),
+                float(r["mtime"] or 0.0),
+            )
+            for r in conn.execute(
+                "SELECT id, width, height, file_size, mtime FROM images WHERE corrupted=0 AND embedding_idx >= 0"
+            ).fetchall()
         }
 
     id2idx = vectors.id_to_index_map()
-    pairs = sorted((eidx, iid) for iid, eidx in id2idx.items() if iid in alive_ids)
+    pairs = sorted((eidx, iid) for iid, eidx in id2idx.items() if iid in alive_map)
     n = len(pairs)
     if n == 0:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
@@ -245,6 +334,23 @@ def _score_entire_library(
     for s in range(0, n, chunk_size):
         e = min(s + chunk_size, n)
         x_b = vectors.get_combined_features(idx_arr[s:e])
+        need_g = (
+            use_geometry
+            if use_geometry is not None
+            else (int(mean_arr.shape[0]) == x_b.shape[1] + GEOM_DIM)
+        )
+        parts = [x_b]
+        sub_ids = id_arr[s:e].tolist() if (need_g or use_mtime) else []
+        if need_g:
+            gw_b = [alive_map[i][0] for i in sub_ids]
+            gh_b = [alive_map[i][1] for i in sub_ids]
+            gsz_b = [alive_map[i][2] for i in sub_ids]
+            parts.append(build_geometry_features(gw_b, gh_b, gsz_b))
+        if use_mtime:
+            gmt_b = [alive_map[i][3] for i in sub_ids]
+            parts.append(build_time_features(gmt_b))
+        if len(parts) > 1:
+            x_b = np.concatenate(parts, axis=1)
         probs[s:e] = _sigmoid_score_numpy(x_b, mean_arr, scale_arr, coef_arr, intercept_arr)
 
     return id_arr, probs
@@ -263,6 +369,10 @@ def run_sample_search(
     queue_mode: str = "top",  # top | uncertain | labeled
     reg_c: float = 0.5,
     full_library_scan: bool = True,
+    use_geometry: bool = False,
+    geom_weight: float = 0.30,
+    use_mtime: bool = False,
+    time_weight: float = 0.25,
 ) -> dict[str, Any]:
     """
     Unified Custom Feature Search & Active-Learning Trainer:
@@ -325,9 +435,27 @@ def run_sample_search(
             else Path(f"feature_model_{project_id}.npz")
         )
         mean_arr, scale_arr, coef_arr, intercept_arr, clf_meta = _train_feature_classifier(
-            vectors, pos_ids, neg_ids, reg_c, save_path
+            db,
+            vectors,
+            pos_ids,
+            neg_ids,
+            reg_c,
+            save_path,
+            use_geometry=use_geometry,
+            geom_weight=geom_weight,
+            use_mtime=use_mtime,
+            time_weight=time_weight,
         )
-        id_arr, probs = _score_entire_library(db, vectors, mean_arr, scale_arr, coef_arr, intercept_arr)
+        id_arr, probs = _score_entire_library(
+            db,
+            vectors,
+            mean_arr,
+            scale_arr,
+            coef_arr,
+            intercept_arr,
+            use_geometry=bool(clf_meta.get("use_geometry")),
+            use_mtime=bool(clf_meta.get("use_mtime")),
+        )
 
         # Compute full-library threshold counts so user knows exact total across whole DB
         threshold_counts = {
@@ -508,10 +636,36 @@ def run_sample_search(
             else Path(f"feature_model_{project_id}.npz")
         )
         mean_arr, scale_arr, coef_arr, intercept_arr, classifier_meta = _train_feature_classifier(
-            vectors, pos_ids, neg_ids, reg_c, save_path
+            db,
+            vectors,
+            pos_ids,
+            neg_ids,
+            reg_c,
+            save_path,
+            use_geometry=use_geometry,
+            geom_weight=geom_weight,
+            use_mtime=use_mtime,
+            time_weight=time_weight,
         )
         cand_emb_idx = [h["emb_idx"] for h in raw_hits]
         x_cand = vectors.get_combined_features(cand_emb_idx)
+        c_has_g = bool(classifier_meta.get("use_geometry"))
+        c_has_t = bool(classifier_meta.get("use_mtime"))
+        if c_has_g or c_has_t:
+            cand_ids = [int(h["image_id"]) for h in raw_hits]
+            gmap = _fetch_geom_map(db, cand_ids)
+            c_parts = [x_cand]
+            if c_has_g:
+                c_parts.append(
+                    build_geometry_features(
+                        [gmap.get(i, (0, 0, 0, 0.0))[0] for i in cand_ids],
+                        [gmap.get(i, (0, 0, 0, 0.0))[1] for i in cand_ids],
+                        [gmap.get(i, (0, 0, 0, 0.0))[2] for i in cand_ids],
+                    )
+                )
+            if c_has_t:
+                c_parts.append(build_time_features([gmap.get(i, (0, 0, 0, 0.0))[3] for i in cand_ids]))
+            x_cand = np.concatenate(c_parts, axis=1)
         probs = _sigmoid_score_numpy(x_cand, mean_arr, scale_arr, coef_arr, intercept_arr)
         for h, prob in zip(raw_hits, probs):
             h["raw_sim"] = h["score"]
@@ -551,6 +705,10 @@ def apply_feature_model_to_library(
     add_tag: bool = True,
     tag_name: str = "",
     reg_c: float = 0.5,
+    use_geometry: bool = False,
+    geom_weight: float = 0.30,
+    use_mtime: bool = False,
+    time_weight: float = 0.25,
     include_labeled_pos: bool = True,
     exclude_labeled_neg: bool = True,
 ) -> dict[str, Any]:
@@ -577,21 +735,45 @@ def apply_feature_model_to_library(
     neg_set = set(neg_ids)
 
     model_path = _feature_model_path(project_dir, project_id)
+    sc_use_geom: bool | None = None
+    sc_use_time = False
     if len(pos_ids) >= 2 and len(neg_ids) >= 2:
         # Always train fresh on latest manual labels so recent corrections immediately take effect
-        mean_arr, scale_arr, coef_arr, intercept_arr, _ = _train_feature_classifier(
-            vectors, pos_ids, neg_ids, reg_c, model_path
+        mean_arr, scale_arr, coef_arr, intercept_arr, tr_meta = _train_feature_classifier(
+            db,
+            vectors,
+            pos_ids,
+            neg_ids,
+            reg_c,
+            model_path,
+            use_geometry=use_geometry,
+            geom_weight=geom_weight,
+            use_mtime=use_mtime,
+            time_weight=time_weight,
         )
+        sc_use_geom = bool(tr_meta.get("use_geometry"))
+        sc_use_time = bool(tr_meta.get("use_mtime"))
     elif model_path.exists():
         loaded = np.load(model_path)
         mean_arr = loaded["mean"]
         scale_arr = loaded["scale"]
         coef_arr = loaded["coef"]
         intercept_arr = loaded["intercept"]
+        sc_use_geom = bool(int(loaded["use_geometry"])) if "use_geometry" in loaded.files else None
+        sc_use_time = bool(int(loaded["use_mtime"])) if "use_mtime" in loaded.files else False
     else:
         raise ValueError("请先标注至少 2 张 👍 正样本和 2 张 👎 负样本并训练专属特征模型，才能执行全库批量应用")
 
-    id_arr, probs = _score_entire_library(db, vectors, mean_arr, scale_arr, coef_arr, intercept_arr)
+    id_arr, probs = _score_entire_library(
+        db,
+        vectors,
+        mean_arr,
+        scale_arr,
+        coef_arr,
+        intercept_arr,
+        use_geometry=sc_use_geom,
+        use_mtime=sc_use_time,
+    )
 
     matched_ids: list[int] = []
     matched_scores: dict[int, float] = {}

@@ -64,6 +64,8 @@ class AppConfig(BaseModel):
     cluster_n_clusters: int = Field(default=0, ge=0, le=10000)
     cluster_target_size: int = Field(default=80, ge=2, le=50000)
     cluster_dino_weight: float = Field(default=0.45, ge=0.0, le=1.0)
+    cluster_size_weight: float = Field(default=0.0, ge=0.0, le=0.6)
+    cluster_time_weight: float = Field(default=0.0, ge=0.0, le=0.6)
     cluster_merge_threshold: float = Field(default=0.78, ge=0.0, le=0.99)
     cluster_merge_linkage: str = Field(default="average", description="average | complete | single")
     cluster_min_member_sim: float = Field(default=0.0, ge=0.0, le=0.98)
