@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Layers,
   Copy,
@@ -41,6 +42,32 @@ const CLUSTERS_PAGE_SIZE_OPTIONS = [18, 36, 60, 100, 200, 500] as const;
 const CLUSTER_PREVIEW_OPTIONS = [6, 9, 12, 18] as const;
 const DUP_PREVIEW_OPTIONS = [8, 12, 16, 24] as const;
 const CLUSTER_MIN_SIZE_OPTIONS = [2, 3, 5, 10, 20, 50] as const;
+
+const RetryThumb: React.FC<{ id: number; className?: string }> = ({ id, className }) => {
+  const [attempt, setAttempt] = useState(0);
+  const timerRef = useRef<number | null>(null);
+  useEffect(() => {
+    setAttempt(0);
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, [id]);
+  const base = thumbUrl(id);
+  const src = attempt === 0 ? base : `${base}${base.includes("?") ? "&" : "?"}r=${attempt}`;
+  return (
+    <img
+      src={src}
+      className={className}
+      loading="lazy"
+      decoding="async"
+      onError={() => {
+        if (attempt < 2) {
+          timerRef.current = window.setTimeout(() => setAttempt((a) => a + 1), 450 * (attempt + 1));
+        }
+      }}
+    />
+  );
+};
 
 const CLUSTER_SORT_OPTIONS = [
   { value: "count", label: "图片张数" },
@@ -597,6 +624,72 @@ export const ClustersPage: React.FC<Props> = ({
   const rangeStart = data.total > 0 ? (page - 1) * pageSize + 1 : 0;
   const rangeEnd = Math.min(data.total || 0, page * pageSize);
 
+  const [containerWidth, setContainerWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? Math.min(1800, window.innerWidth - 40) : 1280
+  );
+
+  useEffect(() => {
+    const updateWidth = () => {
+      const w = scrollRef.current?.clientWidth || Math.min(1800, window.innerWidth - 40);
+      if (w > 0) setContainerWidth(w);
+    };
+    updateWidth();
+    window.addEventListener("resize", updateWidth);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && scrollRef.current) {
+      ro = new ResizeObserver(updateWidth);
+      ro.observe(scrollRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", updateWidth);
+      ro?.disconnect();
+    };
+  }, [active]);
+
+  const gridCols = useMemo(() => {
+    if (mode === "clusters") {
+      if (containerWidth >= 1460) return 4;
+      if (containerWidth >= 1080) return 3;
+      if (containerWidth >= 700) return 2;
+      return 1;
+    }
+    if (containerWidth >= 1460) return 3;
+    if (containerWidth >= 1024) return 2;
+    return 1;
+  }, [mode, containerWidth]);
+
+  const rows = useMemo(() => {
+    const out: any[][] = [];
+    for (let i = 0; i < items.length; i += gridCols) {
+      out.push(items.slice(i, i + gridCols));
+    }
+    return out;
+  }, [items, gridCols]);
+
+  const estimatedRowHeight = useMemo(() => {
+    if (mode === "clusters") {
+      const colsPerCard = clusterPreviewLimit >= 12 ? 4 : 3;
+      const thumbRows = Math.ceil(clusterPreviewLimit / colsPerCard);
+      const thumbPx = clusterPreviewLimit >= 12 ? 64 : clusterPreviewLimit >= 9 ? 80 : 96;
+      return thumbRows * (thumbPx + 6) + 128;
+    }
+    const thumbRows = Math.ceil(dupPreviewLimit / 4);
+    return thumbRows * 124 + 124;
+  }, [mode, clusterPreviewLimit, dupPreviewLimit]);
+
+  const rowVirtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => estimatedRowHeight,
+    overscan: 2,
+  });
+
+  useEffect(() => {
+    if (active) {
+      rowVirtualizer.measure();
+    }
+  }, [active, mode, gridCols, estimatedRowHeight, rowVirtualizer]);
+
   const lastVisitedKey =
     mode === "clusters"
       ? lastVisitedClusterId !== null
@@ -606,18 +699,19 @@ export const ClustersPage: React.FC<Props> = ({
       ? `dup:${lastVisitedDupGroupId}`
       : null;
 
-  const hasLastVisitedOnPage =
-    lastVisitedKey !== null &&
-    items.some((g: any) =>
+  const lastVisitedItemIdx = useMemo(() => {
+    if (lastVisitedKey === null) return -1;
+    return items.findIndex((g: any) =>
       mode === "clusters" ? g.cluster_id === lastVisitedClusterId : g.dup_group_id === lastVisitedDupGroupId
     );
+  }, [items, mode, lastVisitedKey, lastVisitedClusterId, lastVisitedDupGroupId]);
+
+  const hasLastVisitedOnPage = lastVisitedItemIdx >= 0;
 
   const jumpToLastVisitedCard = () => {
-    if (!lastVisitedKey) return;
-    const node = cardRefs.current[lastVisitedKey];
-    if (node) {
-      node.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
+    if (lastVisitedItemIdx < 0) return;
+    const rowIdx = Math.floor(lastVisitedItemIdx / gridCols);
+    rowVirtualizer.scrollToIndex(rowIdx, { align: "center" });
   };
 
   const clusterThumbGridCols = clusterPreviewLimit >= 12 ? "grid-cols-4" : "grid-cols-3";
@@ -819,183 +913,202 @@ export const ClustersPage: React.FC<Props> = ({
                 ? "暂无聚类结果，请先在「扫描 · AI · 模型」完成特征提取并点击「执行相似聚类」"
                 : "当前未发现重复图片组"}
             </div>
-          ) : mode === "clusters" ? (
-            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
-              {items.map((g: any) => {
-                const isLastVisited = g.cluster_id === lastVisitedClusterId;
-                const key = `cluster:${g.cluster_id}`;
-                const previewIds: number[] = g.preview_ids || [];
-                return (
-                  <div
-                    key={g.cluster_id}
-                    ref={(el) => {
-                      cardRefs.current[key] = el;
-                    }}
-                    className={`flex flex-col rounded-xl border bg-zinc-900/70 p-3 transition ${
-                      isLastVisited
-                        ? "border-indigo-500 ring-2 ring-indigo-500/40"
-                        : "border-zinc-800 hover:border-zinc-700"
-                    }`}
-                  >
-                    <div className="mb-2 flex items-center justify-between gap-2 text-xs">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="truncate font-semibold text-zinc-100">
-                          簇 #{g.cluster_id} · {CATEGORY_LABELS[g.sample_category] || g.sample_category}
-                        </span>
-                        {isLastVisited && (
-                          <span className="shrink-0 rounded bg-indigo-500/25 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200">
-                            上次查看
-                          </span>
-                        )}
-                      </div>
-                      <span className="shrink-0 text-zinc-400">
-                        {g.count} 张 · {formatBytes(g.total_bytes)}
-                      </span>
-                    </div>
-
-                    <div className={`grid ${clusterThumbGridCols} gap-1.5`}>
-                      {previewIds.map((pid: number) => (
-                        <button
-                          key={pid}
-                          type="button"
-                          onClick={() => setLightboxId(pid)}
-                          title="点击放大查看详情"
-                          className={`group relative ${clusterThumbHeight} w-full overflow-hidden rounded-lg border border-zinc-800/80 bg-zinc-950 hover:border-indigo-500`}
-                        >
-                          <img
-                            src={thumbUrl(pid)}
-                            className="h-full w-full object-cover transition duration-150 group-hover:scale-105"
-                            loading="lazy"
-                          />
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-zinc-400">
-                      <span>
-                        信息 {g.avg_info} · 美观 {g.avg_aesthetic} · 浪费 {g.avg_waste ?? 0}
-                      </span>
-                      <span>
-                        未审 <b className="text-zinc-200">{g.unreviewed_count ?? 0}</b> · 留{" "}
-                        <b className="text-emerald-400">{g.keep_count}</b> / 删{" "}
-                        <b className="text-rose-400">{g.trash_count}</b>
-                      </span>
-                    </div>
-
-                    <div className="mt-2.5 flex gap-1.5 text-xs">
-                      <button
-                        onClick={() => openClusterInGallery(g.cluster_id)}
-                        className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-zinc-800 py-1.5 text-zinc-200 hover:bg-zinc-700"
-                      >
-                        明细{g.count > previewIds.length ? ` (${g.count})` : ""}
-                        <ArrowRight className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        onClick={() => openNeighborModal(g)}
-                        title="查找被拆散到其他簇的相似簇，支持一键合并"
-                        className="flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-600/20 px-2 py-1.5 text-indigo-200 hover:bg-indigo-600/35"
-                      >
-                        <GitMerge className="h-3.5 w-3.5" /> 相似簇
-                      </button>
-                      <button
-                        onClick={() => markCluster(g.cluster_id, "keep")}
-                        className="flex items-center gap-1 rounded-lg bg-emerald-600/80 px-2 py-1.5 text-white hover:bg-emerald-500"
-                      >
-                        <Check className="h-3.5 w-3.5" /> 全留
-                      </button>
-                      <button
-                        onClick={() => markCluster(g.cluster_id, "trash")}
-                        className="flex items-center gap-1 rounded-lg bg-rose-600/80 px-2 py-1.5 text-white hover:bg-rose-500"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" /> 全删
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
           ) : (
-            <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-2 2xl:grid-cols-3">
-              {items.map((g: any) => {
-                const isLastVisited = g.dup_group_id === lastVisitedDupGroupId;
-                const key = `dup:${g.dup_group_id}`;
-                return (
-                  <div
-                    key={g.dup_group_id}
-                    ref={(el) => {
-                      cardRefs.current[key] = el;
-                    }}
-                    className={`rounded-xl border bg-zinc-900/70 p-3 transition ${
-                      isLastVisited
-                        ? "border-indigo-500 ring-2 ring-indigo-500/40"
-                        : "border-zinc-800 hover:border-zinc-700"
-                    }`}
-                  >
-                    <div className="mb-2 flex items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-semibold text-zinc-100">
-                          重复组 #{g.dup_group_id}（{g.count} 张）
-                        </span>
-                        {isLastVisited && (
-                          <span className="rounded bg-indigo-500/25 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200">
-                            上次查看
-                          </span>
-                        )}
-                      </div>
-                      <span className="text-amber-300">
-                        可释放 {formatBytes(g.reclaimable_bytes)}
-                        {typeof g.unreviewed_count === "number" ? ` · 未审 ${g.unreviewed_count}` : ""}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-4 gap-1.5">
-                      {(g.members || []).map((m: any) => {
-                        const blur = privacyMode && isNsfwRating(m.nsfw_rating);
-                        return (
-                          <div
-                            key={m.id}
-                            onClick={() => setLightboxId(m.id)}
-                            className="cursor-pointer overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 transition hover:border-indigo-500"
-                            title="点击放大查看详情"
-                          >
-                            <div className="relative h-20 w-full">
-                              <img
-                                src={thumbUrl(m.id)}
-                                className={`h-full w-full object-cover ${blur ? "blur-xl brightness-50" : ""}`}
-                                loading="lazy"
-                              />
-                              {blur && (
-                                <EyeOff className="absolute left-1/2 top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 text-rose-300" />
-                              )}
-                            </div>
-                            <div className="p-1 text-[10px]">
-                              <div className={m.is_primary_in_dup ? "font-semibold text-emerald-400" : "text-rose-400"}>
-                                {m.is_primary_in_dup ? "★ 保留主图" : "重复副本"}
+            <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative", width: "100%" }}>
+              {active &&
+                rowVirtualizer.getVirtualItems().map((vRow) => {
+                  const rowItems = rows[vRow.index] || [];
+                  return (
+                    <div
+                      key={vRow.key}
+                      data-index={vRow.index}
+                      ref={rowVirtualizer.measureElement}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        transform: `translateY(${vRow.start}px)`,
+                        paddingBottom: "14px",
+                        display: "grid",
+                        gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
+                        gap: "14px",
+                      }}
+                    >
+                      {mode === "clusters"
+                        ? rowItems.map((g: any) => {
+                            const isLastVisited = g.cluster_id === lastVisitedClusterId;
+                            const key = `cluster:${g.cluster_id}`;
+                            const previewIds: number[] = g.preview_ids || [];
+                            return (
+                              <div
+                                key={g.cluster_id}
+                                ref={(el) => {
+                                  cardRefs.current[key] = el;
+                                }}
+                                className={`flex flex-col rounded-xl border bg-zinc-900/70 p-3 transition ${
+                                  isLastVisited
+                                    ? "border-indigo-500 ring-2 ring-indigo-500/40"
+                                    : "border-zinc-800 hover:border-zinc-700"
+                                }`}
+                              >
+                                <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+                                  <div className="flex min-w-0 items-center gap-1.5">
+                                    <span className="truncate font-semibold text-zinc-100">
+                                      簇 #{g.cluster_id} · {CATEGORY_LABELS[g.sample_category] || g.sample_category}
+                                    </span>
+                                    {isLastVisited && (
+                                      <span className="shrink-0 rounded bg-indigo-500/25 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200">
+                                        上次查看
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="shrink-0 text-zinc-400">
+                                    {g.count} 张 · {formatBytes(g.total_bytes)}
+                                  </span>
+                                </div>
+
+                                <div className={`grid ${clusterThumbGridCols} gap-1.5`}>
+                                  {previewIds.map((pid: number) => (
+                                    <button
+                                      key={pid}
+                                      type="button"
+                                      onClick={() => setLightboxId(pid)}
+                                      title="点击放大查看详情"
+                                      className={`group relative ${clusterThumbHeight} w-full overflow-hidden rounded-lg border border-zinc-800/80 bg-zinc-950 hover:border-indigo-500`}
+                                    >
+                                      <RetryThumb
+                                        id={pid}
+                                        className="h-full w-full object-cover transition duration-150 group-hover:scale-105"
+                                      />
+                                    </button>
+                                  ))}
+                                </div>
+
+                                <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-zinc-400">
+                                  <span>
+                                    信息 {g.avg_info} · 美观 {g.avg_aesthetic} · 浪费 {g.avg_waste ?? 0}
+                                  </span>
+                                  <span>
+                                    未审 <b className="text-zinc-200">{g.unreviewed_count ?? 0}</b> · 留{" "}
+                                    <b className="text-emerald-400">{g.keep_count}</b> / 删{" "}
+                                    <b className="text-rose-400">{g.trash_count}</b>
+                                  </span>
+                                </div>
+
+                                <div className="mt-2.5 flex gap-1.5 text-xs">
+                                  <button
+                                    onClick={() => openClusterInGallery(g.cluster_id)}
+                                    className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-zinc-800 py-1.5 text-zinc-200 hover:bg-zinc-700"
+                                  >
+                                    明细{g.count > previewIds.length ? ` (${g.count})` : ""}
+                                    <ArrowRight className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    onClick={() => openNeighborModal(g)}
+                                    title="查找被拆散到其他簇的相似簇，支持一键合并"
+                                    className="flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-600/20 px-2 py-1.5 text-indigo-200 hover:bg-indigo-600/35"
+                                  >
+                                    <GitMerge className="h-3.5 w-3.5" /> 相似簇
+                                  </button>
+                                  <button
+                                    onClick={() => markCluster(g.cluster_id, "keep")}
+                                    className="flex items-center gap-1 rounded-lg bg-emerald-600/80 px-2 py-1.5 text-white hover:bg-emerald-500"
+                                  >
+                                    <Check className="h-3.5 w-3.5" /> 全留
+                                  </button>
+                                  <button
+                                    onClick={() => markCluster(g.cluster_id, "trash")}
+                                    className="flex items-center gap-1 rounded-lg bg-rose-600/80 px-2 py-1.5 text-white hover:bg-rose-500"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" /> 全删
+                                  </button>
+                                </div>
                               </div>
-                              <div className="truncate text-zinc-400">
-                                {m.width}×{m.height} · {formatBytes(m.file_size)}
+                            );
+                          })
+                        : rowItems.map((g: any) => {
+                            const isLastVisited = g.dup_group_id === lastVisitedDupGroupId;
+                            const key = `dup:${g.dup_group_id}`;
+                            return (
+                              <div
+                                key={g.dup_group_id}
+                                ref={(el) => {
+                                  cardRefs.current[key] = el;
+                                }}
+                                className={`rounded-xl border bg-zinc-900/70 p-3 transition ${
+                                  isLastVisited
+                                    ? "border-indigo-500 ring-2 ring-indigo-500/40"
+                                    : "border-zinc-800 hover:border-zinc-700"
+                                }`}
+                              >
+                                <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-semibold text-zinc-100">
+                                      重复组 #{g.dup_group_id}（{g.count} 张）
+                                    </span>
+                                    {isLastVisited && (
+                                      <span className="rounded bg-indigo-500/25 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200">
+                                        上次查看
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="text-amber-300">
+                                    可释放 {formatBytes(g.reclaimable_bytes)}
+                                    {typeof g.unreviewed_count === "number" ? ` · 未审 ${g.unreviewed_count}` : ""}
+                                  </span>
+                                </div>
+                                <div className="grid grid-cols-4 gap-1.5">
+                                  {(g.members || []).map((m: any) => {
+                                    const blur = privacyMode && isNsfwRating(m.nsfw_rating);
+                                    return (
+                                      <div
+                                        key={m.id}
+                                        onClick={() => setLightboxId(m.id)}
+                                        className="cursor-pointer overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 transition hover:border-indigo-500"
+                                        title="点击放大查看详情"
+                                      >
+                                        <div className="relative h-20 w-full">
+                                          <RetryThumb
+                                            id={m.id}
+                                            className={`h-full w-full object-cover ${blur ? "blur-xl brightness-50" : ""}`}
+                                          />
+                                          {blur && (
+                                            <EyeOff className="absolute left-1/2 top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 text-rose-300" />
+                                          )}
+                                        </div>
+                                        <div className="p-1 text-[10px]">
+                                          <div className={m.is_primary_in_dup ? "font-semibold text-emerald-400" : "text-rose-400"}>
+                                            {m.is_primary_in_dup ? "★ 保留主图" : "重复副本"}
+                                          </div>
+                                          <div className="truncate text-zinc-400">
+                                            {m.width}×{m.height} · {formatBytes(m.file_size)}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                                <div className="mt-3 flex gap-2">
+                                  <button
+                                    onClick={() => openDupGroupInGallery(g.dup_group_id)}
+                                    className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-zinc-800 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+                                  >
+                                    查看组内全部 ({g.count} 张) <ArrowRight className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    onClick={() => markDupTrash(g.dup_group_id)}
+                                    className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-rose-600/80 py-1.5 text-xs font-medium text-white hover:bg-rose-500"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" /> 仅留主图，删其余副本
+                                  </button>
+                                </div>
                               </div>
-                            </div>
-                          </div>
-                        );
-                      })}
+                            );
+                          })}
                     </div>
-                    <div className="mt-3 flex gap-2">
-                      <button
-                        onClick={() => openDupGroupInGallery(g.dup_group_id)}
-                        className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-zinc-800 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
-                      >
-                        查看组内全部 ({g.count} 张) <ArrowRight className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        onClick={() => markDupTrash(g.dup_group_id)}
-                        className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-rose-600/80 py-1.5 text-xs font-medium text-white hover:bg-rose-500"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" /> 仅留主图，删其余副本
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
             </div>
           )}
         </div>

@@ -70,20 +70,30 @@ class ThumbStore:
 
     def get(self, image_id: int) -> bytes | None:
         with self._lock:
-            with self._env.begin(write=False) as txn:
-                val = txn.get(_encode_key(image_id))
-                return bytes(val) if val is not None else None
+            env = self._env
+            if env is None:
+                return None
+            try:
+                with env.begin(write=False) as txn:
+                    val = txn.get(_encode_key(image_id))
+                    return bytes(val) if val is not None else None
+            except lmdb.Error:
+                return None
 
     def delete_many(self, image_ids: list[int]) -> None:
         if not image_ids:
             return
         with self._lock:
+            if self._env is None:
+                return
             with self._env.begin(write=True) as txn:
                 for image_id in image_ids:
                     txn.delete(_encode_key(image_id))
 
     def stats(self) -> dict[str, int]:
         with self._lock:
+            if self._env is None:
+                return {"entries": 0, "disk_bytes": 0, "map_size": 0}
             st = self._env.stat()
             data_file = self.lmdb_dir / "data.mdb"
             disk_bytes = data_file.stat().st_size if data_file.exists() else 0
@@ -95,7 +105,14 @@ class ThumbStore:
 
     def close(self) -> None:
         with self._lock:
-            if self._env is not None:
-                self._env.sync()
-                self._env.close()
-                self._env = None  # type: ignore[assignment]
+            env = self._env
+            self._env = None  # type: ignore[assignment]
+            if env is not None:
+                try:
+                    env.sync()
+                except Exception:
+                    pass
+                try:
+                    env.close()
+                except Exception:
+                    pass

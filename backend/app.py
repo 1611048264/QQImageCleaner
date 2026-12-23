@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import hashlib
 import io
@@ -9,6 +10,7 @@ import json
 import mimetypes
 import os
 import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -85,10 +87,14 @@ def _safe_rmtree_contents(target_dir: Path) -> None:
 
 
 class AppContext:
-    """Holds active project storage handles and background job manager."""
+    """Holds active project storage handles and background job manager with safe atomic swapping."""
 
     def __init__(self) -> None:
         self.jobs = JobManager()
+        self._lock = threading.RLock()
+        self._req_cond = threading.Condition(self._lock)
+        self._active_requests = 0
+        self._switching = False
         self.pinned_project: str = os.environ.get("QQVAULT_PROJECT", "").strip()
         self.project_name: str = ""
         self.project_dir: Path = get_project_dir(self.pinned_project or None)
@@ -97,25 +103,55 @@ class AppContext:
         self.vectors: VectorStore | None = None
         self.switch_project(self.pinned_project or load_config().active_project)
 
-    def _close_handles(self) -> None:
-        if self.db is not None:
-            self.db.close()
-            self.db = None
-        if self.thumbs is not None:
-            self.thumbs.close()
-            self.thumbs = None
-        if self.vectors is not None:
-            self.vectors.close()
-            self.vectors = None
+    def try_enter_request(self) -> bool:
+        with self._req_cond:
+            if self._switching:
+                return False
+            self._active_requests += 1
+            return True
+
+    def leave_request(self) -> None:
+        with self._req_cond:
+            self._active_requests = max(0, self._active_requests - 1)
+            if self._active_requests == 0:
+                self._req_cond.notify_all()
+
+    def _begin_exclusive(self) -> None:
+        """Pause new incoming API requests and wait for all other in-flight requests to finish."""
+        with self._req_cond:
+            while self._switching:
+                self._req_cond.wait(timeout=0.05)
+            self._switching = True
+            # Exclude the current request itself (if entered via HTTP middleware)
+            deadline = time.time() + 10.0
+            while self._active_requests > 1 and time.time() < deadline:
+                self._req_cond.wait(timeout=0.05)
+
+    def _end_exclusive(self) -> None:
+        with self._req_cond:
+            self._switching = False
+            self._req_cond.notify_all()
+
+    @staticmethod
+    def _close_handle_triplet(
+        db: Database | None, thumbs: ThumbStore | None, vectors: VectorStore | None
+    ) -> None:
+        if db is not None:
+            db.close()
+        if thumbs is not None:
+            thumbs.close()
+        if vectors is not None:
+            vectors.close()
         gc.collect()
 
-    def _open_handles(self, project_dir: Path) -> None:
+    @staticmethod
+    def _create_handle_triplet(project_dir: Path) -> tuple[Database, ThumbStore, VectorStore]:
         project_dir.mkdir(parents=True, exist_ok=True)
-        self.project_dir = project_dir
-        self.project_name = project_dir.name
-        self.db = Database(self.project_dir / "metadata.db")
-        self.thumbs = ThumbStore(self.project_dir / "thumbs.lmdb")
-        self.vectors = VectorStore(self.project_dir / "vectors")
+        return (
+            Database(project_dir / "metadata.db"),
+            ThumbStore(project_dir / "thumbs.lmdb"),
+            VectorStore(project_dir / "vectors"),
+        )
 
     def switch_project(self, project_name: str) -> None:
         if self.jobs.is_running():
@@ -123,22 +159,48 @@ class AppContext:
         clean = (project_name or "").strip()
         if not clean:
             raise ValueError("图库名称不能为空")
-        self._close_handles()
+
         target_dir = get_project_dir(clean)
-        self._open_handles(target_dir)
-        # In multi-instance --project mode, don't overwrite shared global active_project
-        if not self.pinned_project:
-            update_config({"active_project": self.project_name})
+        if self.db is not None and target_dir.name == self.project_name:
+            return
+
+        self._begin_exclusive()
+        try:
+            # Open new handles first so self.db/thumbs/vectors are never left None on error
+            new_db, new_thumbs, new_vectors = self._create_handle_triplet(target_dir)
+            old_db, old_thumbs, old_vectors = self.db, self.thumbs, self.vectors
+            self.project_dir = target_dir
+            self.project_name = target_dir.name
+            self.db = new_db
+            self.thumbs = new_thumbs
+            self.vectors = new_vectors
+            self._close_handle_triplet(old_db, old_thumbs, old_vectors)
+            # In multi-instance --project mode, don't overwrite shared global active_project
+            if not self.pinned_project:
+                update_config({"active_project": self.project_name})
+        finally:
+            self._end_exclusive()
 
     def reset_current_project(self) -> None:
         if self.jobs.is_running():
             raise RuntimeError("请先等待或停止当前后台任务再清空图库")
-        cur_dir = self.project_dir
-        self._close_handles()
+        self._begin_exclusive()
         try:
-            _safe_rmtree_contents(cur_dir)
+            cur_dir = self.project_dir
+            old_db, old_thumbs, old_vectors = self.db, self.thumbs, self.vectors
+            self.db = None
+            self.thumbs = None
+            self.vectors = None
+            self._close_handle_triplet(old_db, old_thumbs, old_vectors)
+            try:
+                _safe_rmtree_contents(cur_dir)
+            finally:
+                new_db, new_thumbs, new_vectors = self._create_handle_triplet(cur_dir)
+                self.db = new_db
+                self.thumbs = new_thumbs
+                self.vectors = new_vectors
         finally:
-            self._open_handles(cur_dir)
+            self._end_exclusive()
 
     def delete_project(self, project_name: str) -> None:
         if self.jobs.is_running():
@@ -155,8 +217,9 @@ class AppContext:
         shutil.rmtree(target)
 
     def ensure_ready(self) -> tuple[Database, ThumbStore, VectorStore]:
-        assert self.db is not None and self.thumbs is not None and self.vectors is not None
-        return self.db, self.thumbs, self.vectors
+        with self._lock:
+            assert self.db is not None and self.thumbs is not None and self.vectors is not None
+            return self.db, self.thumbs, self.vectors
 
 
 ctx = AppContext()
@@ -178,12 +241,20 @@ def _token_for_password(password: str) -> str:
 @app.middleware("http")
 async def remote_auth_middleware(request: Request, call_next):
     cfg = load_config()
-    if cfg.access_password and request.url.path.startswith("/api/"):
+    is_api = request.url.path.startswith("/api/")
+    if cfg.access_password and is_api:
         if request.url.path not in ("/api/auth/status", "/api/auth/login"):
             expected = _token_for_password(cfg.access_password)
             got = request.headers.get("x-access-token") or request.cookies.get("qqvault_token") or request.query_params.get("token")
             if got != expected:
                 return JSONResponse(status_code=401, content={"detail": "需要输入远程访问密码"})
+    if is_api:
+        while not ctx.try_enter_request():
+            await asyncio.sleep(0.02)
+        try:
+            return await call_next(request)
+        finally:
+            ctx.leave_request()
     return await call_next(request)
 
 

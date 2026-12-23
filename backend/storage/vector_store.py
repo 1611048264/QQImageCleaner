@@ -91,7 +91,12 @@ class VectorStore:
             self._allocate(4096)
 
     def _close_memmaps(self) -> None:
-        for arr in (self._siglip, self._dino, self._tiles, self._ids):
+        arrs = [self._siglip, self._dino, self._tiles, self._ids]
+        self._siglip = None
+        self._dino = None
+        self._tiles = None
+        self._ids = None
+        for arr in arrs:
             if arr is not None:
                 try:
                     arr.flush()
@@ -99,15 +104,12 @@ class VectorStore:
                     pass
                 try:
                     mm = getattr(arr, "_mmap", None)
+                    del arr
                     if mm is not None:
                         mm.close()
                 except Exception:
                     pass
-                del arr
-        self._siglip = None
-        self._dino = None
-        self._tiles = None
-        self._ids = None
+        arrs.clear()
 
     def _open_memmaps(self, mode: str) -> None:
         p_sig, p_dino, p_tile, p_ids = self._paths()
