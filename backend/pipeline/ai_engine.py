@@ -53,16 +53,35 @@ from backend.storage.vector_store import VectorStore
 ProgressCallback = Callable[[dict[str, Any]], None]
 
 
+_LAYERNORM_FUSIONS = [
+    "SimplifiedLayerNormFusion",
+    "SkipSimplifiedLayerNormFusion",
+    "LayerNormFusion",
+]
+
+
+def _is_ort_graph_opt_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        k in msg
+        for k in (
+            "getindexfromname",
+            "simplifiedlayernormfusion",
+            "layernormfusion",
+            "insertedprecisionfreecast",
+            "exception during initialization",
+            "graph_utils",
+        )
+    )
+
+
 def build_ort_session(
     onnx_path: Path, device: str = "auto", vram_limit_gb: float = 5.5
 ) -> ort.InferenceSession:
-    """Create ONNX Runtime session preferring CUDA (with strict per-session VRAM cap) & CPU fallback."""
-    opts = ort.SessionOptions()
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    opts.enable_mem_pattern = True
-    opts.enable_mem_reuse = True
-    opts.intra_op_num_threads = max(2, min(8, (os.cpu_count() or 4)))
-
+    """Create ONNX Runtime session preferring CUDA (with strict per-session VRAM cap) & CPU fallback.
+    Uses tiered graph-optimization fallback to avoid ORT FP16-on-CPU fusion crashes
+    (e.g. InsertCastTransformer + SimplifiedLayerNormFusion GetIndexFromName).
+    """
     available = ort.get_available_providers()
     providers: list[Any] = []
     use_cuda = (device in ("auto", "cuda")) and ("CUDAExecutionProvider" in available)
@@ -80,7 +99,46 @@ def build_ort_session(
             )
         )
     providers.append("CPUExecutionProvider")
-    return ort.InferenceSession(str(onnx_path), sess_options=opts, providers=providers)
+
+    if use_cuda:
+        attempts: list[tuple[ort.GraphOptimizationLevel, list[str] | None]] = [
+            (ort.GraphOptimizationLevel.ORT_ENABLE_ALL, None),
+            (ort.GraphOptimizationLevel.ORT_ENABLE_ALL, _LAYERNORM_FUSIONS),
+            (ort.GraphOptimizationLevel.ORT_ENABLE_BASIC, _LAYERNORM_FUSIONS),
+            (ort.GraphOptimizationLevel.ORT_DISABLE_ALL, None),
+        ]
+    else:
+        # FP16 ONNX graphs (such as SigLIP2 text_model_fp16.onnx) run InsertCastTransformer on CPU,
+        # which crashes ORT's Level-2+ SimplifiedLayerNormFusion pass. Start safely at BASIC without
+        # LayerNorm fusions and fall back to DISABLE_ALL if needed.
+        attempts = [
+            (ort.GraphOptimizationLevel.ORT_ENABLE_BASIC, _LAYERNORM_FUSIONS),
+            (ort.GraphOptimizationLevel.ORT_DISABLE_ALL, None),
+        ]
+
+    last_exc: Exception | None = None
+    for opt_level, disabled_opts in attempts:
+        opts = ort.SessionOptions()
+        opts.graph_optimization_level = opt_level
+        opts.enable_mem_pattern = True
+        opts.enable_mem_reuse = True
+        opts.intra_op_num_threads = max(2, min(8, (os.cpu_count() or 4)))
+        try:
+            if disabled_opts:
+                return ort.InferenceSession(
+                    str(onnx_path),
+                    sess_options=opts,
+                    providers=providers,
+                    disabled_optimizers=disabled_opts,
+                )
+            return ort.InferenceSession(str(onnx_path), sess_options=opts, providers=providers)
+        except Exception as exc:
+            last_exc = exc
+            if not _is_ort_graph_opt_error(exc):
+                raise
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def _is_cuda_oom_error(exc: Exception) -> bool:
@@ -294,7 +352,16 @@ class SigLIP2Engine:
         if self.text_sess is not None:
             return
         # Run tiny text encoder on CPU: < 100ms for 60 prompts, 0 MB GPU VRAM, never conflicts with GPU!
-        self.text_sess = build_ort_session(self.mdir / "text_model.onnx", device="cpu")
+        # Falls back to CUDA (capped at 1.0 GB) if an FP16 text graph still fails to initialize on CPU.
+        try:
+            self.text_sess = build_ort_session(self.mdir / "text_model.onnx", device="cpu")
+        except Exception:
+            if "CUDAExecutionProvider" in ort.get_available_providers():
+                self.text_sess = build_ort_session(
+                    self.mdir / "text_model.onnx", device="cuda", vram_limit_gb=1.0
+                )
+            else:
+                raise
         self.tokenizer = Tokenizer.from_file(str(self.mdir / "tokenizer.json"))
         self.text_in = self.text_sess.get_inputs()[0].name
         self.text_outs = [o.name for o in self.text_sess.get_outputs()]
