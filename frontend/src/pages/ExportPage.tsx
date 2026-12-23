@@ -5,19 +5,46 @@ import { DirPickerModal } from "../components/DirPickerModal";
 import { formatBytes } from "../types";
 
 export const ExportPage: React.FC = () => {
-  const [sfwDir, setSfwDir] = useState("");
-  const [nsfwDir, setNsfwDir] = useState("");
+  const [sfwDir, setSfwDir] = useState(() => localStorage.getItem("qqvault_sfw_dir") || "");
+  const [nsfwDir, setNsfwDir] = useState(() => localStorage.getItem("qqvault_nsfw_dir") || "");
   const [transferMode, setTransferMode] = useState<"hardlink" | "copy">("hardlink");
   const [separateNsfw, setSeparateNsfw] = useState(true);
   const [writeTagTxt, setWriteTagTxt] = useState(true);
   const [writeEagleJson, setWriteEagleJson] = useState(true);
   const [exportResult, setExportResult] = useState<any>(null);
 
-  const [quarantineDir, setQuarantineDir] = useState("");
+  const [quarantineDir, setQuarantineDir] = useState(() => localStorage.getItem("qqvault_quarantine_dir") || "");
+  const [savedHint, setSavedHint] = useState("");
   const [dryRunResult, setDryRunResult] = useState<any>(null);
   const [history, setHistory] = useState<any[]>([]);
   const [pickerTarget, setPickerTarget] = useState<"sfw" | "nsfw" | "quarantine" | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const persistDirConfig = async (patch: {
+    default_sfw_export_dir?: string;
+    default_nsfw_export_dir?: string;
+    default_quarantine_dir?: string;
+  }) => {
+    try {
+      if (patch.default_sfw_export_dir !== undefined) {
+        localStorage.setItem("qqvault_sfw_dir", patch.default_sfw_export_dir);
+      }
+      if (patch.default_nsfw_export_dir !== undefined) {
+        localStorage.setItem("qqvault_nsfw_dir", patch.default_nsfw_export_dir);
+      }
+      if (patch.default_quarantine_dir !== undefined) {
+        localStorage.setItem("qqvault_quarantine_dir", patch.default_quarantine_dir);
+      }
+      await apiFetch("/api/system/config", {
+        method: "POST",
+        body: JSON.stringify(patch),
+      });
+      setSavedHint("目录已自动记住");
+      setTimeout(() => setSavedHint(""), 2000);
+    } catch {
+      // ignore
+    }
+  };
 
   const loadHistory = async () => {
     const res = await apiFetch("/api/export/history");
@@ -26,6 +53,25 @@ export const ExportPage: React.FC = () => {
 
   useEffect(() => {
     loadHistory();
+    apiFetch("/api/system/info")
+      .then((info) => {
+        const cfg = info?.config || {};
+        if (cfg.default_sfw_export_dir) {
+          setSfwDir(cfg.default_sfw_export_dir);
+          localStorage.setItem("qqvault_sfw_dir", cfg.default_sfw_export_dir);
+        }
+        if (cfg.default_nsfw_export_dir) {
+          setNsfwDir(cfg.default_nsfw_export_dir);
+          localStorage.setItem("qqvault_nsfw_dir", cfg.default_nsfw_export_dir);
+        }
+        if (cfg.default_quarantine_dir) {
+          setQuarantineDir(cfg.default_quarantine_dir);
+          localStorage.setItem("qqvault_quarantine_dir", cfg.default_quarantine_dir);
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
   }, []);
 
   const doExport = async () => {
@@ -109,6 +155,7 @@ export const ExportPage: React.FC = () => {
               <input
                 value={sfwDir}
                 onChange={(e) => setSfwDir(e.target.value)}
+                onBlur={(e) => persistDirConfig({ default_sfw_export_dir: e.target.value.trim() })}
                 placeholder="如 D:\QQ_Archive_Keep"
                 className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
               />
@@ -127,6 +174,7 @@ export const ExportPage: React.FC = () => {
               <input
                 value={nsfwDir}
                 onChange={(e) => setNsfwDir(e.target.value)}
+                onBlur={(e) => persistDirConfig({ default_nsfw_export_dir: e.target.value.trim() })}
                 placeholder="如 E:\Private_Vault_NSFW"
                 className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
               />
@@ -186,14 +234,22 @@ export const ExportPage: React.FC = () => {
 
       {/* Reversible Quarantine Cleanup */}
       <div className="space-y-4 rounded-xl border border-rose-500/30 bg-zinc-900/70 p-5">
-        <div className="flex items-center gap-2 text-base font-semibold text-rose-300">
-          <ShieldAlert className="h-5 w-5" /> 通道二：安全隔离区清理（将「待删」图片移至隔离区，支持 100% 撤销）
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-base font-semibold text-rose-300">
+            <ShieldAlert className="h-5 w-5" /> 通道二：安全隔离区清理（将「待删」图片移至隔离区，支持 100% 撤销）
+          </div>
+          {savedHint ? (
+            <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-[11px] text-emerald-300">✓ {savedHint}</span>
+          ) : quarantineDir ? (
+            <span className="text-[11px] text-zinc-500">已持久保存至服务端配置，下次自动填充</span>
+          ) : null}
         </div>
         <div className="flex gap-2 text-xs">
           <input
             value={quarantineDir}
             onChange={(e) => setQuarantineDir(e.target.value)}
-            placeholder="选择同盘隔离回收区目录（如 D:\QQ_Trash_Quarantine）"
+            onBlur={(e) => persistDirConfig({ default_quarantine_dir: e.target.value.trim() })}
+            placeholder="选择同盘隔离回收区目录（如 D:\QQ_Trash_Quarantine，设置一次自动永久记住）"
             className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
           />
           <button
@@ -267,9 +323,16 @@ export const ExportPage: React.FC = () => {
         title="选择远端目录"
         onClose={() => setPickerTarget(null)}
         onSelect={(dir) => {
-          if (pickerTarget === "sfw") setSfwDir(dir);
-          else if (pickerTarget === "nsfw") setNsfwDir(dir);
-          else if (pickerTarget === "quarantine") setQuarantineDir(dir);
+          if (pickerTarget === "sfw") {
+            setSfwDir(dir);
+            persistDirConfig({ default_sfw_export_dir: dir });
+          } else if (pickerTarget === "nsfw") {
+            setNsfwDir(dir);
+            persistDirConfig({ default_nsfw_export_dir: dir });
+          } else if (pickerTarget === "quarantine") {
+            setQuarantineDir(dir);
+            persistDirConfig({ default_quarantine_dir: dir });
+          }
         }}
       />
     </div>

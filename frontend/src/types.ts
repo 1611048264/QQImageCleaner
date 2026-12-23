@@ -57,6 +57,7 @@ export interface ImageItem {
   nsfw_rating: "general" | "sensitive" | "questionable" | "explicit" | string;
   nsfw_score: number;
   nsfw_medium: string;
+  nsfw_manual?: boolean;
   cluster_id: number;
   user_status: "unreviewed" | "keep" | "trash" | "ignore" | string;
   ocr_text: string;

@@ -32,6 +32,7 @@ interface Props {
   onNext?: () => void;
   onSelectImageId?: (id: number) => void;
   onStatusChanged?: (id: number, status: string) => void;
+  onNsfwChanged?: (id: number, rating: string) => void;
 }
 
 export const LightboxModal: React.FC<Props> = ({
@@ -41,6 +42,7 @@ export const LightboxModal: React.FC<Props> = ({
   onNext,
   onSelectImageId,
   onStatusChanged,
+  onNsfwChanged,
 }) => {
   const [detail, setDetail] = useState<ImageItem | null>(null);
   const [newTag, setNewTag] = useState("");
@@ -120,6 +122,17 @@ export const LightboxModal: React.FC<Props> = ({
     load(detail.id);
   };
 
+  const setManualNsfw = async (rating: "general" | "sensitive" | "questionable" | "explicit") => {
+    if (!detail) return;
+    await apiFetch("/api/nsfw/manual-label", {
+      method: "POST",
+      body: JSON.stringify({ image_ids: [detail.id], rating }),
+    });
+    setDetail((prev) => (prev ? { ...prev, nsfw_rating: rating, nsfw_manual: true } : prev));
+    onNsfwChanged?.(detail.id, rating);
+    load(detail.id);
+  };
+
   useEffect(() => {
     if (imageId == null) return;
     const onKey = (e: KeyboardEvent) => {
@@ -130,6 +143,10 @@ export const LightboxModal: React.FC<Props> = ({
       else if (e.key.toLowerCase() === "k") setStatus("keep");
       else if (e.key.toLowerCase() === "d") setStatus("trash");
       else if (e.key.toLowerCase() === "u") setStatus("unreviewed");
+      else if (e.key === "1") setManualNsfw("general");
+      else if (e.key === "2") setManualNsfw("sensitive");
+      else if (e.key === "3") setManualNsfw("questionable");
+      else if (e.key === "4") setManualNsfw("explicit");
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -219,7 +236,40 @@ export const LightboxModal: React.FC<Props> = ({
             <span className={`rounded-md px-2 py-0.5 text-xs font-medium ${statusInfo.color}`}>{statusInfo.label}</span>
             <span className={`rounded-md border px-2 py-0.5 text-xs font-medium ${ratingInfo.color}`}>
               {ratingInfo.label} {detail.nsfw_medium !== "none" ? `· ${NSFW_MEDIUM_LABELS[detail.nsfw_medium] || detail.nsfw_medium}` : ""}
+              {detail.nsfw_manual ? " · ✓人工" : ""}
             </span>
+          </div>
+
+          {/* Manual NSFW Calibration (adds directly to custom trainer dataset) */}
+          <div className="mt-2.5 rounded-lg border border-zinc-800 bg-zinc-900/70 p-2">
+            <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
+              <span>手动校准 NSFW 尺度（快捷键 1~4，同步加入训练集）</span>
+              {detail.nsfw_manual && <span className="text-emerald-400">已锁定人工标注</span>}
+            </div>
+            <div className="grid grid-cols-4 gap-1 text-[11px]">
+              {(
+                [
+                  ["general", "1 全年龄", "bg-emerald-600 text-white"],
+                  ["sensitive", "2 微擦边", "bg-amber-600 text-white"],
+                  ["questionable", "3 R15", "bg-orange-600 text-white"],
+                  ["explicit", "4 R18", "bg-rose-600 text-white"],
+                ] as const
+              ).map(([rk, rlbl, activeCls]) => {
+                const isActive = detail.nsfw_rating === rk && detail.nsfw_manual;
+                return (
+                  <button
+                    key={rk}
+                    type="button"
+                    onClick={() => setManualNsfw(rk)}
+                    className={`rounded py-1 font-medium transition ${
+                      isActive ? activeCls : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                    }`}
+                  >
+                    {rlbl}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="mt-3 break-all text-xs font-medium text-zinc-200">{detail.filename}</div>

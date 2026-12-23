@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import io
 import json
 import mimetypes
+import os
 import shutil
 import time
 import uuid
@@ -30,6 +32,7 @@ from backend.config import (
 )
 from backend.pipeline.ai_engine import (
     SigLIP2Engine,
+    find_similar_clusters,
     run_clustering_pipeline,
     run_embed_pipeline,
     run_fused_ai_pipeline,
@@ -45,11 +48,40 @@ from backend.pipeline.exporter import (
 )
 from backend.pipeline.models_registry import download_model, is_model_ready, list_models_status
 from backend.pipeline.ntqq import auto_detect_ntqq_dirs, browse_remote_dirs
+from backend.pipeline.nsfw_trainer import (
+    get_calibration_samples,
+    get_nsfw_trainer_status,
+    train_and_apply_nsfw_model,
+)
 from backend.pipeline.sample_search import run_sample_search
-from backend.pipeline.scanner import run_dedup_grouping, run_scan_pipeline
+from backend.pipeline.scanner import run_dedup_grouping, run_prune_missing_pipeline, run_scan_pipeline
 from backend.storage.database import Database
 from backend.storage.thumb_store import ThumbStore
 from backend.storage.vector_store import VectorStore
+
+
+def _safe_rmtree_contents(target_dir: Path) -> None:
+    """Windows-safe removal of all files/subdirs inside a project directory (with brief retry)."""
+    for attempt in range(4):
+        err: Exception | None = None
+        for child in list(target_dir.iterdir()):
+            try:
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink(missing_ok=True)
+            except Exception as exc:
+                err = exc
+        if err is None:
+            return
+        gc.collect()
+        time.sleep(0.08 * (attempt + 1))
+    # Final attempt raising any persistent error
+    for child in list(target_dir.iterdir()):
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
 
 
 class AppContext:
@@ -57,29 +89,70 @@ class AppContext:
 
     def __init__(self) -> None:
         self.jobs = JobManager()
+        self.pinned_project: str = os.environ.get("QQVAULT_PROJECT", "").strip()
         self.project_name: str = ""
-        self.project_dir: Path = get_project_dir()
+        self.project_dir: Path = get_project_dir(self.pinned_project or None)
         self.db: Database | None = None
         self.thumbs: ThumbStore | None = None
         self.vectors: VectorStore | None = None
-        self.switch_project(load_config().active_project)
+        self.switch_project(self.pinned_project or load_config().active_project)
 
-    def switch_project(self, project_name: str) -> None:
-        if self.jobs.is_running():
-            raise RuntimeError("请先等待或停止当前后台任务再切换项目")
+    def _close_handles(self) -> None:
         if self.db is not None:
             self.db.close()
+            self.db = None
         if self.thumbs is not None:
             self.thumbs.close()
+            self.thumbs = None
         if self.vectors is not None:
             self.vectors.close()
+            self.vectors = None
+        gc.collect()
 
-        self.project_dir = get_project_dir(project_name)
-        self.project_name = self.project_dir.name
+    def _open_handles(self, project_dir: Path) -> None:
+        project_dir.mkdir(parents=True, exist_ok=True)
+        self.project_dir = project_dir
+        self.project_name = project_dir.name
         self.db = Database(self.project_dir / "metadata.db")
         self.thumbs = ThumbStore(self.project_dir / "thumbs.lmdb")
         self.vectors = VectorStore(self.project_dir / "vectors")
-        update_config({"active_project": self.project_name})
+
+    def switch_project(self, project_name: str) -> None:
+        if self.jobs.is_running():
+            raise RuntimeError("请先等待或停止当前后台任务再切换图库")
+        clean = (project_name or "").strip()
+        if not clean:
+            raise ValueError("图库名称不能为空")
+        self._close_handles()
+        target_dir = get_project_dir(clean)
+        self._open_handles(target_dir)
+        # In multi-instance --project mode, don't overwrite shared global active_project
+        if not self.pinned_project:
+            update_config({"active_project": self.project_name})
+
+    def reset_current_project(self) -> None:
+        if self.jobs.is_running():
+            raise RuntimeError("请先等待或停止当前后台任务再清空图库")
+        cur_dir = self.project_dir
+        self._close_handles()
+        try:
+            _safe_rmtree_contents(cur_dir)
+        finally:
+            self._open_handles(cur_dir)
+
+    def delete_project(self, project_name: str) -> None:
+        if self.jobs.is_running():
+            raise RuntimeError("请先等待或停止当前后台任务再删除图库")
+        proj_root = (DATA_DIR / "projects").resolve()
+        safe = "".join(c if c.isalnum() or c in ("-", "_", ".") else "_" for c in project_name.strip())
+        if not safe:
+            raise ValueError("图库名称无效")
+        if safe == self.project_name:
+            raise RuntimeError("不能删除当前正在使用的图库，请先切换到其他图库或使用「清空当前库」")
+        target = (proj_root / safe).resolve()
+        if target.parent != proj_root or not target.exists():
+            raise FileNotFoundError(f"图库不存在: {project_name}")
+        shutil.rmtree(target)
 
     def ensure_ready(self) -> tuple[Database, ThumbStore, VectorStore]:
         assert self.db is not None and self.thumbs is not None and self.vectors is not None
@@ -142,6 +215,17 @@ class ConfigPatchReq(BaseModel):
     phash_hamming_threshold: int | None = None
     skip_ntqq_thumb_if_ori_exists: bool | None = None
     hf_mirror: str | None = None
+    cluster_k_mode: str | None = None
+    cluster_n_clusters: int | None = None
+    cluster_target_size: int | None = None
+    cluster_dino_weight: float | None = None
+    cluster_merge_threshold: float | None = None
+    cluster_merge_linkage: str | None = None
+    cluster_min_member_sim: float | None = None
+    cluster_within_category: bool | None = None
+    cluster_skip_junk_tiny: bool | None = None
+    cluster_only_unreviewed: bool | None = None
+    cluster_kmeans_n_init: int | None = None
     default_sfw_export_dir: str | None = None
     default_nsfw_export_dir: str | None = None
     default_quarantine_dir: str | None = None
@@ -239,12 +323,51 @@ class SampleLabelReq(BaseModel):
 class SampleApplyReq(BaseModel):
     image_ids: list[int]
     mark_keep: bool = True
+    target_status: str | None = None  # keep | trash | unreviewed | none
+    add_tag: bool = True
     tag_name: str = ""
 
 
 class PipelineScopeReq(BaseModel):
     scope: str = "default"
     n_clusters: int | None = None
+
+
+class ClusterPipelineReq(BaseModel):
+    k_mode: str | None = None
+    n_clusters: int | None = None
+    target_cluster_size: int | None = None
+    dino_weight: float | None = None
+    merge_threshold: float | None = None
+    merge_linkage: str | None = None
+    min_member_sim: float | None = None
+    within_category: bool | None = None
+    skip_junk_tiny: bool | None = None
+    only_unreviewed: bool | None = None
+    kmeans_n_init: int | None = None
+    save_as_default: bool = True
+
+
+class MergeClustersReq(BaseModel):
+    target_cluster_id: int
+    source_cluster_ids: list[int] = Field(min_length=1)
+
+
+class ManualNsfwLabelReq(BaseModel):
+    image_ids: list[int] = Field(min_length=1)
+    rating: str  # general | sensitive | questionable | explicit | clear
+    medium: str | None = None
+
+
+class NsfwTrainReq(BaseModel):
+    reg_c: float = 0.5
+    sens_threshold: float = 0.45
+    quest_threshold: float = 0.55
+    exp_threshold: float = 0.65
+    preserve_manual: bool = True
+    only_unreviewed: bool = False
+    protect_docs_screenshots: bool = True
+    apply_to_library: bool = True
 
 
 class FusedPipelineReq(BaseModel):
@@ -320,11 +443,17 @@ def system_info() -> dict[str, Any]:
     _, thumbs, vectors = ctx.ensure_ready()
     cfg = load_config()
     proj_root = DATA_DIR / "projects"
-    projects = sorted([p.name for p in proj_root.iterdir() if p.is_dir()]) if proj_root.exists() else [ctx.project_name]
+    projects = sorted(
+        [p.name for p in proj_root.iterdir() if p.is_dir() and not p.name.startswith("_e2e_test_")],
+        key=lambda n: (0 if n == "default" else 1, n.lower()),
+    ) if proj_root.exists() else [ctx.project_name]
+    if ctx.project_name not in projects:
+        projects.insert(0, ctx.project_name)
     return {
         "hardware": detect_hardware_info(),
         "config": cfg.model_dump(),
         "active_project": ctx.project_name,
+        "pinned_project": bool(ctx.pinned_project),
         "projects": projects,
         "storage": {
             "project_dir": str(ctx.project_dir),
@@ -345,9 +474,35 @@ def save_system_config(req: ConfigPatchReq) -> dict[str, Any]:
 def switch_project(project_name: str) -> dict[str, Any]:
     try:
         ctx.switch_project(project_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True, "active_project": ctx.project_name}
+
+
+@app.post("/api/system/projects/{project_name}/reset")
+def reset_project(project_name: str) -> dict[str, Any]:
+    if project_name != ctx.project_name:
+        raise HTTPException(status_code=400, detail="请先切换到目标图库后再执行清空操作")
+    try:
+        ctx.reset_current_project()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, "active_project": ctx.project_name, "message": f"图库「{ctx.project_name}」已清空重置"}
+
+
+@app.delete("/api/system/projects/{project_name}")
+def delete_project_api(project_name: str) -> dict[str, Any]:
+    try:
+        ctx.delete_project(project_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, "deleted": project_name}
 
 
 @app.get("/api/system/ntqq-dirs")
@@ -556,6 +711,70 @@ def api_batch_tag(req: BatchTagReq) -> dict[str, Any]:
     return {"ok": True, "action": "add", "count": len(req.image_ids), "tag_name": tname}
 
 
+# =====================================================================
+# Manual NSFW Labeling & Personalized NSFW Classifier Trainer
+# =====================================================================
+
+@app.post("/api/nsfw/manual-label")
+def api_nsfw_manual_label(req: ManualNsfwLabelReq) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    try:
+        updated = db.set_manual_nsfw_rating(req.image_ids, req.rating, medium=req.medium)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "updated": updated,
+        "rating": req.rating,
+        "manual_counts": db.get_manual_nsfw_stats(),
+    }
+
+
+@app.delete("/api/nsfw/manual-labels")
+def api_nsfw_clear_all_manual_labels() -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    with db.write() as conn:
+        cur = conn.execute("DELETE FROM nsfw_manual_labels")
+        cleared = cur.rowcount
+    return {"ok": True, "cleared": cleared, "manual_counts": db.get_manual_nsfw_stats()}
+
+
+@app.get("/api/nsfw/trainer/status")
+def api_nsfw_trainer_status() -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    return get_nsfw_trainer_status(db, ctx.project_dir)
+
+
+@app.get("/api/nsfw/trainer/samples")
+def api_nsfw_trainer_samples(
+    mode: str = Query(default="uncertain"),
+    limit: int = Query(default=36, ge=4, le=120),
+) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    return {"mode": mode, "items": get_calibration_samples(db, mode=mode, limit=limit)}
+
+
+@app.post("/api/nsfw/trainer/train")
+def api_nsfw_trainer_train(req: NsfwTrainReq = NsfwTrainReq()) -> dict[str, Any]:
+    db, _, vectors = ctx.ensure_ready()
+    try:
+        return train_and_apply_nsfw_model(
+            db,
+            vectors,
+            ctx.project_dir,
+            reg_c=req.reg_c,
+            sens_threshold=req.sens_threshold,
+            quest_threshold=req.quest_threshold,
+            exp_threshold=req.exp_threshold,
+            preserve_manual=req.preserve_manual,
+            only_unreviewed=req.only_unreviewed,
+            protect_docs_screenshots=req.protect_docs_screenshots,
+            apply_to_library=req.apply_to_library,
+        )
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/tags")
 def api_list_tags(
     namespace: str = Query(default="all"),
@@ -625,6 +844,52 @@ def api_clusters(
         sort_dir=sort_dir,
         preview_limit=max(1, min(preview_limit, 24)),
     )
+
+
+@app.get("/api/clusters/{cluster_id}/neighbors")
+def api_cluster_neighbors(
+    cluster_id: int,
+    limit: int = 12,
+    dino_weight: float | None = None,
+    hide_nsfw: bool = True,
+    min_size: int = 2,
+) -> dict[str, Any]:
+    db, _, vectors = ctx.ensure_ready()
+    cfg = load_config()
+    w = cfg.cluster_dino_weight if dino_weight is None else max(0.0, min(1.0, float(dino_weight)))
+    return find_similar_clusters(
+        db,
+        vectors,
+        cluster_id,
+        limit=max(1, min(limit, 50)),
+        dino_weight=w,
+        hide_nsfw=hide_nsfw,
+        min_size=max(1, min_size),
+    )
+
+
+@app.post("/api/clusters/merge")
+def api_merge_clusters(req: MergeClustersReq) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    sources = sorted({int(c) for c in req.source_cluster_ids if int(c) != int(req.target_cluster_id) and int(c) >= 0})
+    if not sources:
+        return {"ok": True, "moved": 0, "target_cluster_id": req.target_cluster_id, "merged_sources": 0}
+    moved = 0
+    with db.write() as conn:
+        for i in range(0, len(sources), 500):
+            chunk = sources[i : i + 500]
+            ph = ",".join("?" * len(chunk))
+            cur = conn.execute(
+                f"UPDATE images SET cluster_id=? WHERE corrupted=0 AND cluster_id IN ({ph})",
+                [int(req.target_cluster_id), *chunk],
+            )
+            moved += cur.rowcount
+    return {
+        "ok": True,
+        "moved": moved,
+        "target_cluster_id": int(req.target_cluster_id),
+        "merged_sources": len(sources),
+    }
 
 
 @app.get("/api/duplicates")
@@ -832,12 +1097,27 @@ def api_sample_apply(project_id: int, req: SampleApplyReq) -> dict[str, Any]:
     tname = (req.tag_name or proj["target_tag"] or f"user:{proj['name']}").strip()
     if ":" not in tname:
         tname = f"user:{tname}"
-    zh = proj["name"]
-    tmap = db.ensure_tags([(tname, zh, "user")])
-    tid = tmap[tname]
-    db.upsert_image_tags([(iid, tid, 1.0, "sample_lab") for iid in req.image_ids])
-    kept = db.batch_update_status(req.image_ids, "keep") if req.mark_keep else 0
-    return {"ok": True, "tagged": len(req.image_ids), "kept": kept, "tag_name": tname}
+    tagged = 0
+    if req.add_tag and req.image_ids:
+        zh = proj["name"]
+        tmap = db.ensure_tags([(tname, zh, "user")])
+        tid = tmap[tname]
+        db.upsert_image_tags([(iid, tid, 1.0, "sample_lab") for iid in req.image_ids])
+        tagged = len(req.image_ids)
+
+    status = req.target_status if req.target_status is not None else ("keep" if req.mark_keep else "none")
+    updated = 0
+    if status in ("keep", "trash", "unreviewed", "ignore"):
+        updated = db.batch_update_status(req.image_ids, status)
+    return {
+        "ok": True,
+        "tagged": tagged,
+        "updated": updated,
+        "kept": updated if status == "keep" else 0,
+        "trashed": updated if status == "trash" else 0,
+        "status": status,
+        "tag_name": tname if req.add_tag else "",
+    }
 
 
 # =====================================================================
@@ -908,6 +1188,22 @@ def api_start_dedup() -> dict[str, Any]:
             "dedup",
             lambda _s, _p, prog: run_dedup_grouping(
                 db, thumbs=thumbs, hamming_threshold=cfg.phash_hamming_threshold, on_progress=prog
+            ),
+            lane="cpu",
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/pipeline/prune-missing")
+def api_start_prune_missing() -> dict[str, Any]:
+    db, thumbs, _ = ctx.ensure_ready()
+    cfg = load_config()
+    try:
+        return ctx.jobs.start(
+            "prune_missing",
+            lambda stop, _p, prog: run_prune_missing_pipeline(
+                db, thumbs, cfg, stop_event=stop, on_progress=prog
             ),
             lane="cpu",
         )
@@ -1006,13 +1302,83 @@ def api_start_nsfw3d(req: PipelineScopeReq = PipelineScopeReq()) -> dict[str, An
 
 
 @app.post("/api/pipeline/cluster")
-def api_start_cluster(req: PipelineScopeReq = PipelineScopeReq()) -> dict[str, Any]:
+def api_start_cluster(req: ClusterPipelineReq = ClusterPipelineReq()) -> dict[str, Any]:
     db, _, vectors = ctx.ensure_ready()
+    cfg = load_config()
+
+    k_mode = req.k_mode if req.k_mode in ("auto", "fixed", "target_size") else cfg.cluster_k_mode
+    n_clusters = req.n_clusters if req.n_clusters is not None else (cfg.cluster_n_clusters or None)
+    if req.k_mode is None and req.n_clusters is not None and req.n_clusters > 0:
+        k_mode = "fixed"
+    target_cluster_size = (
+        max(2, min(50000, int(req.target_cluster_size)))
+        if req.target_cluster_size is not None
+        else cfg.cluster_target_size
+    )
+    dino_weight = (
+        max(0.0, min(1.0, float(req.dino_weight)))
+        if req.dino_weight is not None
+        else cfg.cluster_dino_weight
+    )
+    merge_threshold = (
+        max(0.0, min(0.99, float(req.merge_threshold)))
+        if req.merge_threshold is not None
+        else cfg.cluster_merge_threshold
+    )
+    merge_linkage = (
+        req.merge_linkage
+        if req.merge_linkage in ("average", "complete", "single")
+        else cfg.cluster_merge_linkage
+    )
+    min_member_sim = (
+        max(0.0, min(0.98, float(req.min_member_sim)))
+        if req.min_member_sim is not None
+        else cfg.cluster_min_member_sim
+    )
+    within_category = cfg.cluster_within_category if req.within_category is None else bool(req.within_category)
+    skip_junk_tiny = cfg.cluster_skip_junk_tiny if req.skip_junk_tiny is None else bool(req.skip_junk_tiny)
+    only_unreviewed = cfg.cluster_only_unreviewed if req.only_unreviewed is None else bool(req.only_unreviewed)
+    kmeans_n_init = (
+        max(1, min(10, int(req.kmeans_n_init)))
+        if req.kmeans_n_init is not None
+        else cfg.cluster_kmeans_n_init
+    )
+
+    if req.save_as_default:
+        update_config(
+            {
+                "cluster_k_mode": k_mode,
+                "cluster_n_clusters": int(n_clusters or 0),
+                "cluster_target_size": target_cluster_size,
+                "cluster_dino_weight": dino_weight,
+                "cluster_merge_threshold": merge_threshold,
+                "cluster_merge_linkage": merge_linkage,
+                "cluster_min_member_sim": min_member_sim,
+                "cluster_within_category": within_category,
+                "cluster_skip_junk_tiny": skip_junk_tiny,
+                "cluster_only_unreviewed": only_unreviewed,
+                "cluster_kmeans_n_init": kmeans_n_init,
+            }
+        )
+
     try:
         return ctx.jobs.start(
             "cluster",
             lambda _s, _p, prog: run_clustering_pipeline(
-                db, vectors, n_clusters=req.n_clusters, on_progress=prog
+                db,
+                vectors,
+                k_mode=k_mode,
+                n_clusters=n_clusters,
+                target_cluster_size=target_cluster_size,
+                dino_weight=dino_weight,
+                merge_threshold=merge_threshold,
+                merge_linkage=merge_linkage,
+                min_member_sim=min_member_sim,
+                within_category=within_category,
+                skip_junk_tiny=skip_junk_tiny,
+                only_unreviewed=only_unreviewed,
+                kmeans_n_init=kmeans_n_init,
+                on_progress=prog,
             ),
             lane="gpu",
         )
@@ -1046,6 +1412,12 @@ def api_export_keep(req: ExportKeepReq) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
     if not req.sfw_dir.strip():
         raise HTTPException(status_code=400, detail="请指定导出目录")
+    update_config(
+        {
+            "default_sfw_export_dir": req.sfw_dir.strip(),
+            "default_nsfw_export_dir": req.nsfw_dir.strip(),
+        }
+    )
     return export_kept_images(
         db,
         sfw_dir=req.sfw_dir,
@@ -1064,6 +1436,7 @@ def api_quarantine(req: QuarantineReq) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
     if not req.quarantine_dir.strip():
         raise HTTPException(status_code=400, detail="请指定隔离区目录")
+    update_config({"default_quarantine_dir": req.quarantine_dir.strip()})
     return quarantine_trash_images(db, quarantine_dir=req.quarantine_dir, dry_run=req.dry_run)
 
 

@@ -134,6 +134,13 @@ CREATE TABLE IF NOT EXISTS export_history (
     created_at REAL NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS nsfw_manual_labels (
+    image_id INTEGER PRIMARY KEY,
+    rating TEXT NOT NULL,
+    medium TEXT NOT NULL DEFAULT 'auto',
+    updated_at REAL NOT NULL DEFAULT 0
+);
+
 -- High-selectivity indexes for million-scale filtering
 CREATE INDEX IF NOT EXISTS idx_images_status ON images(user_status);
 CREATE INDEX IF NOT EXISTS idx_images_category ON images(primary_category);
@@ -162,6 +169,7 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._write_lock = threading.RLock()
+        self._all_conns: list[sqlite3.Connection] = []
         self._tag_cache: dict[str, int] = {}
         self._init_db()
 
@@ -181,6 +189,8 @@ class Database:
             conn.execute("PRAGMA mmap_size=268435456;")  # 256 MB mmap
             conn.execute("PRAGMA busy_timeout=30000;")
             self._local.conn = conn
+            with self._write_lock:
+                self._all_conns.append(conn)
         return conn
 
     def _init_db(self) -> None:
@@ -210,10 +220,14 @@ class Database:
                 raise
 
     def close(self) -> None:
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is not None:
-            conn.close()
-            self._local.conn = None
+        with self._write_lock:
+            for conn in self._all_conns:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._all_conns.clear()
+            self._local = threading.local()
 
     # ---- Tag Helpers ----
 
@@ -352,6 +366,15 @@ class Database:
             where.append("i.dup_count > 1 AND i.is_primary_in_dup = 0")
             if sort_by == "id":
                 sort_by = "file_size"
+        elif preset == "nsfw_manual":
+            where.append("EXISTS (SELECT 1 FROM nsfw_manual_labels m WHERE m.image_id = i.id)")
+        elif preset == "nsfw_uncertain":
+            where.append(
+                "i.embedding_idx >= 0 AND i.nsfw_score BETWEEN 0.25 AND 0.78 "
+                "AND NOT EXISTS (SELECT 1 FROM nsfw_manual_labels m WHERE m.image_id = i.id)"
+            )
+            if sort_by == "id":
+                sort_by = "nsfw_score"
 
         if user_status and user_status != "all":
             where.append("i.user_status = ?")
@@ -613,7 +636,137 @@ class Database:
                     d.pop("blake3_hash", None)
                     duplicates.append(d)
             item["duplicates"] = duplicates
+            man_row = conn.execute(
+                "SELECT rating, medium, updated_at FROM nsfw_manual_labels WHERE image_id=?",
+                (image_id,),
+            ).fetchone()
+            item["nsfw_manual"] = man_row is not None
             return item
+
+    def get_manual_nsfw_ids(self) -> set[int]:
+        with self.read() as conn:
+            rows = conn.execute("SELECT image_id FROM nsfw_manual_labels").fetchall()
+            return {int(r["image_id"]) for r in rows}
+
+    def get_manual_nsfw_stats(self) -> dict[str, int]:
+        counts = {"general": 0, "sensitive": 0, "questionable": 0, "explicit": 0, "total": 0}
+        with self.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.rating, COUNT(*) AS cnt
+                FROM nsfw_manual_labels m
+                JOIN images i ON i.id = m.image_id
+                WHERE i.corrupted = 0
+                GROUP BY m.rating
+                """
+            ).fetchall()
+            for r in rows:
+                k = str(r["rating"])
+                c = int(r["cnt"])
+                if k in counts:
+                    counts[k] = c
+                counts["total"] += c
+        return counts
+
+    def set_manual_nsfw_rating(
+        self,
+        image_ids: list[int],
+        rating: str,
+        medium: str | None = None,
+    ) -> int:
+        """Manually label/correct NSFW rating for 1..N images and record them as training ground truth."""
+        if not image_ids:
+            return 0
+        valid_ratings = ("general", "sensitive", "questionable", "explicit")
+        if rating == "clear":
+            deleted = 0
+            with self.write() as conn:
+                for i in range(0, len(image_ids), 500):
+                    chunk = image_ids[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    cur = conn.execute(
+                        f"DELETE FROM nsfw_manual_labels WHERE image_id IN ({ph})",
+                        chunk,
+                    )
+                    deleted += cur.rowcount
+            return deleted
+
+        if rating not in valid_ratings:
+            raise ValueError(f"无效的 NSFW 尺度级别: {rating}")
+
+        score_map = {"general": 0.02, "sensitive": 0.35, "questionable": 0.72, "explicit": 0.98}
+        tmap = self.ensure_tags(
+            [
+                ("rating:general", "尺度:全年龄", "rating"),
+                ("rating:sensitive", "尺度:微擦边", "rating"),
+                ("rating:questionable", "尺度:高擦边(R15)", "rating"),
+                ("rating:explicit", "尺度:明确NSFW(R18)", "rating"),
+                ("nsfw:2d_anime", "NSFW:二次元插画", "nsfw"),
+                ("nsfw:2.5d_cg", "NSFW:3D/CG渲染", "nsfw"),
+                ("nsfw:3d_photo", "NSFW:三次元实拍", "nsfw"),
+            ]
+        )
+        now = time.time()
+        score = score_map[rating]
+        tag_rows: list[tuple[int, int, float, str]] = []
+        updated = 0
+
+        with self.write() as conn:
+            for i in range(0, len(image_ids), 500):
+                chunk = [int(x) for x in image_ids[i : i + 500]]
+                ph = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"SELECT id, primary_category, nsfw_medium FROM images WHERE id IN ({ph})",
+                    chunk,
+                ).fetchall()
+                conn.execute(
+                    f"""
+                    DELETE FROM image_tags
+                    WHERE image_id IN ({ph})
+                      AND tag_id IN (SELECT id FROM tags WHERE namespace IN ('rating', 'nsfw'))
+                    """,
+                    chunk,
+                )
+                for r in rows:
+                    iid = int(r["id"])
+                    cat = str(r["primary_category"] or "")
+                    cur_med = str(r["nsfw_medium"] or "none")
+                    if rating == "general":
+                        eff_med = "none"
+                    elif medium in ("2d_anime", "2.5d_cg", "3d_photo"):
+                        eff_med = str(medium)
+                    elif cur_med in ("2d_anime", "2.5d_cg", "3d_photo"):
+                        eff_med = cur_med
+                    elif cat == "anime_art":
+                        eff_med = "2d_anime"
+                    elif cat == "cg_3d":
+                        eff_med = "2.5d_cg"
+                    else:
+                        eff_med = "3d_photo"
+
+                    conn.execute(
+                        "UPDATE images SET nsfw_rating=?, nsfw_score=?, nsfw_medium=? WHERE id=?",
+                        (rating, score, eff_med, iid),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO nsfw_manual_labels(image_id, rating, medium, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(image_id) DO UPDATE SET
+                            rating=excluded.rating,
+                            medium=excluded.medium,
+                            updated_at=excluded.updated_at
+                        """,
+                        (iid, rating, medium or "auto", now),
+                    )
+                    tag_rows.append((iid, tmap[f"rating:{rating}"], 1.0, "manual"))
+                    if eff_med != "none" and f"nsfw:{eff_med}" in tmap:
+                        tag_rows.append((iid, tmap[f"nsfw:{eff_med}"], 1.0, "manual"))
+                    updated += 1
+
+        if tag_rows:
+            self.upsert_image_tags(tag_rows)
+        return updated
 
     def batch_update_status(self, image_ids: list[int], status: str) -> int:
         if not image_ids or status not in ("unreviewed", "keep", "trash", "ignore"):

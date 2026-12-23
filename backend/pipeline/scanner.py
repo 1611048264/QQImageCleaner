@@ -539,3 +539,99 @@ def run_dedup_grouping(
         db.upsert_image_tags([(iid, hf_tid, 0.95, "rule") for iid in high_freq_ids])
 
     return {"groups": dup_group_counter, "duplicate_files": extra_dups}
+
+
+def run_prune_missing_pipeline(
+    db: Database,
+    thumbs: ThumbStore,
+    cfg: AppConfig,
+    *,
+    stop_event: threading.Event | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """
+    Sync externally deleted files with the database without wiping surviving vectors/tags:
+      - Checks all recorded `images.path` concurrently for disk existence.
+      - Removes missing/ghost rows from `images`, `image_tags`, `images_fts`, `nsfw_manual_labels`,
+        `sample_labels`, and LMDB `thumbs`.
+      - Refreshes duplicate groups automatically if any records were removed.
+    """
+    t0 = time.time()
+    with db.read() as conn:
+        rows = conn.execute("SELECT id, path FROM images ORDER BY id ASC").fetchall()
+
+    total = len(rows)
+    if total == 0:
+        return {"checked": 0, "removed": 0, "remaining": 0, "elapsed_sec": 0.0, "message": "当前图库为空"}
+
+    if on_progress:
+        on_progress({"stage": "prune", "message": f"正在校验 {total:,} 条记录的磁盘文件是否存在...", "done": 0, "total": total})
+
+    missing_ids: list[int] = []
+    checked = 0
+    chunk_size = 4000
+    workers = max(4, min(16, cfg.scan_workers))
+
+    def _check_missing(item: tuple[int, str]) -> int | None:
+        return None if os.path.exists(item[1]) else item[0]
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, total, chunk_size):
+            if stop_event and stop_event.is_set():
+                break
+            batch = [(int(r["id"]), str(r["path"])) for r in rows[start : start + chunk_size]]
+            for res in pool.map(_check_missing, batch):
+                if res is not None:
+                    missing_ids.append(res)
+            checked += len(batch)
+            if on_progress:
+                on_progress(
+                    {
+                        "stage": "prune",
+                        "message": f"正在校验磁盘文件 ({checked:,}/{total:,})，发现已删除 {len(missing_ids):,} 条...",
+                        "done": checked,
+                        "total": total,
+                    }
+                )
+
+    removed = 0
+    if missing_ids and not (stop_event and stop_event.is_set()):
+        with db.write() as conn:
+            for i in range(0, len(missing_ids), 500):
+                chunk = missing_ids[i : i + 500]
+                ph = ",".join("?" * len(chunk))
+                conn.execute(f"DELETE FROM images WHERE id IN ({ph})", chunk)
+                conn.execute(f"DELETE FROM image_tags WHERE image_id IN ({ph})", chunk)
+                conn.execute(f"DELETE FROM images_fts WHERE rowid IN ({ph})", chunk)
+                conn.execute(f"DELETE FROM nsfw_manual_labels WHERE image_id IN ({ph})", chunk)
+                conn.execute(f"DELETE FROM sample_labels WHERE image_id IN ({ph})", chunk)
+                removed += len(chunk)
+        for i in range(0, len(missing_ids), 500):
+            thumbs.delete_many(missing_ids[i : i + 500])
+
+    dedup_stats = {"groups": 0, "duplicate_files": 0}
+    if removed > 0 and not (stop_event and stop_event.is_set()):
+        if on_progress:
+            on_progress({"stage": "dedup", "message": f"已清理 {removed:,} 条失效记录，正在刷新去重分组...", "done": total, "total": total})
+        dedup_stats = run_dedup_grouping(
+            db, thumbs=thumbs, hamming_threshold=cfg.phash_hamming_threshold, on_progress=on_progress
+        )
+
+    elapsed = round(time.time() - t0, 2)
+    remaining = total - removed
+    msg = (
+        f"同步完成 ({elapsed}s)：检查 {checked:,} 条，清理已删除文件 {removed:,} 条，保留存活 {remaining:,} 条（向量与 AI 标签已完整保留）"
+        if removed > 0
+        else f"同步完成 ({elapsed}s)：已校验 {checked:,} 条记录，全部文件均存在，无需清理"
+    )
+    if on_progress:
+        on_progress({"stage": "prune", "message": msg, "done": checked, "total": total})
+
+    return {
+        "checked": checked,
+        "removed": removed,
+        "remaining": remaining,
+        "dedup": dedup_stats,
+        "elapsed_sec": elapsed,
+        "message": msg,
+    }

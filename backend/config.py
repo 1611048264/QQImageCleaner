@@ -53,6 +53,19 @@ class AppConfig(BaseModel):
     # Model download mirror (domestic mirror default for China remote PCs)
     hf_mirror: str = Field(default="https://hf-mirror.com")
 
+    # Visual Clustering Defaults (KMeans + Centroid Agglomerative Merging)
+    cluster_k_mode: str = Field(default="auto", description="auto | fixed | target_size")
+    cluster_n_clusters: int = Field(default=0, ge=0, le=10000)
+    cluster_target_size: int = Field(default=80, ge=2, le=50000)
+    cluster_dino_weight: float = Field(default=0.45, ge=0.0, le=1.0)
+    cluster_merge_threshold: float = Field(default=0.78, ge=0.0, le=0.99)
+    cluster_merge_linkage: str = Field(default="average", description="average | complete | single")
+    cluster_min_member_sim: float = Field(default=0.0, ge=0.0, le=0.98)
+    cluster_within_category: bool = Field(default=False)
+    cluster_skip_junk_tiny: bool = Field(default=False)
+    cluster_only_unreviewed: bool = Field(default=False)
+    cluster_kmeans_n_init: int = Field(default=3, ge=1, le=10)
+
     # Export defaults
     default_sfw_export_dir: str = Field(default="")
     default_nsfw_export_dir: str = Field(default="")

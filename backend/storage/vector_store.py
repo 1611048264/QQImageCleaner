@@ -93,7 +93,16 @@ class VectorStore:
     def _close_memmaps(self) -> None:
         for arr in (self._siglip, self._dino, self._tiles, self._ids):
             if arr is not None:
-                arr.flush()
+                try:
+                    arr.flush()
+                except Exception:
+                    pass
+                try:
+                    mm = getattr(arr, "_mmap", None)
+                    if mm is not None:
+                        mm.close()
+                except Exception:
+                    pass
                 del arr
         self._siglip = None
         self._dino = None
@@ -318,6 +327,95 @@ class VectorStore:
             d_feat = self._dino[idx].astype(np.float32)
             t_feat = self._tiles[idx].astype(np.float32).mean(axis=1)
             return np.concatenate([s_feat, d_feat, t_feat], axis=1)
+
+    def has_dino(self) -> bool:
+        """Check whether non-zero DINOv2 embeddings exist in the store."""
+        with self._lock:
+            if self.count == 0 or self._dino is None:
+                return False
+            sample_n = min(self.count, 64)
+            step = max(1, self.count // sample_n)
+            sample = self._dino[: self.count : step]
+            return bool(np.any(sample != 0))
+
+    def get_clustering_features(
+        self,
+        *,
+        dino_weight: float = 0.45,
+        indices: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, bool]:
+        """
+        Build L2-normalized float32 feature matrix for visual clustering:
+        weighted fusion [sqrt(1-w)*SigLIP2, sqrt(w)*DINOv2] so dot product equals exact
+        weighted cosine similarity (1-w)*cos_siglip + w*cos_dino.
+        Returns (image_ids, features_f32, used_dino).
+        """
+        with self._lock:
+            if self.count == 0 or self._siglip is None or self._ids is None:
+                return (
+                    np.empty(0, dtype=np.int64),
+                    np.empty((0, self.siglip_dim), dtype=np.float32),
+                    False,
+                )
+
+            w = float(min(1.0, max(0.0, dino_weight)))
+            use_dino = w > 1e-4 and self.has_dino() and self._dino is not None
+
+            if indices is None:
+                n = self.count
+                ids = np.array(self._ids[:n], copy=True)
+            else:
+                idx_arr = np.asarray(indices, dtype=np.int64)
+                n = len(idx_arr)
+                if n == 0:
+                    return (
+                        np.empty(0, dtype=np.int64),
+                        np.empty((0, self.siglip_dim), dtype=np.float32),
+                        False,
+                    )
+                ids = np.array(self._ids[idx_arr], copy=True)
+
+            chunk_size = 65536
+            if not use_dino:
+                mat = np.empty((n, self.siglip_dim), dtype=np.float32)
+                for s in range(0, n, chunk_size):
+                    e = min(s + chunk_size, n)
+                    raw = self._siglip[s:e] if indices is None else self._siglip[idx_arr[s:e]]
+                    mat[s:e] = _l2_normalize(raw)
+                return ids, mat, False
+
+            assert self._dino is not None
+            if w >= 1.0 - 1e-4:
+                mat = np.empty((n, self.dino_dim), dtype=np.float32)
+                for s in range(0, n, chunk_size):
+                    e = min(s + chunk_size, n)
+                    raw = self._dino[s:e] if indices is None else self._dino[idx_arr[s:e]]
+                    mat[s:e] = _l2_normalize(raw)
+                return ids, mat, True
+
+            ws = float(np.sqrt(1.0 - w))
+            wd = float(np.sqrt(w))
+            dim = self.siglip_dim + self.dino_dim
+            mat = np.empty((n, dim), dtype=np.float32)
+            for s in range(0, n, chunk_size):
+                e = min(s + chunk_size, n)
+                if indices is None:
+                    s_raw = self._siglip[s:e].astype(np.float32)
+                    d_raw = self._dino[s:e].astype(np.float32)
+                else:
+                    sub = idx_arr[s:e]
+                    s_raw = self._siglip[sub].astype(np.float32)
+                    d_raw = self._dino[sub].astype(np.float32)
+                s_norm = _l2_normalize(s_raw)
+                d_norms = np.linalg.norm(d_raw, axis=-1, keepdims=True)
+                has_d = d_norms > 1e-6
+                d_norm = np.where(has_d, d_raw / np.maximum(d_norms, 1e-8), 0.0)
+                mat[s:e, : self.siglip_dim] = s_norm * ws
+                mat[s:e, self.siglip_dim :] = d_norm * wd
+                # Re-normalize rows (critical if any row had missing DINOv2 vector)
+                row_norms = np.maximum(np.linalg.norm(mat[s:e], axis=-1, keepdims=True), 1e-8)
+                mat[s:e] /= row_norms
+            return ids, mat, True
 
     def get_siglip_slice(self, start: int = 0, end: int | None = None) -> tuple[np.ndarray, np.ndarray]:
         with self._lock:

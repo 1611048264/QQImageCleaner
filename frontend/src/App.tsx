@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
   Images,
@@ -10,6 +10,12 @@ import {
   EyeOff,
   Lock,
   ShieldCheck,
+  Database,
+  ChevronDown,
+  Plus,
+  Trash2,
+  RotateCcw,
+  Check,
 } from "lucide-react";
 import { apiFetch, setStoredToken } from "./api";
 import { DashboardPage } from "./pages/DashboardPage";
@@ -40,6 +46,110 @@ export const App: React.FC = () => {
   const [job, setJob] = useState<JobState>(IDLE_JOB);
   const [galleryInitFilters, setGalleryInitFilters] = useState<Record<string, any> | null>(null);
 
+  // Project / Library Switcher
+  const [activeProject, setActiveProject] = useState<string>("default");
+  const [pinnedProject, setPinnedProject] = useState<boolean>(false);
+  const [projects, setProjects] = useState<string[]>(["default"]);
+  const [projMenuOpen, setProjMenuOpen] = useState<boolean>(false);
+  const [newProjName, setNewProjName] = useState<string>("");
+  const [projBusy, setProjBusy] = useState<boolean>(false);
+  const [projectEpoch, setProjectEpoch] = useState<number>(0);
+  const projMenuRef = useRef<HTMLDivElement>(null);
+
+  const loadProjectList = async () => {
+    try {
+      const info = await apiFetch("/api/system/info");
+      if (info?.active_project) setActiveProject(info.active_project);
+      setPinnedProject(!!info?.pinned_project);
+      if (Array.isArray(info?.projects) && info.projects.length > 0) {
+        setProjects(info.projects);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const resetPagesForLibraryChange = () => {
+    try {
+      sessionStorage.removeItem("qqvault_clusters_view_state_v1");
+    } catch {
+      // ignore
+    }
+    setGalleryInitFilters(null);
+    setGalleryBackToClusters(null);
+    setProjectEpoch((n) => n + 1);
+  };
+
+  const handleSwitchProject = async (targetName: string) => {
+    const clean = targetName.trim();
+    if (!clean) return;
+    if (clean === activeProject) {
+      setProjMenuOpen(false);
+      return;
+    }
+    setProjBusy(true);
+    try {
+      const res = await apiFetch(`/api/system/projects/${encodeURIComponent(clean)}`, {
+        method: "POST",
+      });
+      setActiveProject(res.active_project || clean);
+      setNewProjName("");
+      setProjMenuOpen(false);
+      resetPagesForLibraryChange();
+      await loadProjectList();
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setProjBusy(false);
+    }
+  };
+
+  const handleResetCurrentProject = async () => {
+    if (
+      !window.confirm(
+        `确定要清空图库「${activeProject}」吗？\n\n仅清空该图库的数据库记录、缩略图缓存、向量索引与标注（绝不删除任何原始图片，不删除 AI 模型）。清空后可直接扫描新的文件夹！`
+      )
+    ) {
+      return;
+    }
+    setProjBusy(true);
+    try {
+      await apiFetch(`/api/system/projects/${encodeURIComponent(activeProject)}/reset`, {
+        method: "POST",
+      });
+      setProjMenuOpen(false);
+      resetPagesForLibraryChange();
+      await loadProjectList();
+      alert(`图库「${activeProject}」已清空，现在可前往「扫描 · AI · 模型」扫描新文件夹！`);
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setProjBusy(false);
+    }
+  };
+
+  const handleDeleteProject = async (name: string) => {
+    if (name === activeProject) return;
+    if (
+      !window.confirm(
+        `确定要永久删除非当前图库「${name}」的索引缓存目录吗？\n（仅删除该图库的数据库/缩略图/向量索引，绝不删除任何原始图片文件）`
+      )
+    ) {
+      return;
+    }
+    setProjBusy(true);
+    try {
+      await apiFetch(`/api/system/projects/${encodeURIComponent(name)}`, {
+        method: "DELETE",
+      });
+      await loadProjectList();
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setProjBusy(false);
+    }
+  };
+
   const checkAuth = async () => {
     try {
       const st = await apiFetch("/api/auth/status");
@@ -69,9 +179,21 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!authed) return;
     pollJob();
+    loadProjectList();
     const timer = setInterval(pollJob, 1500);
     return () => clearInterval(timer);
   }, [authed]);
+
+  useEffect(() => {
+    if (!projMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (projMenuRef.current && !projMenuRef.current.contains(e.target as Node)) {
+        setProjMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [projMenuOpen]);
 
   const navigateTab = (nextTab: string) => {
     if (nextTab === "clusters") setClustersMounted(true);
@@ -206,6 +328,116 @@ export const App: React.FC = () => {
             </button>
           )}
 
+          {/* Project / Library Switcher & Reset Menu */}
+          <div ref={projMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                if (!projMenuOpen) loadProjectList();
+                setProjMenuOpen((v) => !v);
+              }}
+              title="切换图库 / 新建空图库 / 清空当前库"
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:border-indigo-500/60 hover:bg-zinc-800"
+            >
+              <Database className="h-3.5 w-3.5 text-indigo-400" />
+              <span className="max-w-28 truncate">{activeProject}</span>
+              {pinnedProject && (
+                <span className="rounded bg-amber-500/20 px-1 py-0.5 text-[9px] text-amber-300">独立</span>
+              )}
+              <ChevronDown className="h-3 w-3 text-zinc-400" />
+            </button>
+
+            {projMenuOpen && (
+              <div className="absolute right-0 top-full z-40 mt-2 w-72 rounded-xl border border-zinc-700 bg-zinc-950 p-3 text-xs shadow-2xl">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="font-semibold text-zinc-200">切换 / 管理图库（共享 AI 模型）</span>
+                  {pinnedProject && (
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">多开独立实例</span>
+                  )}
+                </div>
+
+                <div className="max-h-48 space-y-1 overflow-y-auto pr-0.5">
+                  {projects.map((p) => {
+                    const isCur = p === activeProject;
+                    return (
+                      <div
+                        key={p}
+                        className={`flex items-center justify-between rounded-lg px-2 py-1.5 ${
+                          isCur ? "bg-indigo-600/25 text-indigo-200" : "bg-zinc-900/70 text-zinc-300 hover:bg-zinc-800"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          disabled={projBusy || jobBusy}
+                          onClick={() => handleSwitchProject(p)}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left disabled:opacity-50"
+                        >
+                          {isCur ? (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                          ) : (
+                            <Database className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                          )}
+                          <span className="truncate font-medium">{p}</span>
+                        </button>
+                        {!isCur && (
+                          <button
+                            type="button"
+                            disabled={projBusy || jobBusy}
+                            onClick={() => handleDeleteProject(p)}
+                            title={`删除图库「${p}」的索引缓存`}
+                            className="ml-1 rounded p-1 text-zinc-500 hover:bg-zinc-700 hover:text-rose-400 disabled:opacity-40"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Create & Switch New Empty Library */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleSwitchProject(newProjName);
+                  }}
+                  className="mt-2.5 flex gap-1.5 border-t border-zinc-800 pt-2.5"
+                >
+                  <input
+                    value={newProjName}
+                    onChange={(e) => setNewProjName(e.target.value)}
+                    placeholder="新建空库名（如 photos）"
+                    className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={projBusy || jobBusy || !newProjName.trim()}
+                    className="flex shrink-0 items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> 新建
+                  </button>
+                </form>
+
+                {/* Reset Current Library */}
+                <div className="mt-2.5 border-t border-zinc-800 pt-2.5">
+                  <button
+                    type="button"
+                    disabled={projBusy || jobBusy}
+                    onClick={handleResetCurrentProject}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-600/15 py-1.5 font-medium text-rose-300 hover:bg-rose-600/30 disabled:opacity-40"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" /> 清空当前库「{activeProject}」重扫
+                  </button>
+                  {jobBusy && (
+                    <div className="mt-1 text-center text-[10px] text-amber-400">
+                      有后台任务运行中，请先停止再切库或清空
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Boss Key / NSFW Privacy Mode Toggle */}
           <button
             onClick={togglePrivacyMode}
@@ -226,6 +458,7 @@ export const App: React.FC = () => {
       <main className="flex-1">
         {tab === "dashboard" && (
           <DashboardPage
+            key={`dash-${projectEpoch}`}
             privacyMode={privacyMode}
             onJumpTab={(t) => navigateTab(t)}
             onJumpGallery={(f) => {
@@ -237,6 +470,7 @@ export const App: React.FC = () => {
         )}
         {tab === "gallery" && (
           <GalleryPage
+            key={`gal-${projectEpoch}`}
             privacyMode={privacyMode}
             initialFilters={galleryInitFilters}
             onConsumeInitialFilters={() => setGalleryInitFilters(null)}
@@ -247,8 +481,11 @@ export const App: React.FC = () => {
         {clustersMounted && (
           <div className={tab === "clusters" ? "block" : "hidden"}>
             <ClustersPage
+              key={`cl-${projectEpoch}`}
               active={tab === "clusters"}
               privacyMode={privacyMode}
+              job={job}
+              onRefreshJob={pollJob}
               onOpenClusterInGallery={(cid) => {
                 setGalleryInitFilters({ cluster_id: cid });
                 setGalleryBackToClusters("返回相似簇");
@@ -262,9 +499,11 @@ export const App: React.FC = () => {
             />
           </div>
         )}
-        {tab === "samples" && <SampleLabPage privacyMode={privacyMode} />}
-        {tab === "pipeline" && <PipelinePage job={job} onRefreshJob={pollJob} />}
-        {tab === "export" && <ExportPage />}
+        {tab === "samples" && <SampleLabPage key={`smp-${projectEpoch}`} privacyMode={privacyMode} />}
+        {tab === "pipeline" && (
+          <PipelinePage key={`pip-${projectEpoch}`} job={job} privacyMode={privacyMode} onRefreshJob={pollJob} />
+        )}
+        {tab === "export" && <ExportPage key={`exp-${projectEpoch}`} />}
       </main>
     </div>
   );

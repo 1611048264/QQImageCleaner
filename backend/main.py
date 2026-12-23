@@ -66,17 +66,27 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="QQPicVault Server")
     parser.add_argument("--host", default=cfg.host)
     parser.add_argument("--port", type=int, default=cfg.port)
+    parser.add_argument(
+        "--project",
+        default="",
+        help="Pin this instance to a dedicated project library (safe for multi-instance concurrent runs)",
+    )
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+
+    if args.project and args.project.strip():
+        os.environ["QQVAULT_PROJECT"] = args.project.strip()
 
     port = _find_free_port(args.host, args.port)
     lan_ip = _get_lan_ip()
     hw = detect_hardware_info()
+    active_proj = args.project.strip() or cfg.active_project
 
     print("=" * 68)
-    print("  QQPicVault - 百万级 QQ 图片智能分类、样本精筛与安全清理系统")
+    print("  QQPicVault - 百万级图片智能分类、样本精筛与安全清理系统")
     print("=" * 68)
     print(f"  硬件状态 : GPU={hw.get('gpu_name') or '未检测到N卡(CPU模式)'} | CUDA={'已启用' if hw.get('cuda_available') else '未启用'} | 内存={hw.get('ram_total_gb')} GB")
+    print(f"  当前图库 : {active_proj}{' (多开独立锁定)' if args.project.strip() else ''}")
     print(f"  本机访问 : http://127.0.0.1:{port}")
     if args.host == "0.0.0.0":
         print(f"  远端访问 : http://{lan_ip}:{port}  (可在 Tailscale / 局域网直接打开)")

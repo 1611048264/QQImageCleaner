@@ -13,9 +13,11 @@ import {
   ChevronLeft,
   ChevronRight,
   X,
+  Brain,
 } from "lucide-react";
 import { apiFetch, thumbUrl } from "../api";
 import { LightboxModal } from "../components/LightboxModal";
+import { NsfwTrainerModal } from "../components/NsfwTrainerModal";
 import {
   CATEGORY_LABELS,
   formatBytes,
@@ -112,6 +114,7 @@ export const GalleryPage: React.FC<Props> = ({
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [lightboxOverrideId, setLightboxOverrideId] = useState<number | null>(null);
   const [batchTagInput, setBatchTagInput] = useState("");
+  const [nsfwTrainerOpen, setNsfwTrainerOpen] = useState(false);
 
   // Virtual Grid Layout
   const scrollParentRef = useRef<HTMLDivElement>(null);
@@ -282,6 +285,19 @@ export const GalleryPage: React.FC<Props> = ({
       body: JSON.stringify({ image_ids: ids, status }),
     });
     setItems((prev) => prev.map((it) => (selected.has(it.id) ? { ...it, user_status: status } : it)));
+    setSelected(new Set());
+  };
+
+  const batchManualNsfw = async (rating: "general" | "sensitive" | "questionable" | "explicit") => {
+    const ids = Array.from(selected);
+    if (!ids.length) return;
+    await apiFetch("/api/nsfw/manual-label", {
+      method: "POST",
+      body: JSON.stringify({ image_ids: ids, rating }),
+    });
+    setItems((prev) =>
+      prev.map((it) => (selected.has(it.id) ? { ...it, nsfw_rating: rating, nsfw_manual: true } : it))
+    );
     setSelected(new Set());
   };
 
@@ -473,7 +489,17 @@ export const GalleryPage: React.FC<Props> = ({
 
         {/* 4-Level NSFW Rating & Medium */}
         <div className="mt-3 border-b border-zinc-800 pb-3">
-          <div className="mb-1.5 font-medium text-zinc-400">四级内容尺度 (NSFW 精细区分)</div>
+          <div className="mb-1.5 flex items-center justify-between gap-1">
+            <span className="font-medium text-zinc-400">四级内容尺度 (NSFW)</span>
+            <button
+              type="button"
+              onClick={() => setNsfwTrainerOpen(true)}
+              className="flex items-center gap-1 rounded bg-pink-600/20 px-1.5 py-0.5 text-[10px] font-medium text-pink-300 hover:bg-pink-600/35"
+              title="手动纠正误判图片并训练您的专属 NSFW 分类器"
+            >
+              <Brain className="h-3 w-3" /> 校准 / 训练
+            </button>
+          </div>
           <div className="grid grid-cols-2 gap-1">
             {Object.entries(NSFW_RATING_LABELS).map(([k, info]) => {
               const active = nsfwRatings.includes(k);
@@ -742,6 +768,26 @@ export const GalleryPage: React.FC<Props> = ({
                 >
                   <RotateCcw className="h-3.5 w-3.5" /> 重置
                 </button>
+                <div className="flex items-center gap-1 rounded-lg border border-pink-500/30 bg-pink-950/20 px-1.5 py-0.5">
+                  <span className="text-[10px] text-pink-300">标尺:</span>
+                  {(
+                    [
+                      ["general", "全年龄", "hover:bg-emerald-600"],
+                      ["sensitive", "微擦边", "hover:bg-amber-600"],
+                      ["questionable", "R15", "hover:bg-orange-600"],
+                      ["explicit", "R18", "hover:bg-rose-600"],
+                    ] as const
+                  ).map(([rk, rlbl, hcls]) => (
+                    <button
+                      key={rk}
+                      onClick={() => batchManualNsfw(rk)}
+                      title={`将选中的 ${selected.size} 张图人工标为「${rlbl}」并加入 NSFW 训练集`}
+                      className={`rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-200 hover:text-white ${hcls}`}
+                    >
+                      {rlbl}
+                    </button>
+                  ))}
+                </div>
                 <div className="flex items-center gap-1">
                   <input
                     value={batchTagInput}
@@ -997,6 +1043,17 @@ export const GalleryPage: React.FC<Props> = ({
         onStatusChanged={(id, status) =>
           setItems((prev) => prev.map((it) => (it.id === id ? { ...it, user_status: status } : it)))
         }
+        onNsfwChanged={(id, rating) =>
+          setItems((prev) => prev.map((it) => (it.id === id ? { ...it, nsfw_rating: rating, nsfw_manual: true } : it)))
+        }
+      />
+
+      <NsfwTrainerModal
+        open={nsfwTrainerOpen}
+        privacyMode={privacyMode}
+        onClose={() => setNsfwTrainerOpen(false)}
+        onTrained={() => fetchImages()}
+        onOpenImage={(id) => setLightboxOverrideId(id)}
       />
     </div>
   );

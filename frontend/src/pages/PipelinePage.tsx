@@ -12,20 +12,25 @@ import {
   X,
   Sparkles,
   Zap,
+  Brain,
 } from "lucide-react";
 import { apiFetch } from "../api";
+import { ClusterParamsPanel } from "../components/ClusterParamsPanel";
 import { DirPickerModal } from "../components/DirPickerModal";
+import { NsfwTrainerModal } from "../components/NsfwTrainerModal";
 import { JobState, LaneState } from "../types";
 
 interface Props {
   job: JobState;
+  privacyMode: boolean;
   onRefreshJob: () => void;
 }
 
-export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
+export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }) => {
   const [ntqqDirs, setNtqqDirs] = useState<any[]>([]);
   const [selectedDirs, setSelectedDirs] = useState<string[]>([]);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [nsfwTrainerOpen, setNsfwTrainerOpen] = useState(false);
   const [models, setModels] = useState<any[]>([]);
   const [hfMirror, setHfMirror] = useState("https://hf-mirror.com");
   const [sysInfo, setSysInfo] = useState<any>(null);
@@ -248,6 +253,22 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
           >
             仅重新执行去重分组
           </button>
+          <button
+            disabled={cpuBusy}
+            onClick={() => {
+              if (
+                window.confirm(
+                  "将校验库中所有图片的原始文件是否仍在磁盘上：\n• 自动移除已被永久删除文件的数据库与缩略图记录，并刷新去重分组；\n• 存活图片的 AI 向量、标签与人工标注 100% 保留。\n\n（若图片在移动硬盘上，请确保硬盘已连接）是否继续？"
+                )
+              ) {
+                startTask("/api/pipeline/prune-missing");
+              }
+            }}
+            className="rounded-lg border border-amber-500/35 bg-amber-600/15 px-3 py-2 text-xs text-amber-200 hover:bg-amber-600/30 disabled:opacity-40"
+            title="在外部手动永久删除磁盘图片后，点此同步数据库而不丢失已有图片向量"
+          >
+            同步磁盘删除（清理失效记录）
+          </button>
         </div>
       </div>
 
@@ -362,29 +383,33 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
                 <option value="all_non_junk">全部非碎片图片</option>
               </select>
             </div>
-            <button
-              disabled={gpuBusy}
-              onClick={() => startTask("/api/pipeline/nsfw3d", { scope: nsfw3dScope })}
-              className="mt-3 w-full rounded-lg bg-rose-600 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-40"
-            >
-              运行三次元 NSFW 分级
-            </button>
+            <div className="mt-3 flex gap-2">
+              <button
+                disabled={gpuBusy}
+                onClick={() => startTask("/api/pipeline/nsfw3d", { scope: nsfw3dScope })}
+                className="flex-1 rounded-lg bg-rose-600 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-40"
+              >
+                运行三次元 NSFW 分级
+              </button>
+              <button
+                type="button"
+                onClick={() => setNsfwTrainerOpen(true)}
+                className="flex items-center gap-1 rounded-lg border border-pink-500/40 bg-pink-600/20 px-2.5 py-1.5 text-xs font-medium text-pink-200 hover:bg-pink-600/35"
+                title="如果 NSFW 标的不准，可用人工标注 2 秒训练专属分类器并重评全库"
+              >
+                <Brain className="h-3.5 w-3.5" /> 人工校准训练
+              </button>
+            </div>
           </div>
 
-          <div className="flex flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
-            <div>
-              <div className="text-sm font-semibold text-white">2.4 视觉相似聚类（表情包整簇清理）</div>
+          <div className="flex flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5 md:col-span-2 lg:col-span-2">
+            <div className="mb-2">
+              <div className="text-sm font-semibold text-white">2.4 视觉相似聚类（支持 SigLIP2+DINOv2 融合 & 相似子簇自动合并）</div>
               <p className="mt-1 text-xs text-zinc-400">
-                基于视觉向量秒级聚成几百~几千个相似簇，方便在「相似簇」页面整批删表情包和重复截图。
+                调低「合并阈值」可把被拆散的相似图重新合进同一簇；调高「DINOv2 外观占比」更贴合画风与表情包底图。
               </p>
             </div>
-            <button
-              disabled={gpuBusy}
-              onClick={() => startTask("/api/pipeline/cluster", {})}
-              className="mt-3 w-full rounded-lg bg-zinc-800 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
-            >
-              执行相似聚类
-            </button>
+            <ClusterParamsPanel job={job} onRefreshJob={onRefreshJob} compact />
           </div>
 
           <div className="flex flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
@@ -566,6 +591,12 @@ export const PipelinePage: React.FC<Props> = ({ job, onRefreshJob }) => {
         title="选择远端电脑图片目录（如 NTQQ Pic 目录）"
         onClose={() => setPickerOpen(false)}
         onSelect={(dir) => setSelectedDirs((prev) => [...new Set([...prev, dir])])}
+      />
+
+      <NsfwTrainerModal
+        open={nsfwTrainerOpen}
+        privacyMode={privacyMode}
+        onClose={() => setNsfwTrainerOpen(false)}
       />
     </div>
   );

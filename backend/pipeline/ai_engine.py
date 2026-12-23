@@ -27,7 +27,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageOps
-from sklearn.cluster import MiniBatchKMeans
+from sklearn.cluster import AgglomerativeClustering, MiniBatchKMeans
 from tokenizers import Tokenizer
 
 from backend.config import AppConfig, MODELS_DIR
@@ -566,11 +566,11 @@ class NSFW3DEngine:
         out: list[tuple[str, float]] = []
         for p in probs:
             score = float(p[self.nsfw_idx]) if len(p) > self.nsfw_idx else float(p[-1])
-            if score >= 0.82:
+            if score >= 0.88:
                 rating = "explicit"
-            elif score >= 0.55:
+            elif score >= 0.65:
                 rating = "questionable"
-            elif score >= 0.28:
+            elif score >= 0.42:
                 rating = "sensitive"
             else:
                 rating = "general"
@@ -756,7 +756,8 @@ def run_siglip_zero_shot_tagging(
     )
     tag_map = db.ensure_tags(tag_defs)
 
-    # Read current flags/categories so we don't overwrite tiny_junk or WD14/NSFW3D verified ratings
+    # Read current flags/categories & manual NSFW locks so we never overwrite human corrections
+    manual_nsfw_ids = db.get_manual_nsfw_ids()
     with db.read() as conn:
         meta_map = {
             int(r["id"]): (
@@ -825,8 +826,8 @@ def run_siglip_zero_shot_tagging(
             if aes >= 74.0 and min(w, h) >= 600:
                 tag_rows.append((img_id, tag_map["quality:high_aesthetic"], round(aes / 100.0, 3), "siglip"))
 
-            # 4. Baseline NSFW estimation (ONLY if not already scored by dedicated WD14 or NSFW3D)
-            has_dedicated_nsfw = bool(flags & (STAGE_WD14 | STAGE_NSFW3D))
+            # 4. Baseline NSFW estimation (ONLY if not already scored by dedicated WD14/NSFW3D or manually labeled)
+            has_dedicated_nsfw = bool(flags & (STAGE_WD14 | STAGE_NSFW3D)) or (img_id in manual_nsfw_ids)
             if not has_dedicated_nsfw:
                 ns_row = nsfw_s[i]
                 ex = np.exp((ns_row - ns_row.max()) * 25.0)
@@ -903,6 +904,7 @@ def run_wd14_pipeline(
 
     engine = WD14TaggerEngine(device=cfg.device)
     bs = max(8, cfg.batch_size_tagger)
+    manual_nsfw_ids = db.get_manual_nsfw_ids()
     done = 0
     t0 = time.time()
 
@@ -916,6 +918,7 @@ def run_wd14_pipeline(
         ("nsfw:3d_photo", "NSFW:三次元实拍", "nsfw"),
     ]
     base_tmap = db.ensure_tags(rating_defs)
+    manual_nsfw_ids = db.get_manual_nsfw_ids()
 
     try:
         for decoded in _iter_prefetched_batches(
@@ -952,21 +955,27 @@ def run_wd14_pipeline(
                         else:
                             medium = "2d_anime"
 
-                        conn.execute(
-                            """
-                            UPDATE images
-                            SET nsfw_rating=?, nsfw_score=?, nsfw_medium=?, stage_flags=stage_flags | ?
-                            WHERE id=?
-                            """,
-                            (rating, nscore, medium, STAGE_WD14, iid),
-                        )
-                        conn.execute(
-                            "DELETE FROM image_tags WHERE image_id=? AND source='siglip' AND tag_id IN (SELECT id FROM tags WHERE namespace='rating')",
-                            (iid,),
-                        )
-                        tag_rows.append((iid, tmap[f"rating:{rating}"], p["ratings_map"].get(rating, 0.9), "wd14"))
-                        if medium != "none" and f"nsfw:{medium}" in tmap:
-                            tag_rows.append((iid, tmap[f"nsfw:{medium}"], max(0.7, nscore), "wd14"))
+                        if iid in manual_nsfw_ids:
+                            conn.execute(
+                                "UPDATE images SET stage_flags=stage_flags | ? WHERE id=?",
+                                (STAGE_WD14, iid),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                UPDATE images
+                                SET nsfw_rating=?, nsfw_score=?, nsfw_medium=?, stage_flags=stage_flags | ?
+                                WHERE id=?
+                                """,
+                                (rating, nscore, medium, STAGE_WD14, iid),
+                            )
+                            conn.execute(
+                                "DELETE FROM image_tags WHERE image_id=? AND source='siglip' AND tag_id IN (SELECT id FROM tags WHERE namespace='rating')",
+                                (iid,),
+                            )
+                            tag_rows.append((iid, tmap[f"rating:{rating}"], p["ratings_map"].get(rating, 0.9), "wd14"))
+                            if medium != "none" and f"nsfw:{medium}" in tmap:
+                                tag_rows.append((iid, tmap[f"nsfw:{medium}"], max(0.7, nscore), "wd14"))
                         for tname, _, _, sc in p["tags"]:
                             tid = tmap.get(tname)
                             if tid is not None:
@@ -1037,6 +1046,7 @@ def run_nsfw3d_pipeline(
     )
 
     bs = max(8, cfg.batch_size_tagger)
+    manual_nsfw_ids = db.get_manual_nsfw_ids()
     done = 0
     t0 = time.time()
     try:
@@ -1056,6 +1066,9 @@ def run_nsfw3d_pipeline(
                 tag_rows: list[tuple[int, int, float, str]] = []
                 with db.write() as conn:
                     for (iid, cat, _), (rating, score) in zip(valid, preds):
+                        if iid in manual_nsfw_ids:
+                            conn.execute("UPDATE images SET stage_flags=stage_flags | ? WHERE id=?", (STAGE_NSFW3D, iid))
+                            continue
                         medium = "none" if rating == "general" else ("2.5d_cg" if cat == "cg_3d" else "3d_photo")
                         conn.execute(
                             """
@@ -1168,6 +1181,7 @@ def run_fused_ai_pipeline(
             ("nsfw:3d_photo", "NSFW:三次元实拍", "nsfw"),
         ]
         base_tmap = db.ensure_tags(rating_defs)
+        manual_nsfw_ids = db.get_manual_nsfw_ids()
 
         # Keep fused batch size safe for 8GB VRAM when multiple models are co-resident
         model_cnt = sum(bool(m) for m in (siglip, dino, wd14, nsfw3d))
@@ -1237,13 +1251,16 @@ def run_fused_ai_pipeline(
                                 nscore = p["nsfw_score"]
                                 has_3d = any(t[0] in ("wd14:3d", "wd14:realistic", "wd14:photorealistic") for t in p["tags"])
                                 medium = "none" if rating == "general" else ("3d_photo" if cat == "photo" else ("2.5d_cg" if (cat == "cg_3d" or has_3d) else "2d_anime"))
-                                conn.execute(
-                                    "UPDATE images SET nsfw_rating=?, nsfw_score=?, nsfw_medium=?, stage_flags=stage_flags | ? WHERE id=?",
-                                    (rating, nscore, medium, STAGE_WD14, iid),
-                                )
-                                tag_rows.append((iid, tmap[f"rating:{rating}"], p["ratings_map"].get(rating, 0.9), "wd14"))
-                                if medium != "none" and f"nsfw:{medium}" in tmap:
-                                    tag_rows.append((iid, tmap[f"nsfw:{medium}"], max(0.7, nscore), "wd14"))
+                                if iid in manual_nsfw_ids:
+                                    conn.execute("UPDATE images SET stage_flags=stage_flags | ? WHERE id=?", (STAGE_WD14, iid))
+                                else:
+                                    conn.execute(
+                                        "UPDATE images SET nsfw_rating=?, nsfw_score=?, nsfw_medium=?, stage_flags=stage_flags | ? WHERE id=?",
+                                        (rating, nscore, medium, STAGE_WD14, iid),
+                                    )
+                                    tag_rows.append((iid, tmap[f"rating:{rating}"], p["ratings_map"].get(rating, 0.9), "wd14"))
+                                    if medium != "none" and f"nsfw:{medium}" in tmap:
+                                        tag_rows.append((iid, tmap[f"nsfw:{medium}"], max(0.7, nscore), "wd14"))
                                 for tname, _, _, sc in p["tags"]:
                                     tid = tmap.get(tname)
                                     if tid is not None:
@@ -1260,9 +1277,14 @@ def run_fused_ai_pipeline(
                         rating_rank = {"general": 0, "sensitive": 1, "questionable": 2, "explicit": 3}
                         with db.write() as conn:
                             for (iid, cat, _), (r3d, s3d) in zip(need_n3d, preds3d):
+                                if iid in manual_nsfw_ids:
+                                    conn.execute("UPDATE images SET stage_flags=stage_flags | ? WHERE id=?", (STAGE_NSFW3D, iid))
+                                    continue
                                 wd_p = wd14_results_map.get(iid)
-                                # Keep higher sensitivity rating if 3D photo detector flags real photo
-                                if wd_p is None or cat == "photo" or rating_rank.get(r3d, 0) > rating_rank.get(wd_p["rating"], 0):
+                                # Only allow 3D/photo classifier to override on real photos / 3D / uncategorized
+                                # (prevents Falconsai ViT false positives on anime, memes, screenshots & game UIs!)
+                                allow_3d = wd_p is None or cat in ("photo", "cg_3d", "uncategorized")
+                                if allow_3d and (wd_p is None or cat == "photo" or rating_rank.get(r3d, 0) > rating_rank.get(wd_p["rating"], 0)):
                                     med = "none" if r3d == "general" else ("2.5d_cg" if cat == "cg_3d" else "3d_photo")
                                     conn.execute(
                                         "UPDATE images SET nsfw_rating=?, nsfw_score=MAX(nsfw_score, ?), nsfw_medium=CASE WHEN nsfw_medium='none' THEN ? ELSE nsfw_medium END, stage_flags=stage_flags | ? WHERE id=?",
@@ -1302,7 +1324,22 @@ def run_fused_ai_pipeline(
         if use_siglip and vectors.count > 0:
             zs_stats = run_siglip_zero_shot_tagging(db, vectors, cfg, on_progress=on_progress)
         if enable_cluster and vectors.count >= 4:
-            cl_stats = run_clustering_pipeline(db, vectors, on_progress=on_progress)
+            cl_stats = run_clustering_pipeline(
+                db,
+                vectors,
+                k_mode=cfg.cluster_k_mode,
+                n_clusters=cfg.cluster_n_clusters or None,
+                target_cluster_size=cfg.cluster_target_size,
+                dino_weight=cfg.cluster_dino_weight,
+                merge_threshold=cfg.cluster_merge_threshold,
+                merge_linkage=cfg.cluster_merge_linkage,
+                min_member_sim=cfg.cluster_min_member_sim,
+                within_category=cfg.cluster_within_category,
+                skip_junk_tiny=cfg.cluster_skip_junk_tiny or skip_junk_tiny,
+                only_unreviewed=cfg.cluster_only_unreviewed,
+                kmeans_n_init=cfg.cluster_kmeans_n_init,
+                on_progress=on_progress,
+            )
 
     return {
         "processed": total,
@@ -1313,36 +1350,471 @@ def run_fused_ai_pipeline(
     }
 
 
+def _l2_norm_rows(x: np.ndarray) -> np.ndarray:
+    norms = np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-8)
+    return x / norms
+
+
+def _compute_target_k(total: int, k_mode: str, n_clusters: int | None, target_cluster_size: int) -> int:
+    if k_mode == "fixed" and n_clusters and n_clusters > 0:
+        raw_k = int(n_clusters)
+    elif k_mode == "target_size" and target_cluster_size >= 2:
+        raw_k = max(2, int(round(total / max(2, int(target_cluster_size)))))
+    elif n_clusters and n_clusters > 0:
+        raw_k = int(n_clusters)
+    else:
+        raw_k = max(4, min(2000, int(np.sqrt(total) * 1.4)))
+    return max(1, min(5000, raw_k, total))
+
+
+def _cluster_feature_matrix(
+    mat: np.ndarray,
+    *,
+    k_target: int,
+    merge_threshold: float,
+    merge_linkage: str,
+    min_member_sim: float,
+    kmeans_n_init: int,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """
+    Two-stage visual clustering:
+      1. Fast MiniBatchKMeans partitions embeddings into `k` fine sub-clusters.
+      2. AgglomerativeClustering over true normalized sub-cluster centroids merges over-split
+         similar sub-clusters whose cosine similarity >= `merge_threshold`.
+      3. Optional `min_member_sim` drops low-similarity outliers to cluster_id = -1.
+    """
+    n, dim = mat.shape
+    if n < 2 or k_target <= 1:
+        return np.zeros(n, dtype=np.int32), {
+            "initial_k": 1 if n > 0 else 0,
+            "merged_k": 1 if n > 0 else 0,
+            "outliers": 0,
+            "nn_sim_p50": 0.0,
+            "nn_sim_p90": 0.0,
+            "nn_sim_max": 0.0,
+        }
+
+    k = max(2, min(5000, k_target, n))
+    kmeans = MiniBatchKMeans(
+        n_clusters=k,
+        batch_size=min(n, max(4096, k * 4)),
+        random_state=42,
+        n_init=max(1, min(10, kmeans_n_init)),
+    )
+    sub_labels = kmeans.fit_predict(mat).astype(np.int32)
+
+    # Compute true normalized sub-cluster centroids
+    counts = np.bincount(sub_labels, minlength=k)
+    non_empty = np.where(counts > 0)[0]
+    k_eff = len(non_empty)
+
+    sub_centroids = np.zeros((k, dim), dtype=np.float32)
+    for s in range(0, n, 65536):
+        e = min(s + 65536, n)
+        np.add.at(sub_centroids, sub_labels[s:e], mat[s:e])
+    c_mat = _l2_norm_rows(sub_centroids[non_empty])
+
+    nn_p50 = nn_p90 = nn_max = 0.0
+    final_sub_map = np.arange(k_eff, dtype=np.int32)
+
+    if k_eff >= 2:
+        sim_mat = np.clip(c_mat @ c_mat.T, -1.0, 1.0)
+        sim_diag = sim_mat.copy()
+        np.fill_diagonal(sim_diag, -1.0)
+        nn_sims = sim_diag.max(axis=1)
+        nn_p50 = round(float(np.percentile(nn_sims, 50)), 3)
+        nn_p90 = round(float(np.percentile(nn_sims, 90)), 3)
+        nn_max = round(float(nn_sims.max()), 3)
+
+        if 0.0 < merge_threshold < 1.0:
+            dist_mat = np.clip(1.0 - sim_mat, 0.0, 2.0)
+            dist_mat = 0.5 * (dist_mat + dist_mat.T)
+            np.fill_diagonal(dist_mat, 0.0)
+            linkage = merge_linkage if merge_linkage in ("average", "complete", "single") else "average"
+            agg = AgglomerativeClustering(
+                n_clusters=None,
+                distance_threshold=max(1e-4, 1.0 - float(merge_threshold)),
+                metric="precomputed",
+                linkage=linkage,
+            )
+            final_sub_map = agg.fit_predict(dist_mat).astype(np.int32)
+
+    # Remap sub_labels -> merged labels
+    orig_to_merged = np.full(k, -1, dtype=np.int32)
+    orig_to_merged[non_empty] = final_sub_map
+    merged_labels = orig_to_merged[sub_labels]
+
+    # Compact cluster IDs sorted by descending cluster size so Cluster #0 is the largest
+    m_count = int(merged_labels.max()) + 1
+    m_sizes = np.bincount(merged_labels, minlength=m_count)
+    order = np.argsort(-m_sizes)
+    active_order = [int(c) for c in order if m_sizes[c] > 0]
+    compact_map = np.full(m_count, -1, dtype=np.int32)
+    for new_id, old_id in enumerate(active_order):
+        compact_map[old_id] = new_id
+    final_labels = compact_map[merged_labels]
+    n_final = len(active_order)
+
+    # Optional outlier pruning: drop members whose cosine sim to final cluster centroid < min_member_sim
+    outliers = 0
+    if 0.0 < min_member_sim < 1.0 and n_final > 0:
+        f_centroids = np.zeros((n_final, dim), dtype=np.float32)
+        for s in range(0, n, 65536):
+            e = min(s + 65536, n)
+            np.add.at(f_centroids, final_labels[s:e], mat[s:e])
+        f_centroids = _l2_norm_rows(f_centroids)
+        for s in range(0, n, 65536):
+            e = min(s + 65536, n)
+            lbl_chunk = final_labels[s:e]
+            sims = np.sum(mat[s:e] * f_centroids[lbl_chunk], axis=1)
+            keep_mask = sims >= float(min_member_sim)
+            outliers += int(np.sum(~keep_mask))
+            final_labels[s:e] = np.where(keep_mask, lbl_chunk, -1)
+
+    return final_labels, {
+        "initial_k": int(k_eff),
+        "merged_k": int(n_final),
+        "outliers": int(outliers),
+        "nn_sim_p50": nn_p50,
+        "nn_sim_p90": nn_p90,
+        "nn_sim_max": nn_max,
+    }
+
+
 def run_clustering_pipeline(
     db: Database,
     vectors: VectorStore,
     *,
+    k_mode: str = "auto",
     n_clusters: int | None = None,
+    target_cluster_size: int = 80,
+    dino_weight: float = 0.45,
+    merge_threshold: float = 0.78,
+    merge_linkage: str = "average",
+    min_member_sim: float = 0.0,
+    within_category: bool = False,
+    skip_junk_tiny: bool = False,
+    only_unreviewed: bool = False,
+    kmeans_n_init: int = 3,
     on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Fast MiniBatchKMeans clustering over visual embeddings for 1-click cluster batch cleanup."""
-    total = vectors.count
-    if total < 4:
+    """
+    Configurable two-stage visual clustering:
+      - Fused SigLIP 2 (semantic) + DINOv2 (visual appearance) embeddings
+      - MiniBatchKMeans fine partitioning + Agglomerative centroid cosine merging (fixes over-splitting!)
+      - Optional category isolation, outlier pruning, and unreviewed-only scope
+    """
+    t0 = time.time()
+    if vectors.count < 2:
         return {"clustered": 0, "n_clusters": 0}
 
-    k = n_clusters or max(4, min(2000, int(np.sqrt(total) * 1.4)))
-    k = min(k, total)
+    where = ["corrupted = 0", "embedding_idx >= 0"]
+    if skip_junk_tiny:
+        where.append("primary_category != 'junk_tiny'")
+    if only_unreviewed:
+        where.append("user_status = 'unreviewed'")
+    where_sql = " AND ".join(where)
+
+    with db.read() as conn:
+        db_rows = conn.execute(
+            f"SELECT id, primary_category FROM images WHERE {where_sql}"
+        ).fetchall()
+
+    if len(db_rows) < 2:
+        with db.write() as conn:
+            conn.execute("UPDATE images SET cluster_id = -1 WHERE cluster_id >= 0")
+        return {"clustered": 0, "n_clusters": 0, "message": "符合条件的已向量化图片不足 2 张"}
+
+    id_to_idx = vectors.id_to_index_map()
+    pairs: list[tuple[int, int, str]] = []
+    for r in db_rows:
+        iid = int(r["id"])
+        eidx = id_to_idx.get(iid)
+        if eidx is not None:
+            pairs.append((eidx, iid, str(r["primary_category"] or "uncategorized")))
+    pairs.sort(key=lambda x: x[0])
+
+    total = len(pairs)
+    if total < 2:
+        return {"clustered": 0, "n_clusters": 0}
+
+    sel_indices = np.fromiter((p[0] for p in pairs), dtype=np.int64, count=total)
+    cats = [p[2] for p in pairs]
+
+    # Backward compat: if caller explicitly passed n_clusters while leaving k_mode="auto", treat as fixed
+    eff_k_mode = k_mode
+    if eff_k_mode == "auto" and n_clusters is not None and n_clusters > 0:
+        eff_k_mode = "fixed"
+    k_target = _compute_target_k(total, eff_k_mode, n_clusters, target_cluster_size)
+
     if on_progress:
-        on_progress({"stage": "cluster", "message": f"正在对 {total} 张图片向量聚成 {k} 个相似簇...", "done": 0, "total": total})
-
-    ids, mat = vectors.get_siglip_slice(0, total)
-    kmeans = MiniBatchKMeans(n_clusters=k, batch_size=min(4096, total), random_state=42, n_init=3)
-    labels = kmeans.fit_predict(mat)
-
-    with db.write() as conn:
-        conn.executemany(
-            "UPDATE images SET cluster_id=?, stage_flags=stage_flags | ? WHERE id=?",
-            [(int(lbl), STAGE_CLUSTERED, int(iid)) for iid, lbl in zip(ids, labels)],
+        on_progress(
+            {
+                "stage": "cluster",
+                "message": f"正在准备 {total:,} 张图片融合向量并聚类（初始 k={k_target}，合并阈值={merge_threshold:.2f}）...",
+                "done": 0,
+                "total": total,
+            }
         )
 
+    ids, mat, used_dino = vectors.get_clustering_features(dino_weight=dino_weight, indices=sel_indices)
+
+    if within_category:
+        cat_groups: dict[str, list[int]] = {}
+        for pos, c in enumerate(cats):
+            cat_groups.setdefault(c, []).append(pos)
+
+        final_labels = np.full(total, -1, dtype=np.int32)
+        next_cid = 0
+        total_initial_k = 0
+        total_outliers = 0
+        p50_list: list[float] = []
+        p90_list: list[float] = []
+        max_sim = 0.0
+        done_cnt = 0
+
+        for cat_name, pos_list in sorted(cat_groups.items(), key=lambda kv: -len(kv[1])):
+            cn = len(pos_list)
+            done_cnt += cn
+            if cn < 2:
+                continue
+            pos_arr = np.asarray(pos_list, dtype=np.int64)
+            sub_k = max(1, min(cn, int(round(k_target * (cn / total)))))
+            sub_labels, sub_stats = _cluster_feature_matrix(
+                mat[pos_arr],
+                k_target=sub_k,
+                merge_threshold=merge_threshold,
+                merge_linkage=merge_linkage,
+                min_member_sim=min_member_sim,
+                kmeans_n_init=kmeans_n_init,
+            )
+            valid_mask = sub_labels >= 0
+            if np.any(valid_mask):
+                final_labels[pos_arr[valid_mask]] = sub_labels[valid_mask] + next_cid
+                next_cid += int(sub_labels[valid_mask].max()) + 1
+            total_initial_k += sub_stats["initial_k"]
+            total_outliers += sub_stats["outliers"]
+            if sub_stats["nn_sim_max"] > 0:
+                p50_list.append(sub_stats["nn_sim_p50"])
+                p90_list.append(sub_stats["nn_sim_p90"])
+                max_sim = max(max_sim, sub_stats["nn_sim_max"])
+            if on_progress:
+                on_progress(
+                    {
+                        "stage": "cluster",
+                        "message": f"按大类聚类中 ({cat_name}: {cn:,} 张)...",
+                        "done": done_cnt,
+                        "total": total,
+                    }
+                )
+
+        stats = {
+            "initial_k": total_initial_k,
+            "merged_k": next_cid,
+            "outliers": total_outliers,
+            "nn_sim_p50": round(float(np.mean(p50_list)), 3) if p50_list else 0.0,
+            "nn_sim_p90": round(float(np.mean(p90_list)), 3) if p90_list else 0.0,
+            "nn_sim_max": round(float(max_sim), 3),
+        }
+    else:
+        final_labels, stats = _cluster_feature_matrix(
+            mat,
+            k_target=k_target,
+            merge_threshold=merge_threshold,
+            merge_linkage=merge_linkage,
+            min_member_sim=min_member_sim,
+            kmeans_n_init=kmeans_n_init,
+        )
+
+    # Persist to SQLite: clear stale cluster IDs first, then write new cluster assignments
+    with db.write() as conn:
+        conn.execute("UPDATE images SET cluster_id = -1 WHERE cluster_id >= 0")
+        conn.executemany(
+            "UPDATE images SET cluster_id=?, stage_flags=stage_flags | ? WHERE id=?",
+            [(int(lbl), STAGE_CLUSTERED, int(iid)) for iid, lbl in zip(ids, final_labels)],
+        )
+
+    elapsed = round(time.time() - t0, 2)
+    valid_clustered = int(np.sum(final_labels >= 0))
+    feat_desc = (
+        f"SigLIP {round((1.0 - dino_weight) * 100)}% + DINOv2 {round(dino_weight * 100)}%"
+        if used_dino
+        else "仅 SigLIP 2"
+    )
+    merge_desc = (
+        f"初始 {stats['initial_k']} 簇 → 合并后 {stats['merged_k']} 簇 (阈值 {merge_threshold:.2f})"
+        if 0.0 < merge_threshold < 1.0
+        else f"共生成 {stats['merged_k']} 簇 (未合并)"
+    )
+    sim_hint = (
+        f" · 相邻簇相似度 中位 {stats['nn_sim_p50']:.2f} / Top10% {stats['nn_sim_p90']:.2f} / 最高 {stats['nn_sim_max']:.2f}"
+        if stats["nn_sim_max"] > 0
+        else ""
+    )
+    outlier_hint = f" · 过滤离群 {stats['outliers']} 张" if stats["outliers"] > 0 else ""
+    summary_msg = f"聚类完成 ({elapsed}s · {feat_desc})：{merge_desc}{outlier_hint}{sim_hint}"
+
     if on_progress:
-        on_progress({"stage": "cluster", "message": f"聚类完成，共生成 {k} 个相似簇", "done": total, "total": total})
-    return {"clustered": int(total), "n_clusters": int(k)}
+        on_progress({"stage": "cluster", "message": summary_msg, "done": total, "total": total})
+
+    return {
+        "clustered": valid_clustered,
+        "total_considered": int(total),
+        "initial_k": stats["initial_k"],
+        "n_clusters": stats["merged_k"],
+        "outliers": stats["outliers"],
+        "used_dino": used_dino,
+        "dino_weight": round(float(dino_weight), 3),
+        "merge_threshold": round(float(merge_threshold), 3),
+        "merge_linkage": merge_linkage,
+        "nn_sim_p50": stats["nn_sim_p50"],
+        "nn_sim_p90": stats["nn_sim_p90"],
+        "nn_sim_max": stats["nn_sim_max"],
+        "elapsed_sec": elapsed,
+        "message": summary_msg,
+    }
+
+
+def find_similar_clusters(
+    db: Database,
+    vectors: VectorStore,
+    cluster_id: int,
+    *,
+    limit: int = 12,
+    dino_weight: float = 0.45,
+    hide_nsfw: bool = True,
+    min_size: int = 2,
+) -> dict[str, Any]:
+    """Find top visually similar clusters to `cluster_id` using fused SigLIP2+DINOv2 centroid cosine similarity."""
+    if vectors.count == 0:
+        return {"cluster_id": cluster_id, "neighbors": []}
+
+    where = ["corrupted = 0", "cluster_id >= 0", "embedding_idx >= 0"]
+    if hide_nsfw:
+        where.append("nsfw_rating IN ('general', 'sensitive')")
+    where_sql = " AND ".join(where)
+
+    with db.read() as conn:
+        rows = conn.execute(f"SELECT id, cluster_id FROM images WHERE {where_sql}").fetchall()
+
+    if not rows:
+        return {"cluster_id": cluster_id, "neighbors": []}
+
+    id_to_idx = vectors.id_to_index_map()
+    cid_to_pos: dict[int, int] = {}
+    unique_cids: list[int] = []
+    emb_indices: list[int] = []
+    cid_positions: list[int] = []
+
+    for r in rows:
+        eidx = id_to_idx.get(int(r["id"]))
+        if eidx is None:
+            continue
+        cid = int(r["cluster_id"])
+        cpos = cid_to_pos.get(cid)
+        if cpos is None:
+            cpos = len(unique_cids)
+            cid_to_pos[cid] = cpos
+            unique_cids.append(cid)
+        emb_indices.append(eidx)
+        cid_positions.append(cpos)
+
+    if cluster_id not in cid_to_pos or len(unique_cids) < 2:
+        return {"cluster_id": cluster_id, "neighbors": []}
+
+    idx_arr = np.asarray(emb_indices, dtype=np.int64)
+    cpos_arr = np.asarray(cid_positions, dtype=np.int32)
+    order = np.argsort(idx_arr)
+    idx_arr = idx_arr[order]
+    cpos_arr = cpos_arr[order]
+
+    # Accumulate cluster centroids in chunks to keep memory minimal
+    n_c = len(unique_cids)
+    centroids: np.ndarray | None = None
+    counts = np.bincount(cpos_arr, minlength=n_c)
+
+    chunk_size = 65536
+    used_dino = False
+    for s in range(0, len(idx_arr), chunk_size):
+        e = min(s + chunk_size, len(idx_arr))
+        _, feat_chunk, chunk_dino = vectors.get_clustering_features(
+            dino_weight=dino_weight, indices=idx_arr[s:e]
+        )
+        used_dino = used_dino or chunk_dino
+        if centroids is None:
+            centroids = np.zeros((n_c, feat_chunk.shape[1]), dtype=np.float32)
+        np.add.at(centroids, cpos_arr[s:e], feat_chunk)
+
+    if centroids is None:
+        return {"cluster_id": cluster_id, "neighbors": []}
+
+    centroids = _l2_norm_rows(centroids)
+    target_pos = cid_to_pos[cluster_id]
+    sims = centroids @ centroids[target_pos]
+    sims[target_pos] = -2.0
+
+    # Filter out tiny clusters below min_size
+    if min_size > 1:
+        sims[counts < min_size] = -2.0
+
+    valid_candidates = np.where(sims > -1.5)[0]
+    if len(valid_candidates) == 0:
+        return {"cluster_id": cluster_id, "neighbors": []}
+
+    top_k = min(limit, len(valid_candidates))
+    top_local = valid_candidates[np.argsort(-sims[valid_candidates])[:top_k]]
+    top_cids = [unique_cids[int(p)] for p in top_local]
+    sim_by_cid = {unique_cids[int(p)]: round(float(sims[int(p)]), 4) for p in top_local}
+
+    # Hydrate neighbor metadata + preview thumbnails from SQLite
+    ph = ",".join("?" * len(top_cids))
+    with db.read() as conn:
+        meta_rows = conn.execute(
+            f"""
+            SELECT
+                cluster_id,
+                COUNT(*) AS count,
+                COALESCE(SUM(file_size), 0) AS total_bytes,
+                AVG(info_score) AS avg_info,
+                AVG(aesthetic_score) AS avg_aesthetic,
+                AVG(waste_score) AS avg_waste,
+                SUM(CASE WHEN user_status='keep' THEN 1 ELSE 0 END) AS keep_count,
+                SUM(CASE WHEN user_status='trash' THEN 1 ELSE 0 END) AS trash_count,
+                SUM(CASE WHEN user_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed_count,
+                MIN(primary_category) AS sample_category
+            FROM images
+            WHERE {where_sql} AND cluster_id IN ({ph})
+            GROUP BY cluster_id
+            """,
+            top_cids,
+        ).fetchall()
+        meta_map = {int(r["cluster_id"]): dict(r) for r in meta_rows}
+
+        neighbors: list[dict[str, Any]] = []
+        for cid in top_cids:
+            d = meta_map.get(cid)
+            if not d:
+                continue
+            thumbs = conn.execute(
+                f"""
+                SELECT id FROM images
+                WHERE {where_sql} AND cluster_id = ?
+                ORDER BY aesthetic_score DESC, id DESC LIMIT 6
+                """,
+                (cid,),
+            ).fetchall()
+            d["preview_ids"] = [int(t["id"]) for t in thumbs]
+            d["avg_info"] = round(float(d["avg_info"] or 0), 1)
+            d["avg_aesthetic"] = round(float(d["avg_aesthetic"] or 0), 1)
+            d["avg_waste"] = round(float(d["avg_waste"] or 0), 1)
+            d["similarity"] = sim_by_cid[cid]
+            neighbors.append(d)
+
+    return {
+        "cluster_id": cluster_id,
+        "used_dino": used_dino,
+        "neighbors": neighbors,
+    }
 
 
 def run_ocr_pipeline(

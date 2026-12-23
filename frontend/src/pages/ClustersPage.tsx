@@ -10,14 +10,20 @@ import {
   EyeOff,
   ArrowUpDown,
   RefreshCw,
+  SlidersHorizontal,
+  GitMerge,
+  X,
 } from "lucide-react";
 import { apiFetch, thumbUrl } from "../api";
+import { ClusterParamsPanel } from "../components/ClusterParamsPanel";
 import { LightboxModal } from "../components/LightboxModal";
-import { CATEGORY_LABELS, formatBytes, isNsfwRating } from "../types";
+import { CATEGORY_LABELS, formatBytes, isNsfwRating, JobState } from "../types";
 
 interface Props {
   active: boolean;
   privacyMode: boolean;
+  job?: JobState;
+  onRefreshJob?: () => void;
   onOpenClusterInGallery: (clusterId: number) => void;
   onOpenDupGroupInGallery: (dupGroupId: number) => void;
 }
@@ -34,6 +40,7 @@ const CLUSTERS_VIEW_STATE_KEY = "qqvault_clusters_view_state_v1";
 const CLUSTERS_PAGE_SIZE_OPTIONS = [18, 36, 60, 100, 200, 500] as const;
 const CLUSTER_PREVIEW_OPTIONS = [6, 9, 12, 18] as const;
 const DUP_PREVIEW_OPTIONS = [8, 12, 16, 24] as const;
+const CLUSTER_MIN_SIZE_OPTIONS = [2, 3, 5, 10, 20, 50] as const;
 
 const CLUSTER_SORT_OPTIONS = [
   { value: "count", label: "图片张数" },
@@ -60,6 +67,7 @@ interface SavedViewState {
   clusterPage: number;
   dupPage: number;
   category: string;
+  minSize: number;
   clusterSortBy: string;
   clusterSortDir: SortDir;
   dupSortBy: string;
@@ -108,6 +116,9 @@ function readInitialViewState(): SavedViewState {
     clusterPage: Math.max(1, Number(sessionState.clusterPage) || 1),
     dupPage: Math.max(1, Number(sessionState.dupPage) || 1),
     category: typeof sessionState.category === "string" ? sessionState.category : "all",
+    minSize: CLUSTER_MIN_SIZE_OPTIONS.includes(Number(sessionState.minSize) as any)
+      ? Number(sessionState.minSize)
+      : 2,
     clusterSortBy: validClusterSort(sessionState.clusterSortBy ?? sortPrefs.clusterSortBy),
     clusterSortDir: validDir(sessionState.clusterSortDir ?? sortPrefs.clusterSortDir),
     dupSortBy: validDupSort(sessionState.dupSortBy ?? sortPrefs.dupSortBy),
@@ -124,6 +135,8 @@ function readInitialViewState(): SavedViewState {
 export const ClustersPage: React.FC<Props> = ({
   active,
   privacyMode,
+  job,
+  onRefreshJob,
   onOpenClusterInGallery,
   onOpenDupGroupInGallery,
 }) => {
@@ -137,10 +150,19 @@ export const ClustersPage: React.FC<Props> = ({
   const [clusterPage, setClusterPage] = useState<number>(init.clusterPage);
   const [dupPage, setDupPage] = useState<number>(init.dupPage);
   const [category, setCategory] = useState<string>(init.category);
+  const [minSize, setMinSize] = useState<number>(init.minSize);
   const [clusterSortBy, setClusterSortBy] = useState<string>(init.clusterSortBy);
   const [clusterSortDir, setClusterSortDir] = useState<SortDir>(init.clusterSortDir);
   const [dupSortBy, setDupSortBy] = useState<string>(init.dupSortBy);
   const [dupSortDir, setDupSortDir] = useState<SortDir>(init.dupSortDir);
+  const [showParams, setShowParams] = useState<boolean>(false);
+
+  // Neighbor similar-clusters modal state
+  const [neighborTarget, setNeighborTarget] = useState<any | null>(null);
+  const [neighbors, setNeighbors] = useState<any[]>([]);
+  const [neighborsLoading, setNeighborsLoading] = useState<boolean>(false);
+  const [selectedNeighbors, setSelectedNeighbors] = useState<Set<number>>(new Set());
+  const [mergingNeighbors, setMergingNeighbors] = useState<boolean>(false);
 
   const [pageSize, setPageSize] = useState<number>(() =>
     readNumPref(CLUSTERS_PAGE_SIZE_KEY, CLUSTERS_PAGE_SIZE_OPTIONS, 36)
@@ -202,6 +224,7 @@ export const ClustersPage: React.FC<Props> = ({
         clusterPage,
         dupPage,
         category,
+        minSize,
         clusterSortBy,
         clusterSortDir,
         dupSortBy,
@@ -232,6 +255,7 @@ export const ClustersPage: React.FC<Props> = ({
       clusterPage,
       dupPage,
       category,
+      minSize,
       clusterSortBy,
       clusterSortDir,
       dupSortBy,
@@ -305,8 +329,11 @@ export const ClustersPage: React.FC<Props> = ({
           sort_dir: sortDir,
           preview_limit: String(previewLimit),
         });
-        if (reqMode === "clusters" && category !== "all") {
-          params.set("category", category);
+        if (reqMode === "clusters") {
+          params.set("min_size", String(minSize));
+          if (category !== "all") {
+            params.set("category", category);
+          }
         }
         const endpoint = reqMode === "clusters" ? "/api/clusters" : "/api/duplicates";
         const res = await apiFetch(`${endpoint}?${params.toString()}`);
@@ -326,7 +353,7 @@ export const ClustersPage: React.FC<Props> = ({
         }
       }
     },
-    [mode, page, pageSize, privacyMode, sortBy, sortDir, previewLimit, category, setPage]
+    [mode, page, pageSize, privacyMode, sortBy, sortDir, previewLimit, category, minSize, setPage]
   );
 
   // Fetch when query parameters change (while visible)
@@ -334,7 +361,23 @@ export const ClustersPage: React.FC<Props> = ({
     if (!active) return;
     const isSameModeData = data.mode === mode && data.items.length > 0;
     load(isSameModeData);
-  }, [mode, page, pageSize, privacyMode, sortBy, sortDir, previewLimit, category]);
+  }, [mode, page, pageSize, privacyMode, sortBy, sortDir, previewLimit, category, minSize]);
+
+  // Auto-refresh list once a re-clustering job finishes
+  const lastClusterDoneIdRef = useRef<string | null>(null);
+  const gpuLane = job?.lanes?.gpu || job;
+  useEffect(() => {
+    if (
+      active &&
+      gpuLane?.kind === "cluster" &&
+      gpuLane?.status === "done" &&
+      gpuLane?.job_id &&
+      gpuLane.job_id !== lastClusterDoneIdRef.current
+    ) {
+      lastClusterDoneIdRef.current = gpuLane.job_id;
+      load(true);
+    }
+  }, [active, gpuLane?.kind, gpuLane?.status, gpuLane?.job_id, load]);
 
   // Restore exact scroll position & silently refresh counts when switching back to this tab
   useLayoutEffect(() => {
@@ -415,6 +458,91 @@ export const ClustersPage: React.FC<Props> = ({
     setCategory(nextCategory);
     setClusterPage(1);
     resetCurrentScroll();
+  };
+
+  const handleMinSizeChange = (nextMinSize: number) => {
+    setMinSize(nextMinSize);
+    setClusterPage(1);
+    resetCurrentScroll();
+  };
+
+  const openNeighborModal = async (clusterItem: any) => {
+    setNeighborTarget(clusterItem);
+    setNeighbors([]);
+    setSelectedNeighbors(new Set());
+    setNeighborsLoading(true);
+    try {
+      const res = await apiFetch(
+        `/api/clusters/${clusterItem.cluster_id}/neighbors?limit=16&hide_nsfw=${privacyMode}&min_size=${minSize}`
+      );
+      setNeighbors(res.neighbors || []);
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setNeighborsLoading(false);
+    }
+  };
+
+  const toggleNeighborSel = (cid: number) => {
+    setSelectedNeighbors((prev) => {
+      const next = new Set(prev);
+      if (next.has(cid)) next.delete(cid);
+      else next.add(cid);
+      return next;
+    });
+  };
+
+  const handleMergeSelectedNeighbors = async () => {
+    if (!neighborTarget || selectedNeighbors.size === 0) return;
+    setMergingNeighbors(true);
+    try {
+      const sourceIds = Array.from(selectedNeighbors);
+      const res = await apiFetch("/api/clusters/merge", {
+        method: "POST",
+        body: JSON.stringify({
+          target_cluster_id: neighborTarget.cluster_id,
+          source_cluster_ids: sourceIds,
+        }),
+      });
+      setSelectedNeighbors(new Set());
+      load(true);
+      // Reload remaining neighbors for the updated target cluster
+      const refreshed = await apiFetch(
+        `/api/clusters/${neighborTarget.cluster_id}/neighbors?limit=16&hide_nsfw=${privacyMode}&min_size=${minSize}`
+      );
+      setNeighbors(refreshed.neighbors || []);
+      setNeighborTarget((prev: any) => (prev ? { ...prev, count: (prev.count || 0) + (res.moved || 0) } : prev));
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setMergingNeighbors(false);
+    }
+  };
+
+  const handleTrashSelectedNeighbors = async () => {
+    if (selectedNeighbors.size === 0) return;
+    if (!window.confirm(`确定将勾选的 ${selectedNeighbors.size} 个相似簇全部标记为「待删」吗？`)) return;
+    setMergingNeighbors(true);
+    try {
+      for (const cid of Array.from(selectedNeighbors)) {
+        await apiFetch("/api/images/batch-status-filter", {
+          method: "POST",
+          body: JSON.stringify({ cluster_id: cid, status: "trash" }),
+        });
+      }
+      setSelectedNeighbors(new Set());
+      load(true);
+      if (neighborTarget) {
+        const refreshed = await apiFetch(
+          `/api/clusters/${neighborTarget.cluster_id}/neighbors?limit=16&hide_nsfw=${privacyMode}&min_size=${minSize}`
+        );
+        setNeighbors(refreshed.neighbors || []);
+      }
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setMergingNeighbors(false);
+    }
   };
 
   const handlePageChange = (nextPage: number) => {
@@ -515,6 +643,20 @@ export const ClustersPage: React.FC<Props> = ({
                 <RefreshCw className="h-3 w-3 animate-spin" /> 同步中
               </span>
             )}
+            {mode === "clusters" && (
+              <button
+                type="button"
+                onClick={() => setShowParams((v) => !v)}
+                className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                  showParams
+                    ? "border-indigo-500 bg-indigo-600/25 text-indigo-200"
+                    : "border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-indigo-500/60 hover:bg-zinc-800"
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-indigo-400" />
+                {showParams ? "收起聚类参数" : "聚类参数 / 重聚"}
+              </button>
+            )}
             <div className="flex rounded-lg border border-zinc-800 bg-zinc-900 p-1 text-xs">
               <button
                 onClick={() => handleModeSwitch("clusters")}
@@ -549,19 +691,35 @@ export const ClustersPage: React.FC<Props> = ({
             </span>
 
             {mode === "clusters" && (
-              <select
-                value={category}
-                onChange={(e) => handleCategoryChange(e.target.value)}
-                className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
-                title="按图像大类筛选"
-              >
-                <option value="all">全部大类</option>
-                {Object.entries(CATEGORY_LABELS).map(([k, lbl]) => (
-                  <option key={k} value={k}>
-                    {lbl}
-                  </option>
-                ))}
-              </select>
+              <>
+                <select
+                  value={category}
+                  onChange={(e) => handleCategoryChange(e.target.value)}
+                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                  title="按图像大类筛选"
+                >
+                  <option value="all">全部大类</option>
+                  {Object.entries(CATEGORY_LABELS).map(([k, lbl]) => (
+                    <option key={k} value={k}>
+                      {lbl}
+                    </option>
+                  ))}
+                </select>
+                <label className="flex items-center gap-1 text-zinc-400" title="仅显示至少包含这么多张图的簇">
+                  <span>最少</span>
+                  <select
+                    value={minSize}
+                    onChange={(e) => handleMinSizeChange(Number(e.target.value))}
+                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                  >
+                    {CLUSTER_MIN_SIZE_OPTIONS.map((n) => (
+                      <option key={n} value={n}>
+                        ≥ {n} 张
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </>
             )}
 
             {hasLastVisitedOnPage && (
@@ -632,6 +790,18 @@ export const ClustersPage: React.FC<Props> = ({
             </label>
           </div>
         </div>
+
+        {/* Collapsible Detailed Clustering Parameter Tuning Panel */}
+        {mode === "clusters" && showParams && (
+          <div className="mx-auto w-full max-w-[1800px] pt-1">
+            <ClusterParamsPanel
+              job={job}
+              onRefreshJob={onRefreshJob}
+              compact
+              onClose={() => setShowParams(false)}
+            />
+          </div>
+        )}
       </div>
 
       {/* Scrollable Grid Body */}
@@ -717,18 +887,25 @@ export const ClustersPage: React.FC<Props> = ({
                         onClick={() => openClusterInGallery(g.cluster_id)}
                         className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-zinc-800 py-1.5 text-zinc-200 hover:bg-zinc-700"
                       >
-                        查看明细{g.count > previewIds.length ? ` (${g.count} 张)` : ""}
+                        明细{g.count > previewIds.length ? ` (${g.count})` : ""}
                         <ArrowRight className="h-3.5 w-3.5" />
                       </button>
                       <button
+                        onClick={() => openNeighborModal(g)}
+                        title="查找被拆散到其他簇的相似簇，支持一键合并"
+                        className="flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-600/20 px-2 py-1.5 text-indigo-200 hover:bg-indigo-600/35"
+                      >
+                        <GitMerge className="h-3.5 w-3.5" /> 相似簇
+                      </button>
+                      <button
                         onClick={() => markCluster(g.cluster_id, "keep")}
-                        className="flex items-center gap-1 rounded-lg bg-emerald-600/80 px-2.5 py-1.5 text-white hover:bg-emerald-500"
+                        className="flex items-center gap-1 rounded-lg bg-emerald-600/80 px-2 py-1.5 text-white hover:bg-emerald-500"
                       >
                         <Check className="h-3.5 w-3.5" /> 全留
                       </button>
                       <button
                         onClick={() => markCluster(g.cluster_id, "trash")}
-                        className="flex items-center gap-1 rounded-lg bg-rose-600/80 px-2.5 py-1.5 text-white hover:bg-rose-500"
+                        className="flex items-center gap-1 rounded-lg bg-rose-600/80 px-2 py-1.5 text-white hover:bg-rose-500"
                       >
                         <Trash2 className="h-3.5 w-3.5" /> 全删
                       </button>
@@ -880,6 +1057,173 @@ export const ClustersPage: React.FC<Props> = ({
           </div>
         </div>
       </div>
+
+      {/* Neighbor Similar Clusters & Merge Modal */}
+      {neighborTarget && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setNeighborTarget(null)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-zinc-700 bg-zinc-950 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-5 py-3.5">
+              <div>
+                <h2 className="flex items-center gap-2 text-sm font-bold text-white">
+                  <GitMerge className="h-4 w-4 text-indigo-400" />
+                  与「簇 #{neighborTarget.cluster_id}」（{neighborTarget.count} 张）最相似的其他簇
+                </h2>
+                <p className="mt-0.5 text-[11px] text-zinc-400">
+                  按当前 SigLIP2+DINOv2 融合质心余弦相似度排序，可勾选拆散的相邻簇一键合并到当前簇
+                </p>
+              </div>
+              <button
+                onClick={() => setNeighborTarget(null)}
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/70 px-5 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedNeighbors(new Set(neighbors.filter((n) => n.similarity >= 0.8).map((n) => n.cluster_id)))
+                  }
+                  className="rounded bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700"
+                >
+                  勾选相似度 ≥ 80%
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedNeighbors(new Set(neighbors.filter((n) => n.similarity >= 0.75).map((n) => n.cluster_id)))
+                  }
+                  className="rounded bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700"
+                >
+                  勾选相似度 ≥ 75%
+                </button>
+                {selectedNeighbors.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedNeighbors(new Set())}
+                    className="text-zinc-400 hover:text-zinc-200"
+                  >
+                    清空勾选
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-zinc-400">已勾选 {selectedNeighbors.size} 簇</span>
+                <button
+                  type="button"
+                  disabled={selectedNeighbors.size === 0 || mergingNeighbors}
+                  onClick={handleMergeSelectedNeighbors}
+                  className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1 font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+                >
+                  <GitMerge className="h-3.5 w-3.5" /> 合并到簇 #{neighborTarget.cluster_id}
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedNeighbors.size === 0 || mergingNeighbors}
+                  onClick={handleTrashSelectedNeighbors}
+                  className="flex items-center gap-1 rounded-lg bg-rose-600/85 px-3 py-1 font-medium text-white hover:bg-rose-500 disabled:opacity-40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> 勾选簇全删
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4">
+              {neighborsLoading ? (
+                <div className="py-12 text-center text-xs text-zinc-400">正在计算全库质心相似度...</div>
+              ) : neighbors.length === 0 ? (
+                <div className="py-12 text-center text-xs text-zinc-500">没有找到其他可比较的相似簇</div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+                  {neighbors.map((nb: any) => {
+                    const checked = selectedNeighbors.has(nb.cluster_id);
+                    const simPct = (nb.similarity * 100).toFixed(1);
+                    return (
+                      <div
+                        key={nb.cluster_id}
+                        onClick={() => toggleNeighborSel(nb.cluster_id)}
+                        className={`cursor-pointer rounded-xl border p-2.5 transition ${
+                          checked
+                            ? "border-indigo-500 bg-indigo-950/25 ring-1 ring-indigo-500/40"
+                            : "border-zinc-800 bg-zinc-900/70 hover:border-zinc-600"
+                        }`}
+                      >
+                        <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+                          <label
+                            className="flex cursor-pointer items-center gap-1.5 font-semibold text-zinc-100"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleNeighborSel(nb.cluster_id)}
+                              className="accent-indigo-500"
+                            />
+                            <span>
+                              簇 #{nb.cluster_id} ({nb.count} 张)
+                            </span>
+                          </label>
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                              nb.similarity >= 0.8
+                                ? "bg-emerald-500/20 text-emerald-300"
+                                : nb.similarity >= 0.72
+                                ? "bg-amber-500/20 text-amber-300"
+                                : "bg-zinc-800 text-zinc-300"
+                            }`}
+                          >
+                            {simPct}% 相似
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {(nb.preview_ids || []).map((pid: number) => (
+                            <img
+                              key={pid}
+                              src={thumbUrl(pid)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setLightboxId(pid);
+                              }}
+                              className="h-16 w-full rounded bg-zinc-950 object-cover"
+                              loading="lazy"
+                            />
+                          ))}
+                        </div>
+                        <div className="mt-1.5 flex items-center justify-between text-[10px] text-zinc-400">
+                          <span>
+                            {CATEGORY_LABELS[nb.sample_category] || nb.sample_category} · {formatBytes(nb.total_bytes)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setNeighborTarget(null);
+                              openClusterInGallery(nb.cluster_id);
+                            }}
+                            className="text-indigo-400 hover:text-indigo-300"
+                          >
+                            看明细 →
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       <LightboxModal
         imageId={lightboxId}

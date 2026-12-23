@@ -15,7 +15,7 @@ import {
   ChevronRight,
 } from "lucide-react";
 import { apiFetch, sampleItemImgUrl, thumbUrl } from "../api";
-import { formatBytes, isNsfwRating, SampleItem, SampleProject } from "../types";
+import { formatBytes, isNsfwRating, SampleItem, SampleProject, STATUS_LABELS } from "../types";
 
 interface Props {
   privacyMode: boolean;
@@ -128,6 +128,7 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode }) => {
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState("");
   const [minScore, setMinScore] = useState<number>(0.55);
+  const [applyWithTag, setApplyWithTag] = useState<boolean>(true);
   const [page, setPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(() => {
     try {
@@ -232,21 +233,57 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode }) => {
     loadProjects();
   };
 
-  const applyHits = async (markKeep: boolean) => {
+  const applyHits = async (targetStatus: "keep" | "trash" | "none") => {
     if (!activeProject) return;
     const matchedIds = results.filter((r) => r.match_score >= minScore).map((r) => r.id);
     if (!matchedIds.length) {
       alert("当前分数阈值以上没有图片，请调低阈值");
       return;
     }
-    if (!window.confirm(`将为分数 ≥ ${(minScore * 100).toFixed(0)}% 的 ${matchedIds.length} 张图批量打上标签 #${activeProject.name}${markKeep ? " 并标记为【保留】" : ""}，确认？`)) {
+    const actionLabel =
+      targetStatus === "keep"
+        ? "标记为【保留】"
+        : targetStatus === "trash"
+        ? "标记为【待删/丢弃】"
+        : "仅打标签（不改审核状态）";
+    const tagHint = applyWithTag || targetStatus === "none" ? `并打上标签 #${activeProject.name}` : "（不打标签）";
+    if (
+      !window.confirm(
+        `将对分数 ≥ ${(minScore * 100).toFixed(0)}% 的 ${matchedIds.length} 张图执行：${actionLabel}${tagHint}，确认？`
+      )
+    ) {
       return;
     }
     const res = await apiFetch(`/api/samples/projects/${activeProject.id}/apply`, {
       method: "POST",
-      body: JSON.stringify({ image_ids: matchedIds, mark_keep: markKeep }),
+      body: JSON.stringify({
+        image_ids: matchedIds,
+        target_status: targetStatus,
+        mark_keep: targetStatus === "keep",
+        add_tag: targetStatus === "none" ? true : applyWithTag,
+      }),
     });
-    alert(`完成！已打标 ${res.tagged} 张，标记保留 ${res.kept} 张。`);
+    if (targetStatus === "keep" || targetStatus === "trash") {
+      const idSet = new Set(matchedIds);
+      setResults((prev) => prev.map((r) => (idSet.has(r.id) ? { ...r, user_status: targetStatus } : r)));
+    }
+    alert(
+      `完成！${res.tagged ? `已打标 ${res.tagged} 张` : "未打标签"}${
+        targetStatus === "keep"
+          ? `，标记保留 ${res.kept} 张`
+          : targetStatus === "trash"
+          ? `，标记待删/丢弃 ${res.trashed} 张`
+          : ""
+      }。`
+    );
+  };
+
+  const setSingleStatus = async (imageId: number, status: "keep" | "trash" | "unreviewed") => {
+    await apiFetch("/api/images/batch-status", {
+      method: "POST",
+      body: JSON.stringify({ image_ids: [imageId], status }),
+    });
+    setResults((prev) => prev.map((r) => (r.id === imageId ? { ...r, user_status: status } : r)));
   };
 
   const filteredResults = results.filter((r) => r.match_score >= minScore);
@@ -426,11 +463,26 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode }) => {
                       ))}
                     </select>
                   </label>
+                  <label className="flex cursor-pointer items-center gap-1.5 text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={applyWithTag}
+                      onChange={(e) => setApplyWithTag(e.target.checked)}
+                      className="accent-indigo-500"
+                    />
+                    <span>同时打标签 #{activeProject.name}</span>
+                  </label>
                   <button
-                    onClick={() => applyHits(true)}
+                    onClick={() => applyHits("keep")}
                     className="flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-500"
                   >
-                    <Check className="h-3.5 w-3.5" /> 阈值以上全部打标并保留 ({filteredResults.length})
+                    <Check className="h-3.5 w-3.5" /> 阈值以上保留 ({filteredResults.length})
+                  </button>
+                  <button
+                    onClick={() => applyHits("trash")}
+                    className="flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 font-medium text-white hover:bg-rose-500"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> 阈值以上丢弃/待删 ({filteredResults.length})
                   </button>
                 </div>
               </div>
@@ -462,6 +514,15 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode }) => {
                         <span className="absolute right-1.5 top-1.5 rounded bg-indigo-600/80 px-1.5 py-0.5 text-[10px] text-white">
                           {r.best_tile_label}
                         </span>
+                        {r.user_status && r.user_status !== "unreviewed" && (
+                          <span
+                            className={`absolute bottom-1.5 left-1.5 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              (STATUS_LABELS[r.user_status] || STATUS_LABELS.unreviewed).color
+                            }`}
+                          >
+                            {(STATUS_LABELS[r.user_status] || STATUS_LABELS.unreviewed).label}
+                          </span>
+                        )}
                       </div>
                       <div className="p-2 text-[10px]">
                         <div className="mb-1.5 flex justify-between text-zinc-400">
@@ -484,6 +545,28 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode }) => {
                             }`}
                           >
                             <ThumbsDown className="h-3 w-3" /> 误报
+                          </button>
+                        </div>
+                        <div className="mt-1 grid grid-cols-2 gap-1">
+                          <button
+                            onClick={() => setSingleStatus(r.id, r.user_status === "keep" ? "unreviewed" : "keep")}
+                            className={`flex items-center justify-center gap-0.5 rounded py-0.5 ${
+                              r.user_status === "keep"
+                                ? "bg-emerald-600/90 text-white"
+                                : "bg-zinc-900 text-zinc-400 hover:bg-emerald-600/30 hover:text-emerald-200"
+                            }`}
+                          >
+                            <Check className="h-2.5 w-2.5" /> 保留
+                          </button>
+                          <button
+                            onClick={() => setSingleStatus(r.id, r.user_status === "trash" ? "unreviewed" : "trash")}
+                            className={`flex items-center justify-center gap-0.5 rounded py-0.5 ${
+                              r.user_status === "trash"
+                                ? "bg-rose-600/90 text-white"
+                                : "bg-zinc-900 text-zinc-400 hover:bg-rose-600/30 hover:text-rose-200"
+                            }`}
+                          >
+                            <Trash2 className="h-2.5 w-2.5" /> 丢弃
                           </button>
                         </div>
                       </div>
