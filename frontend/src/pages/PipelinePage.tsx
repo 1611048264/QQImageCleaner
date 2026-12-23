@@ -119,6 +119,7 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
         ocr_use_gpu: configDraft.ocr_use_gpu !== false,
         batch_size_embed: Number(configDraft.batch_size_embed || 64),
         batch_size_tagger: Number(configDraft.batch_size_tagger || 48),
+        scan_workers: Number(configDraft.scan_workers || 8),
         thermal_throttle_ms: Number(configDraft.thermal_throttle_ms || 0),
         hf_mirror: hfMirror,
         skip_ntqq_thumb_if_ori_exists: !!configDraft.skip_ntqq_thumb_if_ori_exists,
@@ -762,11 +763,35 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
               />
             </label>
             <label className="space-y-1">
-              <span className="text-zinc-400">特征提取 Batch Size (8G卡推荐 64)</span>
+              <span className="text-zinc-400">特征提取 Batch Size (8G卡推荐 64~128)</span>
               <input
                 type="number"
+                min={8}
+                max={256}
                 value={configDraft.batch_size_embed || 64}
                 onChange={(e) => setConfigDraft({ ...configDraft, batch_size_embed: e.target.value })}
+                className="w-full rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-zinc-400">解码/预处理并发线程 (推荐 8~16 喂满GPU)</span>
+              <input
+                type="number"
+                min={2}
+                max={32}
+                value={configDraft.scan_workers || 8}
+                onChange={(e) => setConfigDraft({ ...configDraft, scan_workers: e.target.value })}
+                className="w-full rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-zinc-400">打标/分级 Batch Size (推荐 48~96)</span>
+              <input
+                type="number"
+                min={8}
+                max={256}
+                value={configDraft.batch_size_tagger || 48}
+                onChange={(e) => setConfigDraft({ ...configDraft, batch_size_tagger: e.target.value })}
                 className="w-full rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
               />
             </label>
@@ -774,6 +799,8 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
               <span className="text-zinc-400">防过热批次间隔 (毫秒, 0=全速)</span>
               <input
                 type="number"
+                min={0}
+                max={500}
                 value={configDraft.thermal_throttle_ms || 0}
                 onChange={(e) => setConfigDraft({ ...configDraft, thermal_throttle_ms: e.target.value })}
                 className="w-full rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"

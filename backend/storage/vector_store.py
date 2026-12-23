@@ -162,6 +162,8 @@ class VectorStore:
         siglip_vecs: np.ndarray,
         dino_vecs: np.ndarray | None = None,
         tile_vecs: np.ndarray | None = None,
+        *,
+        flush_disk: bool = True,
     ) -> list[int]:
         """Append normalized embeddings and return assigned embedding_idx list."""
         n = len(image_ids)
@@ -192,7 +194,8 @@ class VectorStore:
                 self._tiles[start:end] = 0
 
             self.count = end
-            self.flush()
+            if flush_disk:
+                self.flush()
             self._save_meta()
             return list(range(start, end))
 
@@ -200,6 +203,11 @@ class VectorStore:
         for arr in (self._siglip, self._dino, self._tiles, self._ids):
             if arr is not None:
                 arr.flush()
+
+    def flush_and_save(self) -> None:
+        with self._lock:
+            self.flush()
+            self._save_meta()
 
     def id_to_index_map(self) -> dict[int, int]:
         with self._lock:

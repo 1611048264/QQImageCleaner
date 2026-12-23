@@ -141,7 +141,7 @@ def build_ort_session(
         opts.graph_optimization_level = opt_level
         opts.enable_mem_pattern = True
         opts.enable_mem_reuse = True
-        opts.intra_op_num_threads = max(2, min(8, (os.cpu_count() or 4)))
+        opts.intra_op_num_threads = 2 if use_gpu else max(2, min(8, (os.cpu_count() or 4)))
         try:
             if disabled_opts:
                 return ort.InferenceSession(
@@ -191,6 +191,34 @@ def _run_oom_safe(
                 continue
             raise
     return np.concatenate(parts, axis=0)
+
+
+def _run_oom_safe_array(
+    arr: np.ndarray,
+    get_mb: Callable[[], int],
+    set_mb: Callable[[int], None],
+    fn: Callable[[np.ndarray], np.ndarray],
+) -> np.ndarray:
+    """Run micro-batched inference directly on a pre-built contiguous numpy tensor with CUDA OOM backoff."""
+    n = int(arr.shape[0])
+    if n == 0:
+        return np.empty((0, 0), dtype=np.float32)
+    parts: list[np.ndarray] = []
+    pos = 0
+    while pos < n:
+        mb = max(1, get_mb())
+        sub = arr[pos : pos + mb]
+        try:
+            parts.append(fn(sub))
+            pos += int(sub.shape[0])
+        except Exception as exc:
+            if _is_cuda_oom_error(exc) and mb > 1:
+                new_mb = max(1, mb // 2)
+                set_mb(new_mb)
+                gc.collect()
+                continue
+            raise
+    return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
 
 
 def _match_input_dtype(arr: np.ndarray, session: ort.InferenceSession, input_idx: int = 0) -> np.ndarray:
@@ -285,6 +313,222 @@ def _iter_prefetched_batches(
         t.join(timeout=2.0)
 
 
+_DINO_MEAN_255 = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1) * 255.0
+_DINO_INV_STD_255 = (1.0 / (np.array([0.229, 0.224, 0.225], dtype=np.float32) * 255.0)).reshape(1, 3, 1, 1)
+
+
+def _decode_fast_rgb_array(path: str, width: int = 0, height: int = 0) -> np.ndarray | None:
+    """
+    GIL-free C++ OpenCV image decoder with native EXIF orientation + fast JPEG DCT downscaling
+    for multi-megapixel photos (4x-8x faster than PIL, falls back to PIL for animated/exotic formats).
+    """
+    try:
+        raw = Path(path).read_bytes()
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        is_jpeg = len(raw) >= 2 and raw[0] == 0xFF and raw[1] == 0xD8
+        max_dim = max(int(width or 0), int(height or 0))
+        if is_jpeg and max_dim >= 2400:
+            flag = cv2.IMREAD_REDUCED_COLOR_4
+        elif is_jpeg and max_dim >= 1200:
+            flag = cv2.IMREAD_REDUCED_COLOR_2
+        else:
+            flag = cv2.IMREAD_COLOR
+        bgr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), flag)
+        if bgr is not None and bgr.size > 0:
+            if bgr.ndim == 2:
+                return cv2.cvtColor(bgr, cv2.COLOR_GRAY2RGB)
+            if bgr.shape[2] == 4:
+                return cv2.cvtColor(bgr, cv2.COLOR_BGRA2RGB)
+            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    except Exception:
+        pass
+    im = _open_rgb_safe(path)
+    return np.asarray(im, dtype=np.uint8) if im is not None else None
+
+
+def _prepare_wd14_u8_bgr(rgb: np.ndarray, size: int = 448) -> np.ndarray:
+    """Fast OpenCV white-pad to square + resize + RGB->BGR (uint8) for WD14 v3."""
+    h, w = rgb.shape[:2]
+    max_dim = max(h, w)
+    if h != w:
+        top = (max_dim - h) // 2
+        bottom = max_dim - h - top
+        left = (max_dim - w) // 2
+        right = max_dim - w - left
+        sq = cv2.copyMakeBorder(rgb, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+    else:
+        sq = rgb
+    interp = cv2.INTER_AREA if max_dim > size else cv2.INTER_LINEAR
+    resized = cv2.resize(sq, (size, size), interpolation=interp)
+    return resized[:, :, ::-1]  # RGB -> BGR
+
+
+def _iter_prefetched_tensors(
+    rows: list[Any],
+    batch_size: int,
+    workers: int,
+    *,
+    need_siglip: bool = False,
+    siglip_dtype: Any = np.float16,
+    need_dino5: bool = False,
+    dino_dtype: Any = np.float16,
+    need_wd14: bool = False,
+    wd14_size: int = 448,
+    wd14_dtype: Any = np.float32,
+    stop_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
+    prefetch: int = 4,
+) -> Iterator[dict[str, Any]]:
+    """
+    Zero-stall multi-core CPU producer -> GPU consumer tensor pipeline:
+      - Decodes & OpenCV-resizes all crops/tiles on multi-core worker threads (GIL-free C++!)
+      - Converts uint8 batches into contiguous target-dtype (FP16/FP32) NCHW/NHWC tensors OFF the GPU thread
+      - Keeps 2 batches in-flight simultaneously so giant PNG stragglers never starve the GPU!
+    """
+    q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=max(2, prefetch))
+    need_224 = need_siglip or need_dino5
+    max_workers = max(4, min(24, int(workers or 8)))
+
+    def worker_fn(r: Any) -> tuple[Any, np.ndarray | None, tuple[np.ndarray, ...] | None, np.ndarray | None]:
+        try:
+            w_hint = int(r["width"]) if "width" in r.keys() else 0
+            h_hint = int(r["height"]) if "height" in r.keys() else 0
+        except Exception:
+            w_hint = h_hint = 0
+        rgb = _decode_fast_rgb_array(r["path"], w_hint, h_hint)
+        if rgb is None:
+            return r, None, None, None
+        h, w = rgb.shape[:2]
+        interp_g = cv2.INTER_AREA if max(h, w) > 224 else cv2.INTER_LINEAR
+        g224 = cv2.resize(rgb, (224, 224), interpolation=interp_g) if need_224 else None
+        dino5 = None
+        if need_dino5 and g224 is not None:
+            cw = max(16, int(w * 0.62))
+            ch = max(16, int(h * 0.62))
+            interp_t = cv2.INTER_AREA if max(cw, ch) > 224 else cv2.INTER_LINEAR
+            t0 = cv2.resize(rgb[0:ch, 0:cw], (224, 224), interpolation=interp_t)
+            t1 = cv2.resize(rgb[0:ch, max(0, w - cw) : w], (224, 224), interpolation=interp_t)
+            t2 = cv2.resize(rgb[max(0, h - ch) : h, 0:cw], (224, 224), interpolation=interp_t)
+            t3 = cv2.resize(rgb[max(0, h - ch) : h, max(0, w - cw) : w], (224, 224), interpolation=interp_t)
+            dino5 = (g224, t0, t1, t2, t3)
+        wd_u8 = _prepare_wd14_u8_bgr(rgb, wd14_size) if need_wd14 else None
+        return r, g224, dino5, wd_u8
+
+    def pack_batch(
+        results: list[tuple[Any, np.ndarray | None, tuple[np.ndarray, ...] | None, np.ndarray | None]],
+    ) -> dict[str, Any]:
+        valid_rows: list[Any] = []
+        corrupt_ids: list[int] = []
+        g_list: list[np.ndarray] = []
+        d5_list: list[np.ndarray] = []
+        w_list: list[np.ndarray] = []
+
+        for r, g224, dino5, wd_u8 in results:
+            if (need_224 and g224 is None) or (need_wd14 and wd_u8 is None):
+                corrupt_ids.append(int(r["id"]))
+                continue
+            valid_rows.append(r)
+            if need_siglip and g224 is not None:
+                g_list.append(g224)
+            if need_dino5 and dino5 is not None:
+                d5_list.extend(dino5)
+            if need_wd14 and wd_u8 is not None:
+                w_list.append(wd_u8)
+
+        sig_tensor = None
+        if need_siglip and g_list:
+            g_u8 = np.stack(g_list, axis=0)  # (N, 224, 224, 3)
+            sig_f32 = np.transpose(g_u8, (0, 3, 1, 2)).astype(np.float32) * (1.0 / 127.5) - 1.0
+            sig_tensor = np.ascontiguousarray(sig_f32.astype(siglip_dtype, copy=False))
+
+        dino5_tensor = None
+        if need_dino5 and d5_list:
+            d5_u8 = np.stack(d5_list, axis=0)  # (5N, 224, 224, 3)
+            d5_f32 = (np.transpose(d5_u8, (0, 3, 1, 2)).astype(np.float32) - _DINO_MEAN_255) * _DINO_INV_STD_255
+            dino5_tensor = np.ascontiguousarray(d5_f32.astype(dino_dtype, copy=False)).reshape(len(valid_rows), 5, 3, 224, 224)
+
+        wd_tensor = None
+        if need_wd14 and w_list:
+            w_u8 = np.stack(w_list, axis=0)  # (N, 448, 448, 3) BGR
+            wd_tensor = np.ascontiguousarray(w_u8.astype(wd14_dtype, copy=False))
+
+        return {
+            "rows": valid_rows,
+            "corrupt_ids": corrupt_ids,
+            "total_in_batch": len(results),
+            "siglip": sig_tensor,
+            "dino5": dino5_tensor,
+            "wd14": wd_tensor,
+        }
+
+    def producer() -> None:
+        try:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                starts = list(range(0, len(rows), batch_size))
+                # Submit 1 batch ahead so workers overlap across batch boundaries without straggler stalls
+                pending_futs: list[list[Any]] = []
+                next_s_idx = 0
+
+                def submit_next() -> bool:
+                    nonlocal next_s_idx
+                    if next_s_idx >= len(starts) or (stop_event and stop_event.is_set()):
+                        return False
+                    st = starts[next_s_idx]
+                    next_s_idx += 1
+                    chunk = rows[st : st + batch_size]
+                    pending_futs.append([pool.submit(worker_fn, r) for r in chunk])
+                    return True
+
+                submit_next()
+                submit_next()
+
+                while pending_futs:
+                    if stop_event and stop_event.is_set():
+                        break
+                    while pause_event and pause_event.is_set():
+                        if stop_event and stop_event.is_set():
+                            return
+                        time.sleep(0.2)
+                    cur_futs = pending_futs.pop(0)
+                    submit_next()
+                    results = [f.result() for f in cur_futs]
+                    packed = pack_batch(results)
+                    while not (stop_event and stop_event.is_set()):
+                        try:
+                            q.put(packed, timeout=0.25)
+                            break
+                        except queue.Full:
+                            continue
+        finally:
+            while True:
+                try:
+                    q.put(None, timeout=0.25)
+                    break
+                except queue.Full:
+                    if stop_event and stop_event.is_set():
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            pass
+
+    t = threading.Thread(target=producer, name="tensor-prefetch-producer", daemon=True)
+    t.start()
+    try:
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            if stop_event and stop_event.is_set():
+                break
+            yield item
+    finally:
+        t.join(timeout=2.0)
+
+
 def preprocess_siglip_rgb(img: Image.Image, size: int = 224) -> np.ndarray:
     """Resize RGB image to (3, 224, 224) normalized to [-1, 1] for SigLIP 2."""
     resized = img.resize((size, size), Image.Resampling.BILINEAR)
@@ -357,6 +601,7 @@ class SigLIP2Engine:
         self.tokenizer: Tokenizer | None = None
         self.vision_in = ""
         self.vision_outs: list[str] = []
+        self.vision_dtype: Any = np.float32
         self.text_in = ""
         self.text_outs: list[str] = []
         self.max_len = 64
@@ -367,6 +612,9 @@ class SigLIP2Engine:
             )
             self.vision_in = self.vision_sess.get_inputs()[0].name
             self.vision_outs = [o.name for o in self.vision_sess.get_outputs()]
+            self.vision_dtype = (
+                np.float16 if "float16" in self.vision_sess.get_inputs()[0].type else np.float32
+            )
         if load_text:
             self._ensure_text()
 
@@ -401,14 +649,25 @@ class SigLIP2Engine:
         shape = self.text_sess.get_inputs()[0].shape
         self.max_len = int(shape[1]) if len(shape) > 1 and isinstance(shape[1], int) else 64
 
-    def _encode_vision_chunk(self, sub: list[Image.Image]) -> np.ndarray:
+    def _encode_vision_tensor_chunk(self, sub_arr: np.ndarray) -> np.ndarray:
         assert self.vision_sess is not None
-        batch = np.stack([preprocess_siglip_rgb(im) for im in sub], axis=0)
-        inp = _match_input_dtype(batch, self.vision_sess, 0)
+        inp = sub_arr if sub_arr.dtype == self.vision_dtype else sub_arr.astype(self.vision_dtype, copy=False)
         outs = self.vision_sess.run(None, {self.vision_in: inp})
         emb = _extract_embedding_output(outs, self.vision_outs)
         norms = np.maximum(np.linalg.norm(emb, axis=-1, keepdims=True), 1e-8)
         return emb / norms
+
+    def encode_tensor(self, batch_nchw: np.ndarray) -> np.ndarray:
+        return _run_oom_safe_array(
+            batch_nchw,
+            lambda: self.max_batch,
+            lambda v: setattr(self, "max_batch", v),
+            self._encode_vision_tensor_chunk,
+        )
+
+    def _encode_vision_chunk(self, sub: list[Image.Image]) -> np.ndarray:
+        batch = np.stack([preprocess_siglip_rgb(im) for im in sub], axis=0)
+        return self._encode_vision_tensor_chunk(batch)
 
     def encode_images(self, pil_images: list[Image.Image]) -> np.ndarray:
         return _run_oom_safe(
@@ -450,20 +709,32 @@ class SigLIP2Engine:
 class DINOv2Engine:
     """Lightweight ONNX wrapper for DINOv2 global + 1+4 local tile encoding."""
 
-    def __init__(self, device: str = "auto", *, vram_limit_gb: float = 1.5, max_batch: int = 32) -> None:
+    def __init__(self, device: str = "auto", *, vram_limit_gb: float = 2.5, max_batch: int = 128) -> None:
         mdir = MODELS_DIR / "dinov2"
         self.max_batch = max(1, max_batch)
         self.sess = build_ort_session(mdir / "model.onnx", device=device, vram_limit_gb=vram_limit_gb)
         self.in_name = self.sess.get_inputs()[0].name
         self.out_names = [o.name for o in self.sess.get_outputs()]
+        self.input_dtype: Any = np.float16 if "float16" in self.sess.get_inputs()[0].type else np.float32
 
-    def _encode_chunk(self, sub: list[Image.Image]) -> np.ndarray:
-        batch = np.stack([preprocess_dino_rgb(im) for im in sub], axis=0)
-        inp = _match_input_dtype(batch, self.sess, 0)
+    def _encode_tensor_chunk(self, sub_arr: np.ndarray) -> np.ndarray:
+        inp = sub_arr if sub_arr.dtype == self.input_dtype else sub_arr.astype(self.input_dtype, copy=False)
         outs = self.sess.run(None, {self.in_name: inp})
         emb = _extract_embedding_output(outs, self.out_names)
         norms = np.maximum(np.linalg.norm(emb, axis=-1, keepdims=True), 1e-8)
         return emb / norms
+
+    def encode_tensor(self, batch_nchw: np.ndarray) -> np.ndarray:
+        return _run_oom_safe_array(
+            batch_nchw,
+            lambda: self.max_batch,
+            lambda v: setattr(self, "max_batch", v),
+            self._encode_tensor_chunk,
+        )
+
+    def _encode_chunk(self, sub: list[Image.Image]) -> np.ndarray:
+        batch = np.stack([preprocess_dino_rgb(im) for im in sub], axis=0)
+        return self._encode_tensor_chunk(batch)
 
     def encode_images(self, pil_images: list[Image.Image]) -> np.ndarray:
         return _run_oom_safe(
@@ -483,11 +754,12 @@ class WD14TaggerEngine:
     Caps micro-batch at 8 by default because 448x448 FP32 SwinV2 attention activations are ~40MB/image.
     """
 
-    def __init__(self, device: str = "auto", *, vram_limit_gb: float = 2.8, max_batch: int = 8) -> None:
+    def __init__(self, device: str = "auto", *, vram_limit_gb: float = 3.2, max_batch: int = 16) -> None:
         mdir = MODELS_DIR / "wd14_v3"
         self.max_batch = max(1, max_batch)
         self.sess = build_ort_session(mdir / "model.onnx", device=device, vram_limit_gb=vram_limit_gb)
         self.in_name = self.sess.get_inputs()[0].name
+        self.input_dtype: Any = np.float16 if "float16" in self.sess.get_inputs()[0].type else np.float32
         in_shape = self.sess.get_inputs()[0].shape
         self.img_size = int(in_shape[1]) if len(in_shape) == 4 and isinstance(in_shape[1], int) else 448
 
@@ -503,25 +775,21 @@ class WD14TaggerEngine:
         self.general_indices = [i for i, c in enumerate(self.tag_cats) if c == 0]
         self.char_indices = [i for i, c in enumerate(self.tag_cats) if c == 4]
 
-    def _run_chunk(self, sub: list[Image.Image]) -> np.ndarray:
-        batch = np.stack([preprocess_wd14_rgb(im, self.img_size) for im in sub], axis=0)
-        inp = _match_input_dtype(batch, self.sess, 0)
+    def _run_tensor_chunk(self, sub_arr: np.ndarray) -> np.ndarray:
+        inp = sub_arr if sub_arr.dtype == self.input_dtype else sub_arr.astype(self.input_dtype, copy=False)
         return self.sess.run(None, {self.in_name: inp})[0].astype(np.float32)
 
-    def predict_batch(
+    def _run_chunk(self, sub: list[Image.Image]) -> np.ndarray:
+        batch = np.stack([preprocess_wd14_rgb(im, self.img_size) for im in sub], axis=0)
+        return self._run_tensor_chunk(batch)
+
+    def _decode_probs(
         self,
-        pil_images: list[Image.Image],
+        probs: np.ndarray,
         general_thresh: float = 0.35,
         char_thresh: float = 0.75,
         max_tags: int = 35,
     ) -> list[dict[str, Any]]:
-        probs = _run_oom_safe(
-            pil_images,
-            lambda: self.max_batch,
-            lambda v: setattr(self, "max_batch", v),
-            self._run_chunk,
-        )
-
         results: list[dict[str, Any]] = []
         for row in probs:
             ratings = {self.tag_names[i]: float(row[i]) for i in self.rating_indices}
@@ -556,6 +824,36 @@ class WD14TaggerEngine:
             )
         return results
 
+    def predict_tensor(
+        self,
+        batch_nhwc: np.ndarray,
+        general_thresh: float = 0.35,
+        char_thresh: float = 0.75,
+        max_tags: int = 35,
+    ) -> list[dict[str, Any]]:
+        probs = _run_oom_safe_array(
+            batch_nhwc,
+            lambda: self.max_batch,
+            lambda v: setattr(self, "max_batch", v),
+            self._run_tensor_chunk,
+        )
+        return self._decode_probs(probs, general_thresh=general_thresh, char_thresh=char_thresh, max_tags=max_tags)
+
+    def predict_batch(
+        self,
+        pil_images: list[Image.Image],
+        general_thresh: float = 0.35,
+        char_thresh: float = 0.75,
+        max_tags: int = 35,
+    ) -> list[dict[str, Any]]:
+        probs = _run_oom_safe(
+            pil_images,
+            lambda: self.max_batch,
+            lambda v: setattr(self, "max_batch", v),
+            self._run_chunk,
+        )
+        return self._decode_probs(probs, general_thresh=general_thresh, char_thresh=char_thresh, max_tags=max_tags)
+
     def close(self) -> None:
         del self.sess
         gc.collect()
@@ -564,11 +862,12 @@ class WD14TaggerEngine:
 class NSFW3DEngine:
     """Dedicated realistic/3D NSFW classifier (Falconsai ViT ONNX)."""
 
-    def __init__(self, device: str = "auto", *, vram_limit_gb: float = 1.2, max_batch: int = 24) -> None:
+    def __init__(self, device: str = "auto", *, vram_limit_gb: float = 1.8, max_batch: int = 64) -> None:
         mdir = MODELS_DIR / "nsfw_3d"
         self.max_batch = max(1, max_batch)
         self.sess = build_ort_session(mdir / "model.onnx", device=device, vram_limit_gb=vram_limit_gb)
         self.in_name = self.sess.get_inputs()[0].name
+        self.input_dtype: Any = np.float16 if "float16" in self.sess.get_inputs()[0].type else np.float32
         self.nsfw_idx = 1
         cfg_path = mdir / "config.json"
         if cfg_path.exists():
@@ -581,18 +880,15 @@ class NSFW3DEngine:
             except Exception:
                 pass
 
-    def _run_chunk(self, sub: list[Image.Image]) -> np.ndarray:
-        batch = np.stack([preprocess_siglip_rgb(im, 224) for im in sub], axis=0)
-        inp = _match_input_dtype(batch, self.sess, 0)
+    def _run_tensor_chunk(self, sub_arr: np.ndarray) -> np.ndarray:
+        inp = sub_arr if sub_arr.dtype == self.input_dtype else sub_arr.astype(self.input_dtype, copy=False)
         return self.sess.run(None, {self.in_name: inp})[0].astype(np.float32)
 
-    def predict_batch(self, pil_images: list[Image.Image]) -> list[tuple[str, float]]:
-        logits = _run_oom_safe(
-            pil_images,
-            lambda: self.max_batch,
-            lambda v: setattr(self, "max_batch", v),
-            self._run_chunk,
-        )
+    def _run_chunk(self, sub: list[Image.Image]) -> np.ndarray:
+        batch = np.stack([preprocess_siglip_rgb(im, 224) for im in sub], axis=0)
+        return self._run_tensor_chunk(batch)
+
+    def _decode_logits(self, logits: np.ndarray) -> list[tuple[str, float]]:
         ex = np.exp(logits - logits.max(axis=-1, keepdims=True))
         probs = ex / np.maximum(ex.sum(axis=-1, keepdims=True), 1e-8)
 
@@ -609,6 +905,24 @@ class NSFW3DEngine:
                 rating = "general"
             out.append((rating, round(score, 4)))
         return out
+
+    def predict_tensor(self, batch_nchw: np.ndarray) -> list[tuple[str, float]]:
+        logits = _run_oom_safe_array(
+            batch_nchw,
+            lambda: self.max_batch,
+            lambda v: setattr(self, "max_batch", v),
+            self._run_tensor_chunk,
+        )
+        return self._decode_logits(logits)
+
+    def predict_batch(self, pil_images: list[Image.Image]) -> list[tuple[str, float]]:
+        logits = _run_oom_safe(
+            pil_images,
+            lambda: self.max_batch,
+            lambda v: setattr(self, "max_batch", v),
+            self._run_chunk,
+        )
+        return self._decode_logits(logits)
 
     def close(self) -> None:
         del self.sess
@@ -636,7 +950,7 @@ def run_embed_pipeline(
     with db.read() as conn:
         pending = conn.execute(
             """
-            SELECT id, path FROM images
+            SELECT id, path, width, height FROM images
             WHERE corrupted = 0 AND (stage_flags & ?) = 0
             ORDER BY id ASC
             """,
@@ -653,24 +967,44 @@ def run_embed_pipeline(
     if on_progress:
         on_progress({"stage": "embed", "message": "正在加载 SigLIP 2 + DINOv2 ONNX 模型...", "done": 0, "total": total})
 
+    bs = max(16, int(cfg.batch_size_embed))
     siglip = SigLIP2Engine(
         device=resolve_engine_device(cfg, cfg.siglip_vision_use_gpu),
         text_device=resolve_engine_device(cfg, cfg.siglip_text_use_gpu),
+        vram_limit_gb=3.5,
+        max_batch=max(64, min(128, bs)),
     )
-    dino = DINOv2Engine(device=resolve_engine_device(cfg, cfg.dinov2_use_gpu)) if has_dino else None
+    dino = (
+        DINOv2Engine(
+            device=resolve_engine_device(cfg, cfg.dinov2_use_gpu),
+            vram_limit_gb=2.5,
+            max_batch=128,
+        )
+        if has_dino
+        else None
+    )
     dev_tag = session_device_label(siglip.vision_sess)
     if dino is not None:
         dino_dev = session_device_label(dino.sess)
         if dino_dev != dev_tag:
             dev_tag = f"SigLIP:{dev_tag}/DINO:{dino_dev}"
 
-    bs = max(8, cfg.batch_size_embed)
     done = 0
+    batch_idx = 0
     t0 = time.time()
 
     try:
-        for decoded in _iter_prefetched_batches(
-            pending, bs, cfg.scan_workers, stop_event=stop_event, pause_event=pause_event, prefetch=4
+        for batch in _iter_prefetched_tensors(
+            pending,
+            bs,
+            cfg.scan_workers,
+            need_siglip=True,
+            siglip_dtype=siglip.vision_dtype,
+            need_dino5=(dino is not None),
+            dino_dtype=(dino.input_dtype if dino is not None else np.float16),
+            stop_event=stop_event,
+            pause_event=pause_event,
+            prefetch=5,
         ):
             if stop_event and stop_event.is_set():
                 break
@@ -679,55 +1013,48 @@ def run_embed_pipeline(
                     break
                 time.sleep(0.25)
 
-            valid_ids: list[int] = []
-            valid_imgs: list[Image.Image] = []
-            corrupt_ids: list[int] = []
-
-            for r, im in decoded:
-                img_id = int(r["id"])
-                if im is None:
-                    corrupt_ids.append(img_id)
-                else:
-                    valid_ids.append(img_id)
-                    valid_imgs.append(im)
-
+            corrupt_ids = batch["corrupt_ids"]
             if corrupt_ids:
                 with db.write() as conn:
                     conn.executemany("UPDATE images SET corrupted=1 WHERE id=?", [(i,) for i in corrupt_ids])
 
-            if valid_imgs:
-                sig_vecs = siglip.encode_images(valid_imgs)
+            valid_rows = batch["rows"]
+            if valid_rows and batch["siglip"] is not None:
+                valid_ids = [int(r["id"]) for r in valid_rows]
+                sig_vecs = siglip.encode_tensor(batch["siglip"])
                 dino_vecs = None
                 tile_vecs = None
-                if dino is not None:
-                    dino_vecs = dino.encode_images(valid_imgs)
-                    all_tiles: list[Image.Image] = []
-                    for im in valid_imgs:
-                        all_tiles.extend(extract_4_overlapping_tiles(im))
-                    tile_embs_parts = []
-                    tile_bs = max(16, bs)
-                    for ts in range(0, len(all_tiles), tile_bs):
-                        tile_embs_parts.append(dino.encode_images(all_tiles[ts : ts + tile_bs]))
-                    tile_embs = np.concatenate(tile_embs_parts, axis=0)
-                    tile_vecs = tile_embs.reshape(len(valid_imgs), 4, -1)
+                if dino is not None and batch["dino5"] is not None:
+                    # Run global + 4 tiles together in one contiguous (5*N, 3, 224, 224) GPU pass!
+                    flat_dino = batch["dino5"].reshape(-1, 3, 224, 224)
+                    all_dino = dino.encode_tensor(flat_dino).reshape(len(valid_ids), 5, -1)
+                    dino_vecs = all_dino[:, 0, :]
+                    tile_vecs = all_dino[:, 1:, :]
                     vectors.ensure_dims(sig_vecs.shape[1], dino_vecs.shape[1])
                 else:
                     vectors.ensure_dims(sig_vecs.shape[1], vectors.dino_dim)
 
-                assigned = vectors.append_batch(valid_ids, sig_vecs, dino_vecs, tile_vecs)
+                batch_idx += 1
+                assigned = vectors.append_batch(
+                    valid_ids,
+                    sig_vecs,
+                    dino_vecs,
+                    tile_vecs,
+                    flush_disk=(batch_idx % 16 == 0),
+                )
                 with db.write() as conn:
                     conn.executemany(
                         "UPDATE images SET embedding_idx=?, stage_flags=stage_flags | ? WHERE id=?",
                         [(eidx, STAGE_EMBEDDED, iid) for iid, eidx in zip(valid_ids, assigned)],
                     )
 
-            done += len(decoded)
+            done += batch["total_in_batch"]
             if on_progress:
                 spd = done / max(0.05, time.time() - t0)
                 on_progress(
                     {
                         "stage": "embed",
-                        "message": f"[{dev_tag}] 正在提取 SigLIP2{' + DINOv2(1+4切片)' if has_dino else ''} ({done}/{total})",
+                        "message": f"[{dev_tag}] 极速提取 SigLIP2{' + DINOv2(1+4切片)' if has_dino else ''} ({done}/{total})",
                         "done": done,
                         "total": total,
                         "speed": round(spd, 1),
@@ -736,6 +1063,7 @@ def run_embed_pipeline(
             if cfg.thermal_throttle_ms > 0:
                 time.sleep(cfg.thermal_throttle_ms / 1000.0)
     finally:
+        vectors.flush_and_save()
         siglip.close()
         if dino is not None:
             dino.close()
@@ -947,7 +1275,7 @@ def run_wd14_pipeline(
 
     with db.read() as conn:
         pending = conn.execute(
-            f"SELECT id, path, primary_category FROM images WHERE {where} ORDER BY id ASC",
+            f"SELECT id, path, primary_category, width, height FROM images WHERE {where} ORDER BY id ASC",
             (STAGE_WD14,),
         ).fetchall()
 
@@ -958,7 +1286,6 @@ def run_wd14_pipeline(
     engine = WD14TaggerEngine(device=resolve_engine_device(cfg, cfg.wd14_use_gpu))
     dev_tag = session_device_label(engine.sess)
     bs = max(8, cfg.batch_size_tagger)
-    manual_nsfw_ids = db.get_manual_nsfw_ids()
     done = 0
     t0 = time.time()
 
@@ -975,8 +1302,16 @@ def run_wd14_pipeline(
     manual_nsfw_ids = db.get_manual_nsfw_ids()
 
     try:
-        for decoded in _iter_prefetched_batches(
-            pending, bs, cfg.scan_workers, stop_event=stop_event, pause_event=pause_event, prefetch=4
+        for batch in _iter_prefetched_tensors(
+            pending,
+            bs,
+            cfg.scan_workers,
+            need_wd14=True,
+            wd14_size=engine.img_size,
+            wd14_dtype=engine.input_dtype,
+            stop_event=stop_event,
+            pause_event=pause_event,
+            prefetch=4,
         ):
             if stop_event and stop_event.is_set():
                 break
@@ -985,9 +1320,9 @@ def run_wd14_pipeline(
                     break
                 time.sleep(0.25)
 
-            valid = [(int(r["id"]), r["primary_category"], im) for r, im in decoded if im is not None]
-            if valid:
-                preds = engine.predict_batch([x[2] for x in valid])
+            valid = [(int(r["id"]), r["primary_category"]) for r in batch["rows"]]
+            if valid and batch["wd14"] is not None:
+                preds = engine.predict_tensor(batch["wd14"])
                 new_tag_defs: dict[str, tuple[str, str, str]] = {}
                 for p in preds:
                     for tname, zh, ns, _ in p["tags"]:
@@ -996,7 +1331,7 @@ def run_wd14_pipeline(
 
                 tag_rows: list[tuple[int, int, float, str]] = []
                 with db.write() as conn:
-                    for (iid, cat, _), p in zip(valid, preds):
+                    for (iid, cat), p in zip(valid, preds):
                         rating = p["rating"]
                         nscore = p["nsfw_score"]
                         has_3d_tag = any(t[0] in ("wd14:3d", "wd14:realistic", "wd14:photorealistic") for t in p["tags"])
@@ -1038,7 +1373,7 @@ def run_wd14_pipeline(
                 if tag_rows:
                     db.upsert_image_tags(tag_rows)
 
-            done += len(decoded)
+            done += batch["total_in_batch"]
             if on_progress:
                 spd = done / max(0.05, time.time() - t0)
                 on_progress(
@@ -1079,7 +1414,7 @@ def run_nsfw3d_pipeline(
 
     with db.read() as conn:
         pending = conn.execute(
-            f"SELECT id, path, primary_category FROM images WHERE {where} ORDER BY id ASC",
+            f"SELECT id, path, primary_category, width, height FROM images WHERE {where} ORDER BY id ASC",
             (STAGE_NSFW3D,),
         ).fetchall()
 
@@ -1100,13 +1435,20 @@ def run_nsfw3d_pipeline(
         ]
     )
 
-    bs = max(8, cfg.batch_size_tagger)
+    bs = max(16, cfg.batch_size_tagger)
     manual_nsfw_ids = db.get_manual_nsfw_ids()
     done = 0
     t0 = time.time()
     try:
-        for decoded in _iter_prefetched_batches(
-            pending, bs, cfg.scan_workers, stop_event=stop_event, pause_event=pause_event, prefetch=4
+        for batch in _iter_prefetched_tensors(
+            pending,
+            bs,
+            cfg.scan_workers,
+            need_siglip=True,
+            siglip_dtype=engine.input_dtype,
+            stop_event=stop_event,
+            pause_event=pause_event,
+            prefetch=4,
         ):
             if stop_event and stop_event.is_set():
                 break
@@ -1115,12 +1457,12 @@ def run_nsfw3d_pipeline(
                     break
                 time.sleep(0.25)
 
-            valid = [(int(r["id"]), r["primary_category"], im) for r, im in decoded if im is not None]
-            if valid:
-                preds = engine.predict_batch([x[2] for x in valid])
+            valid = [(int(r["id"]), r["primary_category"]) for r in batch["rows"]]
+            if valid and batch["siglip"] is not None:
+                preds = engine.predict_tensor(batch["siglip"])
                 tag_rows: list[tuple[int, int, float, str]] = []
                 with db.write() as conn:
-                    for (iid, cat, _), (rating, score) in zip(valid, preds):
+                    for (iid, cat), (rating, score) in zip(valid, preds):
                         if iid in manual_nsfw_ids:
                             conn.execute("UPDATE images SET stage_flags=stage_flags | ? WHERE id=?", (STAGE_NSFW3D, iid))
                             continue
@@ -1138,7 +1480,7 @@ def run_nsfw3d_pipeline(
                             tag_rows.append((iid, tmap[f"nsfw:{medium}"], max(0.6, score), "nsfw3d"))
                 if tag_rows:
                     db.upsert_image_tags(tag_rows)
-            done += len(decoded)
+            done += batch["total_in_batch"]
             if on_progress:
                 spd = done / max(0.05, time.time() - t0)
                 on_progress(
@@ -1203,7 +1545,7 @@ def run_fused_ai_pipeline(
 
         with db.read() as conn:
             pending = conn.execute(
-                f"SELECT id, path, primary_category, stage_flags FROM images WHERE {where} ORDER BY id ASC",
+                f"SELECT id, path, primary_category, stage_flags, width, height FROM images WHERE {where} ORDER BY id ASC",
                 (req_mask, req_mask),
             ).fetchall()
     else:
@@ -1233,24 +1575,24 @@ def run_fused_ai_pipeline(
                 text_device=resolve_engine_device(cfg, cfg.siglip_text_use_gpu),
                 load_vision=True,
                 load_text=False,
-                vram_limit_gb=1.5,
-                max_batch=24,
+                vram_limit_gb=2.0,
+                max_batch=max(32, min(64, int(cfg.batch_size_embed))),
             )
             if use_siglip
             else None
         )
         dino = (
-            DINOv2Engine(device=resolve_engine_device(cfg, cfg.dinov2_use_gpu), vram_limit_gb=1.1, max_batch=24)
+            DINOv2Engine(device=resolve_engine_device(cfg, cfg.dinov2_use_gpu), vram_limit_gb=1.5, max_batch=96)
             if use_dino
             else None
         )
         wd14 = (
-            WD14TaggerEngine(device=resolve_engine_device(cfg, cfg.wd14_use_gpu), vram_limit_gb=2.5, max_batch=8)
+            WD14TaggerEngine(device=resolve_engine_device(cfg, cfg.wd14_use_gpu), vram_limit_gb=2.5, max_batch=12)
             if use_wd14
             else None
         )
         nsfw3d = (
-            NSFW3DEngine(device=resolve_engine_device(cfg, cfg.nsfw3d_use_gpu), vram_limit_gb=1.0, max_batch=24)
+            NSFW3DEngine(device=resolve_engine_device(cfg, cfg.nsfw3d_use_gpu), vram_limit_gb=1.2, max_batch=48)
             if use_nsfw3d
             else None
         )
@@ -1267,14 +1609,33 @@ def run_fused_ai_pipeline(
         base_tmap = db.ensure_tags(rating_defs)
         manual_nsfw_ids = db.get_manual_nsfw_ids()
 
-        # Keep fused batch size safe for 8GB VRAM when multiple models are co-resident
+        # Keep fused batch size fast yet safe for 8GB VRAM when multiple models are co-resident
         model_cnt = sum(bool(m) for m in (siglip, dino, wd14, nsfw3d))
-        bs = max(8, min(cfg.batch_size_embed, 48 if model_cnt >= 3 else 64))
+        bs = max(16, min(cfg.batch_size_embed, 64 if model_cnt >= 3 else 128))
+        need_224_norm = (siglip is not None) or (nsfw3d is not None)
+        norm_224_dtype = (
+            siglip.vision_dtype
+            if siglip is not None
+            else (nsfw3d.input_dtype if nsfw3d is not None else np.float16)
+        )
         done = 0
+        batch_idx = 0
 
         try:
-            for decoded in _iter_prefetched_batches(
-                pending, bs, cfg.scan_workers, stop_event=stop_event, pause_event=pause_event, prefetch=4
+            for batch in _iter_prefetched_tensors(
+                pending,
+                bs,
+                cfg.scan_workers,
+                need_siglip=need_224_norm,
+                siglip_dtype=norm_224_dtype,
+                need_dino5=(dino is not None),
+                dino_dtype=(dino.input_dtype if dino is not None else np.float16),
+                need_wd14=(wd14 is not None),
+                wd14_size=(wd14.img_size if wd14 is not None else 448),
+                wd14_dtype=(wd14.input_dtype if wd14 is not None else np.float32),
+                stop_event=stop_event,
+                pause_event=pause_event,
+                prefetch=4,
             ):
                 if stop_event and stop_event.is_set():
                     break
@@ -1283,33 +1644,43 @@ def run_fused_ai_pipeline(
                         break
                     time.sleep(0.25)
 
-                corrupt_ids = [int(r["id"]) for r, im in decoded if im is None]
+                corrupt_ids = batch["corrupt_ids"]
                 if corrupt_ids:
                     with db.write() as conn:
                         conn.executemany("UPDATE images SET corrupted=1 WHERE id=?", [(i,) for i in corrupt_ids])
 
-                valid_rows = [(int(r["id"]), r["primary_category"], int(r["stage_flags"]), im) for r, im in decoded if im is not None]
+                valid_rows = [
+                    (pos, int(r["id"]), r["primary_category"], int(r["stage_flags"]))
+                    for pos, r in enumerate(batch["rows"])
+                ]
 
-                # 1. Embed sub-batch (SigLIP 2 + DINOv2 1+4 tiles)
-                if siglip is not None:
-                    need_emb = [(iid, im) for iid, _, flags, im in valid_rows if (flags & STAGE_EMBEDDED) == 0]
+                # 1. Embed sub-batch (SigLIP 2 + DINOv2 1+4 tiles in a single contiguous GPU pass)
+                if siglip is not None and batch["siglip"] is not None:
+                    need_emb = [(pos, iid) for pos, iid, _, flags in valid_rows if (flags & STAGE_EMBEDDED) == 0]
                     if need_emb:
-                        e_ids = [x[0] for x in need_emb]
-                        e_imgs = [x[1] for x in need_emb]
-                        sig_vecs = siglip.encode_images(e_imgs)
+                        e_pos = [x[0] for x in need_emb]
+                        e_ids = [x[1] for x in need_emb]
+                        all_match = len(e_pos) == len(valid_rows)
+                        sig_in = batch["siglip"] if all_match else batch["siglip"][e_pos]
+                        sig_vecs = siglip.encode_tensor(sig_in)
                         dino_vecs = None
                         tile_vecs = None
-                        if dino is not None:
-                            dino_vecs = dino.encode_images(e_imgs)
-                            all_tiles: list[Image.Image] = []
-                            for im in e_imgs:
-                                all_tiles.extend(extract_4_overlapping_tiles(im))
-                            tile_parts = [dino.encode_images(all_tiles[i : i + bs]) for i in range(0, len(all_tiles), bs)]
-                            tile_vecs = np.concatenate(tile_parts, axis=0).reshape(len(e_imgs), 4, -1)
+                        if dino is not None and batch["dino5"] is not None:
+                            d5_sub = batch["dino5"] if all_match else batch["dino5"][e_pos]
+                            all_dino = dino.encode_tensor(d5_sub.reshape(-1, 3, 224, 224)).reshape(len(e_ids), 5, -1)
+                            dino_vecs = all_dino[:, 0, :]
+                            tile_vecs = all_dino[:, 1:, :]
                             vectors.ensure_dims(sig_vecs.shape[1], dino_vecs.shape[1])
                         else:
                             vectors.ensure_dims(sig_vecs.shape[1], vectors.dino_dim)
-                        assigned = vectors.append_batch(e_ids, sig_vecs, dino_vecs, tile_vecs)
+                        batch_idx += 1
+                        assigned = vectors.append_batch(
+                            e_ids,
+                            sig_vecs,
+                            dino_vecs,
+                            tile_vecs,
+                            flush_disk=(batch_idx % 16 == 0),
+                        )
                         with db.write() as conn:
                             conn.executemany(
                                 "UPDATE images SET embedding_idx=?, stage_flags=stage_flags | ? WHERE id=?",
@@ -1318,10 +1689,12 @@ def run_fused_ai_pipeline(
 
                 # 2. WD14 v3 sub-batch
                 wd14_results_map: dict[int, dict[str, Any]] = {}
-                if wd14 is not None:
-                    need_wd = [(iid, cat, im) for iid, cat, flags, im in valid_rows if (flags & STAGE_WD14) == 0]
+                if wd14 is not None and batch["wd14"] is not None:
+                    need_wd = [(pos, iid, cat) for pos, iid, cat, flags in valid_rows if (flags & STAGE_WD14) == 0]
                     if need_wd:
-                        preds = wd14.predict_batch([x[2] for x in need_wd])
+                        w_pos = [x[0] for x in need_wd]
+                        wd_in = batch["wd14"] if len(w_pos) == len(valid_rows) else batch["wd14"][w_pos]
+                        preds = wd14.predict_tensor(wd_in)
                         new_defs: dict[str, tuple[str, str, str]] = {}
                         for p in preds:
                             for tname, zh, ns, _ in p["tags"]:
@@ -1329,7 +1702,7 @@ def run_fused_ai_pipeline(
                         tmap = {**base_tmap, **db.ensure_tags(list(new_defs.values()))}
                         tag_rows: list[tuple[int, int, float, str]] = []
                         with db.write() as conn:
-                            for (iid, cat, _), p in zip(need_wd, preds):
+                            for (_, iid, cat), p in zip(need_wd, preds):
                                 wd14_results_map[iid] = p
                                 rating = p["rating"]
                                 nscore = p["nsfw_score"]
@@ -1352,15 +1725,17 @@ def run_fused_ai_pipeline(
                         if tag_rows:
                             db.upsert_image_tags(tag_rows)
 
-                # 3. 3D/Photo NSFW sub-batch (refines real photos & boosts recall if WD14 missed 3D photo)
-                if nsfw3d is not None:
-                    need_n3d = [(iid, cat, im) for iid, cat, flags, im in valid_rows if (flags & STAGE_NSFW3D) == 0]
+                # 3. 3D/Photo NSFW sub-batch (reuses the exact same 224x224 normalized tensor as SigLIP2!)
+                if nsfw3d is not None and batch["siglip"] is not None:
+                    need_n3d = [(pos, iid, cat) for pos, iid, cat, flags in valid_rows if (flags & STAGE_NSFW3D) == 0]
                     if need_n3d:
-                        preds3d = nsfw3d.predict_batch([x[2] for x in need_n3d])
+                        n_pos = [x[0] for x in need_n3d]
+                        n3d_in = batch["siglip"] if len(n_pos) == len(valid_rows) else batch["siglip"][n_pos]
+                        preds3d = nsfw3d.predict_tensor(n3d_in)
                         tag_rows3d: list[tuple[int, int, float, str]] = []
                         rating_rank = {"general": 0, "sensitive": 1, "questionable": 2, "explicit": 3}
                         with db.write() as conn:
-                            for (iid, cat, _), (r3d, s3d) in zip(need_n3d, preds3d):
+                            for (_, iid, cat), (r3d, s3d) in zip(need_n3d, preds3d):
                                 if iid in manual_nsfw_ids:
                                     conn.execute("UPDATE images SET stage_flags=stage_flags | ? WHERE id=?", (STAGE_NSFW3D, iid))
                                     continue
@@ -1382,7 +1757,7 @@ def run_fused_ai_pipeline(
                         if tag_rows3d:
                             db.upsert_image_tags(tag_rows3d)
 
-                done += len(decoded)
+                done += batch["total_in_batch"]
                 if on_progress:
                     spd = done / max(0.05, time.time() - t0)
                     on_progress(
@@ -1397,6 +1772,8 @@ def run_fused_ai_pipeline(
                 if cfg.thermal_throttle_ms > 0:
                     time.sleep(cfg.thermal_throttle_ms / 1000.0)
         finally:
+            if siglip is not None:
+                vectors.flush_and_save()
             for eng in (siglip, dino, wd14, nsfw3d):
                 if eng is not None:
                     eng.close()
