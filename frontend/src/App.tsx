@@ -499,7 +499,17 @@ export const App: React.FC = () => {
             />
           </div>
         )}
-        {tab === "samples" && <SampleLabPage key={`smp-${projectEpoch}`} privacyMode={privacyMode} />}
+        {tab === "samples" && (
+          <SampleLabPage
+            key={`smp-${projectEpoch}`}
+            privacyMode={privacyMode}
+            onJumpGalleryWithTag={(tagName) => {
+              setGalleryInitFilters({ include_tags: [tagName] });
+              setGalleryBackToClusters(null);
+              setTab("gallery");
+            }}
+          />
+        )}
         {tab === "pipeline" && (
           <PipelinePage key={`pip-${projectEpoch}`} job={job} privacyMode={privacyMode} onRefreshJob={pollJob} />
         )}

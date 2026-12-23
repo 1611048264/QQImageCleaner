@@ -30,7 +30,7 @@ from PIL import Image, ImageOps
 from sklearn.cluster import AgglomerativeClustering, MiniBatchKMeans
 from tokenizers import Tokenizer
 
-from backend.config import AppConfig, MODELS_DIR
+from backend.config import AppConfig, MODELS_DIR, resolve_engine_device
 from backend.data_dicts.zh_tags import (
     AESTHETIC_NEG_PROMPTS,
     AESTHETIC_POS_PROMPTS,
@@ -75,16 +75,32 @@ def _is_ort_graph_opt_error(exc: Exception) -> bool:
     )
 
 
+def session_device_label(sess: ort.InferenceSession | None) -> str:
+    """Return human-readable active device label ('CUDA' | 'DirectML' | 'CPU') for an ORT session."""
+    if sess is None:
+        return "CPU"
+    try:
+        provs = sess.get_providers()
+        if "CUDAExecutionProvider" in provs:
+            return "CUDA"
+        if "DmlExecutionProvider" in provs:
+            return "DirectML"
+    except Exception:
+        pass
+    return "CPU"
+
+
 def build_ort_session(
     onnx_path: Path, device: str = "auto", vram_limit_gb: float = 5.5
 ) -> ort.InferenceSession:
-    """Create ONNX Runtime session preferring CUDA (with strict per-session VRAM cap) & CPU fallback.
+    """Create ONNX Runtime session preferring CUDA/DirectML (with strict VRAM cap) & CPU fallback.
     Uses tiered graph-optimization fallback to avoid ORT FP16-on-CPU fusion crashes
     (e.g. InsertCastTransformer + SimplifiedLayerNormFusion GetIndexFromName).
     """
     available = ort.get_available_providers()
     providers: list[Any] = []
     use_cuda = (device in ("auto", "cuda")) and ("CUDAExecutionProvider" in available)
+    use_dml = (not use_cuda) and (device in ("auto", "dml")) and ("DmlExecutionProvider" in available)
     if use_cuda:
         providers.append(
             (
@@ -98,9 +114,12 @@ def build_ort_session(
                 },
             )
         )
+    elif use_dml:
+        providers.append(("DmlExecutionProvider", {"device_id": 0}))
     providers.append("CPUExecutionProvider")
 
-    if use_cuda:
+    use_gpu = use_cuda or use_dml
+    if use_gpu:
         attempts: list[tuple[ort.GraphOptimizationLevel, list[str] | None]] = [
             (ort.GraphOptimizationLevel.ORT_ENABLE_ALL, None),
             (ort.GraphOptimizationLevel.ORT_ENABLE_ALL, _LAYERNORM_FUSIONS),
@@ -317,18 +336,21 @@ def preprocess_wd14_rgb(img: Image.Image, size: int = 448) -> np.ndarray:
 
 
 class SigLIP2Engine:
-    """Lightweight ONNX wrapper for SigLIP 2 vision (GPU) + lazy CPU text encoding (0 VRAM)."""
+    """Lightweight ONNX wrapper for SigLIP 2 vision + text encoding with independent GPU/CPU toggles."""
 
     def __init__(
         self,
         device: str = "auto",
         *,
+        text_device: str | None = None,
         load_vision: bool = True,
         load_text: bool = False,
         vram_limit_gb: float = 2.0,
         max_batch: int = 32,
     ) -> None:
         self.mdir = MODELS_DIR / "siglip2"
+        self.device = device
+        self.text_device = text_device if text_device is not None else device
         self.max_batch = max(1, max_batch)
         self.vision_sess: ort.InferenceSession | None = None
         self.text_sess: ort.InferenceSession | None = None
@@ -351,17 +373,28 @@ class SigLIP2Engine:
     def _ensure_text(self) -> None:
         if self.text_sess is not None:
             return
-        # Run tiny text encoder on CPU: < 100ms for 60 prompts, 0 MB GPU VRAM, never conflicts with GPU!
-        # Falls back to CUDA (capped at 1.0 GB) if an FP16 text graph still fails to initialize on CPU.
-        try:
-            self.text_sess = build_ort_session(self.mdir / "text_model.onnx", device="cpu")
-        except Exception:
-            if "CUDAExecutionProvider" in ort.get_available_providers():
+        avail = ort.get_available_providers()
+        has_gpu = ("CUDAExecutionProvider" in avail) or ("DmlExecutionProvider" in avail)
+        want_gpu = (self.text_device in ("auto", "cuda", "dml")) and has_gpu
+        if want_gpu:
+            # Prefer GPU when enabled; fall back gracefully to CPU if VRAM is temporarily full.
+            try:
                 self.text_sess = build_ort_session(
-                    self.mdir / "text_model.onnx", device="cuda", vram_limit_gb=1.0
+                    self.mdir / "text_model.onnx", device=self.text_device, vram_limit_gb=1.0
                 )
-            else:
-                raise
+            except Exception:
+                self.text_sess = build_ort_session(self.mdir / "text_model.onnx", device="cpu")
+        else:
+            # CPU mode with safety fallback to GPU if an FP16 graph still fails on CPU.
+            try:
+                self.text_sess = build_ort_session(self.mdir / "text_model.onnx", device="cpu")
+            except Exception:
+                if has_gpu:
+                    self.text_sess = build_ort_session(
+                        self.mdir / "text_model.onnx", device="auto", vram_limit_gb=1.0
+                    )
+                else:
+                    raise
         self.tokenizer = Tokenizer.from_file(str(self.mdir / "tokenizer.json"))
         self.text_in = self.text_sess.get_inputs()[0].name
         self.text_outs = [o.name for o in self.text_sess.get_outputs()]
@@ -620,8 +653,16 @@ def run_embed_pipeline(
     if on_progress:
         on_progress({"stage": "embed", "message": "正在加载 SigLIP 2 + DINOv2 ONNX 模型...", "done": 0, "total": total})
 
-    siglip = SigLIP2Engine(device=cfg.device)
-    dino = DINOv2Engine(device=cfg.device) if has_dino else None
+    siglip = SigLIP2Engine(
+        device=resolve_engine_device(cfg, cfg.siglip_vision_use_gpu),
+        text_device=resolve_engine_device(cfg, cfg.siglip_text_use_gpu),
+    )
+    dino = DINOv2Engine(device=resolve_engine_device(cfg, cfg.dinov2_use_gpu)) if has_dino else None
+    dev_tag = session_device_label(siglip.vision_sess)
+    if dino is not None:
+        dino_dev = session_device_label(dino.sess)
+        if dino_dev != dev_tag:
+            dev_tag = f"SigLIP:{dev_tag}/DINO:{dino_dev}"
 
     bs = max(8, cfg.batch_size_embed)
     done = 0
@@ -686,7 +727,7 @@ def run_embed_pipeline(
                 on_progress(
                     {
                         "stage": "embed",
-                        "message": f"正在异步预取并提取 SigLIP2{' + DINOv2(1+4切片)' if has_dino else ''} ({done}/{total})",
+                        "message": f"[{dev_tag}] 正在提取 SigLIP2{' + DINOv2(1+4切片)' if has_dino else ''} ({done}/{total})",
                         "done": done,
                         "total": total,
                         "speed": round(spd, 1),
@@ -725,7 +766,8 @@ def run_siglip_zero_shot_tagging(
     if on_progress:
         on_progress({"stage": "zeroshot", "message": "正在用 SigLIP 2 矩阵点积给全库打分类/多维中文Tag/美学分...", "done": 0, "total": vectors.count})
 
-    siglip = SigLIP2Engine(device="cpu", load_vision=False, load_text=True)
+    text_dev = resolve_engine_device(cfg, cfg.siglip_text_use_gpu)
+    siglip = SigLIP2Engine(device=text_dev, text_device=text_dev, load_vision=False, load_text=True)
     try:
         cat_vecs = siglip.encode_texts([c[2] for c in CATEGORY_DEFS])
         tag_bank = custom_prompts if custom_prompts else SIGLIP_TAG_BANK
@@ -756,8 +798,10 @@ def run_siglip_zero_shot_tagging(
     )
     tag_map = db.ensure_tags(tag_defs)
 
-    # Read current flags/categories & manual NSFW locks so we never overwrite human corrections
+    # Read current flags/categories & manual NSFW/Category locks so we never overwrite human corrections
     manual_nsfw_ids = db.get_manual_nsfw_ids()
+    manual_cat_ids = db.get_manual_category_ids()
+    ad_idx = next((idx for idx, c in enumerate(CATEGORY_DEFS) if c[0] == "ad_promo"), -1)
     with db.read() as conn:
         meta_map = {
             int(r["id"]): (
@@ -795,15 +839,24 @@ def run_siglip_zero_shot_tagging(
                 continue
             cur_cat, is_anim, flags, sharpness, w, h = meta
 
-            # 1. Category (preserve tiny_junk & animated GIF meme)
-            if cur_cat == "junk_tiny":
+            # 1. Category (preserve human manual labels, tiny_junk & animated GIF meme)
+            if img_id in manual_cat_ids:
+                new_cat = cur_cat
+            elif cur_cat == "junk_tiny":
                 new_cat = "junk_tiny"
             elif is_anim:
                 new_cat = "meme"
             else:
-                best_ci = int(np.argmax(cat_scores[i]))
+                row_cs = cat_scores[i]
+                order_ci = np.argsort(row_cs)[::-1]
+                best_ci = int(order_ci[0])
+                # Require ad_promo to beat runner-up by a slight margin so normal food/gadget/street photos aren't mislabeled as ads
+                if best_ci == ad_idx and len(order_ci) > 1:
+                    second_ci = int(order_ci[1])
+                    if float(row_cs[best_ci] - row_cs[second_ci]) < 0.008:
+                        best_ci = second_ci
                 new_cat = CATEGORY_DEFS[best_ci][0]
-                tag_rows.append((img_id, tag_map[f"cat:{new_cat}"], float(cat_scores[i, best_ci]), "siglip"))
+                tag_rows.append((img_id, tag_map[f"cat:{new_cat}"], float(row_cs[best_ci]), "siglip"))
 
             # 2. Top multi-tags (relative z-score / top-k above threshold)
             row_ts = tag_scores[i]
@@ -902,7 +955,8 @@ def run_wd14_pipeline(
     if total == 0:
         return {"processed": 0, "message": "目标范围内图片已完成 WD14 精细打标"}
 
-    engine = WD14TaggerEngine(device=cfg.device)
+    engine = WD14TaggerEngine(device=resolve_engine_device(cfg, cfg.wd14_use_gpu))
+    dev_tag = session_device_label(engine.sess)
     bs = max(8, cfg.batch_size_tagger)
     manual_nsfw_ids = db.get_manual_nsfw_ids()
     done = 0
@@ -990,7 +1044,7 @@ def run_wd14_pipeline(
                 on_progress(
                     {
                         "stage": "wd14",
-                        "message": f"正在异步预取并运行 WD14 v3 万级打标 ({done}/{total})",
+                        "message": f"[{dev_tag}] 正在运行 WD14 v3 万级打标 ({done}/{total})",
                         "done": done,
                         "total": total,
                         "speed": round(spd, 1),
@@ -1033,7 +1087,8 @@ def run_nsfw3d_pipeline(
     if total == 0:
         return {"processed": 0, "message": "实拍/3D 图片均已完成分级"}
 
-    engine = NSFW3DEngine(device=cfg.device)
+    engine = NSFW3DEngine(device=resolve_engine_device(cfg, cfg.nsfw3d_use_gpu))
+    dev_tag = session_device_label(engine.sess)
     tmap = db.ensure_tags(
         [
             ("rating:general", "尺度:全年龄", "rating"),
@@ -1089,7 +1144,7 @@ def run_nsfw3d_pipeline(
                 on_progress(
                     {
                         "stage": "nsfw3d",
-                        "message": f"正在异步预取并运行三次元 NSFW 分级 ({done}/{total})",
+                        "message": f"[{dev_tag}] 正在运行三次元 NSFW 分级 ({done}/{total})",
                         "done": done,
                         "total": total,
                         "speed": round(spd, 1),
@@ -1110,6 +1165,7 @@ def run_fused_ai_pipeline(
     enable_wd14: bool = True,
     enable_nsfw3d: bool = True,
     enable_cluster: bool = True,
+    enable_ocr: bool = False,
     skip_junk_tiny: bool = True,
     stop_event: threading.Event | None = None,
     pause_event: threading.Event | None = None,
@@ -1120,15 +1176,17 @@ def run_fused_ai_pipeline(
       - Decodes each image ONCE via multi-core CPU async prefetch queue
       - Feeds the decoded batch directly through all ready enabled ONNX models in VRAM (~3.8-5GB total)
         (SigLIP 2 + DINOv2 1+4 tiles + WD14 v3 10k tags + 3D NSFW)
-      - Auto-triggers sub-second zero-shot Chinese tagging + aesthetic scoring + visual clustering!
+      - Respects each engine's independent GPU/CPU switch
+      - Auto-triggers sub-second zero-shot Chinese tagging + aesthetic scoring + visual clustering + optional OCR!
     """
     use_siglip = enable_embed and is_model_ready("siglip2")
     use_dino = enable_embed and is_model_ready("dinov2")
     use_wd14 = enable_wd14 and is_model_ready("wd14_v3")
     use_nsfw3d = enable_nsfw3d and is_model_ready("nsfw_3d")
+    use_ocr = enable_ocr and is_model_ready("rapidocr")
 
-    if not any((use_siglip, use_wd14, use_nsfw3d)):
-        raise RuntimeError("没有已下载的可用 ONNX 模型，请先在「模型管理中心」一键下载至少一个模型")
+    if not any((use_siglip, use_wd14, use_nsfw3d, use_ocr)):
+        raise RuntimeError("没有已下载的可用模型，请先在「模型管理中心」一键下载至少一个模型")
 
     req_mask = 0
     if use_siglip:
@@ -1138,15 +1196,18 @@ def run_fused_ai_pipeline(
     if use_nsfw3d:
         req_mask |= STAGE_NSFW3D
 
-    where = "corrupted = 0 AND (stage_flags & ?) != ?"
-    if skip_junk_tiny:
-        where += " AND primary_category != 'junk_tiny'"
+    if req_mask > 0:
+        where = "corrupted = 0 AND (stage_flags & ?) != ?"
+        if skip_junk_tiny:
+            where += " AND primary_category != 'junk_tiny'"
 
-    with db.read() as conn:
-        pending = conn.execute(
-            f"SELECT id, path, primary_category, stage_flags FROM images WHERE {where} ORDER BY id ASC",
-            (req_mask, req_mask),
-        ).fetchall()
+        with db.read() as conn:
+            pending = conn.execute(
+                f"SELECT id, path, primary_category, stage_flags FROM images WHERE {where} ORDER BY id ASC",
+                (req_mask, req_mask),
+            ).fetchall()
+    else:
+        pending = []
 
     total = len(pending)
     t0 = time.time()
@@ -1166,10 +1227,33 @@ def run_fused_ai_pipeline(
         if on_progress:
             on_progress({"stage": "fused", "message": f"正在加载合批模型 ({mode_label})...", "done": 0, "total": total})
 
-        siglip = SigLIP2Engine(device=cfg.device, load_vision=True, load_text=False, vram_limit_gb=1.5, max_batch=24) if use_siglip else None
-        dino = DINOv2Engine(device=cfg.device, vram_limit_gb=1.1, max_batch=24) if use_dino else None
-        wd14 = WD14TaggerEngine(device=cfg.device, vram_limit_gb=2.5, max_batch=8) if use_wd14 else None
-        nsfw3d = NSFW3DEngine(device=cfg.device, vram_limit_gb=1.0, max_batch=24) if use_nsfw3d else None
+        siglip = (
+            SigLIP2Engine(
+                device=resolve_engine_device(cfg, cfg.siglip_vision_use_gpu),
+                text_device=resolve_engine_device(cfg, cfg.siglip_text_use_gpu),
+                load_vision=True,
+                load_text=False,
+                vram_limit_gb=1.5,
+                max_batch=24,
+            )
+            if use_siglip
+            else None
+        )
+        dino = (
+            DINOv2Engine(device=resolve_engine_device(cfg, cfg.dinov2_use_gpu), vram_limit_gb=1.1, max_batch=24)
+            if use_dino
+            else None
+        )
+        wd14 = (
+            WD14TaggerEngine(device=resolve_engine_device(cfg, cfg.wd14_use_gpu), vram_limit_gb=2.5, max_batch=8)
+            if use_wd14
+            else None
+        )
+        nsfw3d = (
+            NSFW3DEngine(device=resolve_engine_device(cfg, cfg.nsfw3d_use_gpu), vram_limit_gb=1.0, max_batch=24)
+            if use_nsfw3d
+            else None
+        )
 
         rating_defs = [
             ("rating:general", "尺度:全年龄", "rating"),
@@ -1317,9 +1401,10 @@ def run_fused_ai_pipeline(
                 if eng is not None:
                     eng.close()
 
-    # Post-pass: instant sub-second zero-shot Chinese tags/categories/aesthetics + clustering
+    # Post-pass: instant sub-second zero-shot Chinese tags/categories/aesthetics + clustering + optional OCR
     zs_stats = {}
     cl_stats = {}
+    ocr_stats = {}
     if not (stop_event and stop_event.is_set()):
         if use_siglip and vectors.count > 0:
             zs_stats = run_siglip_zero_shot_tagging(db, vectors, cfg, on_progress=on_progress)
@@ -1340,12 +1425,23 @@ def run_fused_ai_pipeline(
                 kmeans_n_init=cfg.cluster_kmeans_n_init,
                 on_progress=on_progress,
             )
+        if use_ocr and not (stop_event and stop_event.is_set()):
+            ocr_stats = run_ocr_pipeline(
+                db,
+                cfg,
+                scope="screenshots_and_docs",
+                use_gpu=cfg.ocr_use_gpu,
+                stop_event=stop_event,
+                pause_event=pause_event,
+                on_progress=on_progress,
+            )
 
     return {
         "processed": total,
-        "models": active_names,
+        "models": active_names + (["RapidOCR"] if use_ocr else []),
         "zeroshot": zs_stats,
         "cluster": cl_stats,
+        "ocr": ocr_stats,
         "elapsed_sec": round(time.time() - t0, 2),
     }
 
@@ -1675,6 +1771,38 @@ def run_clustering_pipeline(
     }
 
 
+def compute_cluster_member_similarities(
+    db: Database,
+    vectors: VectorStore,
+    cluster_id: int,
+    *,
+    dino_weight: float = 0.45,
+) -> dict[int, float]:
+    """Compute cosine similarity of each member of `cluster_id` to its cluster centroid (for outlier detection)."""
+    if vectors.count == 0 or cluster_id < 0:
+        return {}
+    with db.read() as conn:
+        rows = conn.execute(
+            "SELECT id FROM images WHERE corrupted=0 AND cluster_id=? AND embedding_idx >= 0",
+            (int(cluster_id),),
+        ).fetchall()
+    if not rows:
+        return {}
+    id2idx = vectors.id_to_index_map()
+    pairs = sorted((id2idx[int(r["id"])], int(r["id"])) for r in rows if int(r["id"]) in id2idx)
+    if not pairs:
+        return {}
+
+    idx_arr = np.fromiter((p[0] for p in pairs), dtype=np.int64, count=len(pairs))
+    id_arr = np.fromiter((p[1] for p in pairs), dtype=np.int64, count=len(pairs))
+    _, feats, _ = vectors.get_clustering_features(dino_weight=dino_weight, indices=idx_arr)
+    if feats.shape[0] == 0:
+        return {}
+    centroid = _l2_norm_rows(feats.mean(axis=0, keepdims=True))[0]
+    sims = (feats @ centroid).astype(np.float32)
+    return {int(iid): round(float(sc), 4) for iid, sc in zip(id_arr, sims)}
+
+
 def find_similar_clusters(
     db: Database,
     vectors: VectorStore,
@@ -1780,8 +1908,7 @@ def find_similar_clusters(
                 AVG(waste_score) AS avg_waste,
                 SUM(CASE WHEN user_status='keep' THEN 1 ELSE 0 END) AS keep_count,
                 SUM(CASE WHEN user_status='trash' THEN 1 ELSE 0 END) AS trash_count,
-                SUM(CASE WHEN user_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed_count,
-                MIN(primary_category) AS sample_category
+                SUM(CASE WHEN user_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed_count
             FROM images
             WHERE {where_sql} AND cluster_id IN ({ph})
             GROUP BY cluster_id
@@ -1790,11 +1917,30 @@ def find_similar_clusters(
         ).fetchall()
         meta_map = {int(r["cluster_id"]): dict(r) for r in meta_rows}
 
+        dom_cat_map: dict[int, tuple[str, int]] = {}
+        cat_rows = conn.execute(
+            f"""
+            SELECT cluster_id, primary_category, COUNT(*) AS cnt
+            FROM images
+            WHERE {where_sql} AND cluster_id IN ({ph})
+            GROUP BY cluster_id, primary_category
+            ORDER BY cluster_id ASC, cnt DESC, primary_category ASC
+            """,
+            top_cids,
+        ).fetchall()
+        for cr in cat_rows:
+            cid_i = int(cr["cluster_id"])
+            if cid_i not in dom_cat_map:
+                dom_cat_map[cid_i] = (str(cr["primary_category"] or "uncategorized"), int(cr["cnt"]))
+
         neighbors: list[dict[str, Any]] = []
         for cid in top_cids:
             d = meta_map.get(cid)
             if not d:
                 continue
+            dc, dcnt = dom_cat_map.get(cid, ("uncategorized", 0))
+            d["sample_category"] = dc
+            d["sample_category_ratio"] = round(dcnt / max(1, int(d["count"])), 2)
             thumbs = conn.execute(
                 f"""
                 SELECT id FROM images
@@ -1817,29 +1963,117 @@ def find_similar_clusters(
     }
 
 
+def _detect_rapidocr_device(ocr_engine: Any, fallback_label: str) -> str:
+    """Inspect underlying ONNX Runtime sessions of a RapidOCR instance to verify active GPU/CPU provider."""
+    for attr in ("text_det", "text_rec", "text_cls"):
+        sub = getattr(ocr_engine, attr, None)
+        if sub is None:
+            continue
+        for holder in (sub, getattr(sub, "infer", None), getattr(sub, "session", None)):
+            if holder is None:
+                continue
+            sess = getattr(holder, "session", holder)
+            get_provs = getattr(sess, "get_providers", None)
+            if callable(get_provs):
+                try:
+                    provs = get_provs()
+                    if "CUDAExecutionProvider" in provs:
+                        return "CUDA"
+                    if "DmlExecutionProvider" in provs:
+                        return "DirectML"
+                    if "CPUExecutionProvider" in provs:
+                        return "CPU"
+                except Exception:
+                    pass
+    return fallback_label
+
+
+def _build_rapidocr_engine(cfg: AppConfig, use_gpu: bool | None = None) -> tuple[Any, str]:
+    """Instantiate RapidOCR (supporting both rapidocr_onnxruntime v1 and rapidocr v2/v3) with GPU/CPU toggle."""
+    want_flag = cfg.ocr_use_gpu if use_gpu is None else bool(use_gpu)
+    want_dev = resolve_engine_device(cfg, want_flag)
+    avail = ort.get_available_providers()
+    use_cuda = (want_dev in ("auto", "cuda")) and ("CUDAExecutionProvider" in avail)
+    use_dml = (not use_cuda) and (want_dev in ("auto", "dml")) and ("DmlExecutionProvider" in avail)
+
+    # Try rapidocr_onnxruntime (v1.x) first
+    try:
+        from rapidocr_onnxruntime import RapidOCR as RapidOCRv1
+
+        if use_cuda:
+            try:
+                eng = RapidOCRv1(det_use_cuda=True, cls_use_cuda=True, rec_use_cuda=True)
+                return eng, _detect_rapidocr_device(eng, "CUDA")
+            except Exception:
+                pass
+        elif use_dml:
+            try:
+                eng = RapidOCRv1(det_use_dml=True, cls_use_dml=True, rec_use_dml=True)
+                return eng, _detect_rapidocr_device(eng, "DirectML")
+            except Exception:
+                pass
+        eng = RapidOCRv1()
+        return eng, _detect_rapidocr_device(eng, "CPU")
+    except ImportError:
+        pass
+
+    # Fallback: rapidocr (v2.x / v3.x)
+    try:
+        from rapidocr import RapidOCR as RapidOCRv2
+
+        if use_cuda:
+            try:
+                eng = RapidOCRv2(
+                    params={
+                        "EngineConfig.onnxruntime.use_cuda": True,
+                        "EngineConfig.onnxruntime.cuda_ep_cfg.device_id": 0,
+                        "EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_algo_search": "DEFAULT",
+                    }
+                )
+                return eng, _detect_rapidocr_device(eng, "CUDA")
+            except Exception:
+                pass
+        elif use_dml:
+            try:
+                eng = RapidOCRv2(params={"EngineConfig.onnxruntime.use_dml": True})
+                return eng, _detect_rapidocr_device(eng, "DirectML")
+            except Exception:
+                pass
+        eng = RapidOCRv2()
+        return eng, _detect_rapidocr_device(eng, "CPU")
+    except Exception as exc:
+        raise RuntimeError(
+            "未安装 RapidOCR，请在远端环境执行: pip install rapidocr-onnxruntime --no-deps"
+        ) from exc
+
+
+def _extract_rapidocr_text(raw_out: Any) -> str:
+    """Extract plain text from both rapidocr_onnxruntime (tuple) and rapidocr v2/v3 (RapidOCROutput)."""
+    if raw_out is None:
+        return ""
+    # rapidocr v2/v3 returns RapidOCROutput with .txts
+    txts = getattr(raw_out, "txts", None)
+    if txts is not None:
+        return " ".join(str(t) for t in txts if t)
+    # rapidocr_onnxruntime v1 returns (result_list, elapse)
+    res = raw_out[0] if isinstance(raw_out, tuple) and len(raw_out) > 0 else raw_out
+    if isinstance(res, list):
+        return " ".join(str(line[1]) for line in res if isinstance(line, (list, tuple)) and len(line) > 1 and line[1])
+    return ""
+
+
 def run_ocr_pipeline(
     db: Database,
     cfg: AppConfig,
     *,
     scope: str = "screenshots_and_docs",
+    use_gpu: bool | None = None,
     stop_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Optional RapidOCR runner for screenshots & documents -> updates SQLite FTS5."""
-    ocr_engine = None
-    try:
-        from rapidocr_onnxruntime import RapidOCR
-
-        ocr_engine = RapidOCR()
-    except Exception:
-        try:
-            from rapidocr import RapidOCR
-
-            ocr_engine = RapidOCR()
-        except Exception as exc:
-            raise RuntimeError(
-                "未安装 RapidOCR，请在远端环境执行: pip install rapidocr-onnxruntime --no-deps"
-            ) from exc
+    """Optional RapidOCR runner (supports CUDA/DirectML GPU or CPU toggle) -> updates SQLite FTS5."""
+    ocr_engine, active_dev = _build_rapidocr_engine(cfg, use_gpu=use_gpu)
 
     where = "corrupted = 0 AND (stage_flags & ?) = 0"
     if scope == "screenshots_and_docs":
@@ -1852,7 +2086,7 @@ def run_ocr_pipeline(
 
     total = len(pending)
     if total == 0:
-        return {"processed": 0}
+        return {"processed": 0, "device": active_dev}
 
     tmap = db.ensure_tags(
         [
@@ -1869,48 +2103,66 @@ def run_ocr_pipeline(
     tag_rows: list[tuple[int, int, float, str]] = []
     t0 = time.time()
 
-    for r in pending:
+    if on_progress:
+        on_progress({"stage": "ocr", "message": f"[{active_dev}] 正在启动截图文字识别 ({total} 张)...", "done": 0, "total": total})
+
+    for decoded in _iter_prefetched_batches(
+        pending, 32, max(2, min(4, cfg.scan_workers)), stop_event=stop_event, pause_event=pause_event, prefetch=2
+    ):
         if stop_event and stop_event.is_set():
             break
-        iid = int(r["id"])
-        im = _open_rgb_safe(r["path"])
-        text = ""
-        if im is not None:
-            arr = cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)
-            try:
-                res, _ = ocr_engine(arr)
-                if res:
-                    text = " ".join(str(line[1]) for line in res if len(line) > 1 and line[1])
-            except Exception:
-                text = ""
+        for r, im in decoded:
+            if stop_event and stop_event.is_set():
+                break
+            while pause_event and pause_event.is_set():
+                if stop_event and stop_event.is_set():
+                    break
+                time.sleep(0.25)
 
-        with db.write() as conn:
-            conn.execute(
-                "UPDATE images SET ocr_text=?, stage_flags=stage_flags | ? WHERE id=?",
-                (text[:4000], STAGE_OCR, iid),
-            )
-        fts_ids.append(iid)
+            iid = int(r["id"])
+            text = ""
+            if im is not None:
+                arr = cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)
+                try:
+                    text = _extract_rapidocr_text(ocr_engine(arr))
+                except Exception:
+                    text = ""
 
-        if len(text) >= 60:
-            tag_rows.append((iid, tmap["ocr:text_heavy"], 0.95, "ocr"))
-        if money_re.search(text):
-            tag_rows.append((iid, tmap["ocr:money_order"], 0.95, "ocr"))
-        if code_re.search(text):
-            tag_rows.append((iid, tmap["ocr:code"], 0.92, "ocr"))
+            with db.write() as conn:
+                conn.execute(
+                    "UPDATE images SET ocr_text=?, stage_flags=stage_flags | ? WHERE id=?",
+                    (text[:4000], STAGE_OCR, iid),
+                )
+            fts_ids.append(iid)
 
-        done += 1
-        if done % 50 == 0 or done == total:
-            db.sync_fts_batch(fts_ids)
-            fts_ids.clear()
-            if tag_rows:
-                db.upsert_image_tags(tag_rows)
-                tag_rows.clear()
-            if on_progress:
-                spd = done / max(0.05, time.time() - t0)
-                on_progress({"stage": "ocr", "message": f"正在提取截图文字 ({done}/{total})", "done": done, "total": total, "speed": round(spd, 1)})
+            if len(text) >= 60:
+                tag_rows.append((iid, tmap["ocr:text_heavy"], 0.95, "ocr"))
+            if money_re.search(text):
+                tag_rows.append((iid, tmap["ocr:money_order"], 0.95, "ocr"))
+            if code_re.search(text):
+                tag_rows.append((iid, tmap["ocr:code"], 0.92, "ocr"))
+
+            done += 1
+            if done % 25 == 0 or done == total:
+                db.sync_fts_batch(fts_ids)
+                fts_ids.clear()
+                if tag_rows:
+                    db.upsert_image_tags(tag_rows)
+                    tag_rows.clear()
+                if on_progress:
+                    spd = done / max(0.05, time.time() - t0)
+                    on_progress(
+                        {
+                            "stage": "ocr",
+                            "message": f"[{active_dev}] 正在提取截图文字 ({done}/{total})",
+                            "done": done,
+                            "total": total,
+                            "speed": round(spd, 1),
+                        }
+                    )
 
     if fts_ids:
         db.sync_fts_batch(fts_ids)
     if tag_rows:
         db.upsert_image_tags(tag_rows)
-    return {"processed": done, "elapsed_sec": round(time.time() - t0, 2)}
+    return {"processed": done, "device": active_dev, "elapsed_sec": round(time.time() - t0, 2)}

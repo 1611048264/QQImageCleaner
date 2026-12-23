@@ -36,12 +36,15 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
   const [sysInfo, setSysInfo] = useState<any>(null);
   const [wd14Scope, setWd14Scope] = useState("anime_and_art");
   const [nsfw3dScope, setNsfw3dScope] = useState("photos_and_3d");
+  const [ocrScope, setOcrScope] = useState("screenshots_and_docs");
   const [configDraft, setConfigDraft] = useState<any>({});
+  const [gpuSaveTip, setGpuSaveTip] = useState<string>("");
   const [fusedOpts, setFusedOpts] = useState({
     enable_embed: true,
     enable_wd14: true,
     enable_nsfw3d: true,
     enable_cluster: true,
+    enable_ocr: false,
     skip_junk_tiny: true,
   });
 
@@ -85,12 +88,35 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
     }
   };
 
+  const patchGpuConfig = async (patch: Record<string, any>, tip: string) => {
+    setConfigDraft((prev: any) => ({ ...prev, ...patch }));
+    try {
+      const res = await apiFetch("/api/system/config", {
+        method: "POST",
+        body: JSON.stringify(patch),
+      });
+      if (res?.config) setConfigDraft(res.config);
+      setGpuSaveTip(tip);
+      window.setTimeout(() => setGpuSaveTip((cur) => (cur === tip ? "" : cur)), 2500);
+    } catch (e: any) {
+      alert(e.message);
+      loadAll();
+    }
+  };
+
   const saveConfig = async () => {
     await apiFetch("/api/system/config", {
       method: "POST",
       body: JSON.stringify({
         access_password: configDraft.access_password ?? "",
         nsfw_pin: configDraft.nsfw_pin ?? "",
+        device: configDraft.device ?? "auto",
+        siglip_vision_use_gpu: configDraft.siglip_vision_use_gpu !== false,
+        siglip_text_use_gpu: configDraft.siglip_text_use_gpu !== false,
+        dinov2_use_gpu: configDraft.dinov2_use_gpu !== false,
+        wd14_use_gpu: configDraft.wd14_use_gpu !== false,
+        nsfw3d_use_gpu: configDraft.nsfw3d_use_gpu !== false,
+        ocr_use_gpu: configDraft.ocr_use_gpu !== false,
         batch_size_embed: Number(configDraft.batch_size_embed || 64),
         batch_size_tagger: Number(configDraft.batch_size_tagger || 48),
         thermal_throttle_ms: Number(configDraft.thermal_throttle_ms || 0),
@@ -102,6 +128,20 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
     loadAll();
   };
 
+  const hwGpuReady = !!(sysInfo?.hardware?.cuda_available || sysInfo?.hardware?.dml_available || sysInfo?.hardware?.gpu_available);
+  const globalDevice = configDraft.device || "auto";
+  const ocrUseGpu = configDraft.ocr_use_gpu !== false;
+  const ocrWillUseGpu = globalDevice !== "cpu" && ocrUseGpu && hwGpuReady;
+
+  const gpuEngines: Array<{ key: string; title: string; vram: string; desc: string }> = [
+    { key: "siglip_vision_use_gpu", title: "SigLIP 2 视觉编码", vram: "~1.5 GB", desc: "图像向量底座、样本参考图编码" },
+    { key: "siglip_text_use_gpu", title: "SigLIP 2 文本编码", vram: "~0.6 GB", desc: "零样本打标、以文搜图、热增 Tag、样本文字冷启动" },
+    { key: "dinov2_use_gpu", title: "DINOv2 全局 + 1+4 切片", vram: "~1.1 GB", desc: "画风/外观相似聚类、小主体局部检索" },
+    { key: "wd14_use_gpu", title: "WD14 v3 万级打标", vram: "~2.5 GB", desc: "10,000+ 二次元细标签与四级 NSFW" },
+    { key: "nsfw3d_use_gpu", title: "三次元 / 实拍 NSFW", vram: "~1.0 GB", desc: "实拍照片、Cosplay 与 3D CG 尺度分级" },
+    { key: "ocr_use_gpu", title: "RapidOCR 截图文字识别", vram: "~0.5 GB", desc: "开启走 GPU 轨提速；关闭走 CPU 轨可与 GPU 并行" },
+  ];
+
   const gpuLane: LaneState = job.lanes?.gpu || job;
   const cpuLane: LaneState = job.lanes?.cpu || { job_id: null, kind: "idle", status: "idle", progress: { message: "空闲" } };
   const dlLane: LaneState = job.lanes?.download || { job_id: null, kind: "idle", status: "idle", progress: { message: "空闲" } };
@@ -111,8 +151,8 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
   const dlBusy = dlLane.status === "running" || dlLane.status === "paused";
 
   const laneMeta: Array<{ key: "gpu" | "cpu" | "download"; title: string; badge: string; lane: LaneState }> = [
-    { key: "gpu", title: "GPU 推理轨（向量 / 打标 / 分级 / 聚类）", badge: "8G CUDA", lane: gpuLane },
-    { key: "cpu", title: "CPU 并行轨（扫描 / 去重 / OCR）", badge: "多核 CPU", lane: cpuLane },
+    { key: "gpu", title: "GPU 推理轨（向量 / 打标 / 分级 / 聚类 / GPU-OCR）", badge: hwGpuReady ? "GPU 加速" : "AI 轨道", lane: gpuLane },
+    { key: "cpu", title: "CPU 并行轨（扫描 / 去重 / CPU-OCR）", badge: "多核 CPU", lane: cpuLane },
     { key: "download", title: "模型下载轨（独立网络通道）", badge: "并发下载", lane: dlLane },
   ];
 
@@ -303,6 +343,7 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
               ["enable_wd14", "WD14 v3 万级细标签 + 四级NSFW"],
               ["enable_nsfw3d", "三次元/实拍 NSFW 分级"],
               ["enable_cluster", "结束后自动相似聚类"],
+              ["enable_ocr", "结束后自动 RapidOCR 截图识字"],
               ["skip_junk_tiny", "跳过小图碎片(省时)"],
             ].map(([k, lbl]) => (
               <label key={k} className="flex cursor-pointer items-center gap-1.5">
@@ -414,17 +455,59 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
 
           <div className="flex flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
             <div>
-              <div className="text-sm font-semibold text-white">2.5 截图 / 文档文字识别 (RapidOCR · CPU 并行轨)</div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-sm font-semibold text-white">2.5 截图 / 文档文字识别 (RapidOCR)</div>
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                    ocrWillUseGpu
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : "bg-zinc-800 text-zinc-400"
+                  }`}
+                >
+                  {ocrWillUseGpu ? "GPU 加速" : "CPU 并行轨"}
+                </span>
+              </div>
               <p className="mt-1 text-xs text-zinc-400">
-                走独立 CPU 轨道，可与上方 GPU 向量/打标同时运行！提取聊天、教程、账单截图文字并建 FTS5 索引。
+                提取聊天、教程、账单截图文字并建 FTS5 索引。开启 GPU 开关走 GPU 轨高速识别；关闭走 CPU 轨可与上方 GPU 任务同时并行！
               </p>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <select
+                  value={ocrScope}
+                  onChange={(e) => setOcrScope(e.target.value)}
+                  className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-200"
+                >
+                  <option value="screenshots_and_docs">仅截图/文档/广告/梗图（推荐）</option>
+                  <option value="all_non_junk">全部非碎片图片</option>
+                </select>
+                <label
+                  className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200"
+                  title="勾选后使用 CUDA/DirectML GPU 跑 RapidOCR（防 OOM 走 GPU 轨）；取消则走 CPU 轨与 GPU 并行"
+                >
+                  <input
+                    type="checkbox"
+                    checked={ocrUseGpu}
+                    onChange={(e) =>
+                      patchGpuConfig(
+                        { ocr_use_gpu: e.target.checked },
+                        e.target.checked ? "RapidOCR 已切换为 GPU 加速" : "RapidOCR 已切换为 CPU 并行轨"
+                      )
+                    }
+                    className="accent-emerald-500"
+                  />
+                  <span>GPU</span>
+                </label>
+              </div>
             </div>
             <button
-              disabled={cpuBusy}
-              onClick={() => startTask("/api/pipeline/ocr", { scope: "screenshots_and_docs" })}
-              className="mt-3 w-full rounded-lg bg-zinc-800 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
+              disabled={ocrWillUseGpu ? gpuBusy : cpuBusy}
+              onClick={() => startTask("/api/pipeline/ocr", { scope: ocrScope, use_gpu: ocrUseGpu })}
+              className={`mt-3 w-full rounded-lg py-1.5 text-xs font-medium text-white disabled:opacity-40 ${
+                ocrWillUseGpu
+                  ? "bg-emerald-600 hover:bg-emerald-500"
+                  : "bg-zinc-800 text-zinc-100 hover:bg-zinc-700"
+              }`}
             >
-              提取截图文字索引 (可与GPU并行)
+              {ocrWillUseGpu ? "提取截图文字索引 (GPU 加速)" : "提取截图文字索引 (CPU 并行轨)"}
             </button>
           </div>
         </div>
@@ -486,6 +569,131 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
         </div>
       </div>
 
+      {/* Per-Engine GPU Acceleration Switchboard */}
+      <div className="rounded-xl border border-emerald-500/30 bg-zinc-900/70 p-4 text-xs">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Zap className="h-4 w-4 text-emerald-400" />
+            <span className="text-sm font-semibold text-zinc-100">GPU 加速开关总控（所有支持 GPU 的推理引擎独立可控）</span>
+            {gpuSaveTip && (
+              <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-[11px] text-emerald-300">
+                ✓ {gpuSaveTip}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-1.5 text-zinc-300">
+              <span>全局推理设备:</span>
+              <select
+                value={globalDevice}
+                onChange={(e) =>
+                  patchGpuConfig({ device: e.target.value }, `全局推理设备已切换为 ${e.target.value}`)
+                }
+                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100"
+              >
+                <option value="auto">自动优先 GPU (auto)</option>
+                <option value="cuda">NVIDIA CUDA GPU</option>
+                <option value="dml">Windows DirectML GPU</option>
+                <option value="cpu">全局强制纯 CPU</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              onClick={() =>
+                patchGpuConfig(
+                  {
+                    device: "auto",
+                    siglip_vision_use_gpu: true,
+                    siglip_text_use_gpu: true,
+                    dinov2_use_gpu: true,
+                    wd14_use_gpu: true,
+                    nsfw3d_use_gpu: true,
+                    ocr_use_gpu: true,
+                  },
+                  "已一键开启全部 6 项 GPU 加速"
+                )
+              }
+              className="rounded-lg bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-500"
+            >
+              一键全开 GPU
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                patchGpuConfig(
+                  {
+                    siglip_vision_use_gpu: false,
+                    siglip_text_use_gpu: false,
+                    dinov2_use_gpu: false,
+                    wd14_use_gpu: false,
+                    nsfw3d_use_gpu: false,
+                    ocr_use_gpu: false,
+                  },
+                  "已将全部 6 项切回 CPU"
+                )
+              }
+              className="rounded-lg bg-zinc-800 px-2.5 py-1 text-zinc-300 hover:bg-zinc-700"
+            >
+              全部切回 CPU
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+          {gpuEngines.map((eng) => {
+            const on = configDraft[eng.key] !== false;
+            const effectiveGpu = globalDevice !== "cpu" && on && hwGpuReady;
+            return (
+              <label
+                key={eng.key}
+                className={`flex cursor-pointer items-start justify-between gap-2.5 rounded-xl border p-3 transition ${
+                  on && globalDevice !== "cpu"
+                    ? "border-emerald-500/40 bg-emerald-950/15"
+                    : "border-zinc-800 bg-zinc-950/70"
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 font-medium text-zinc-100">
+                    <span>{eng.title}</span>
+                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                      {eng.vram}
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] ${
+                        effectiveGpu
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : on && globalDevice !== "cpu"
+                          ? "bg-amber-500/20 text-amber-300"
+                          : "bg-zinc-800 text-zinc-400"
+                      }`}
+                    >
+                      {effectiveGpu ? "GPU 就绪" : on && globalDevice !== "cpu" ? "无GPU回退CPU" : "CPU"}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[11px] text-zinc-400">{eng.desc}</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={on}
+                  disabled={globalDevice === "cpu"}
+                  onChange={(e) =>
+                    patchGpuConfig(
+                      { [eng.key]: e.target.checked },
+                      `${eng.title} 已切换为 ${e.target.checked ? "GPU 优先" : "CPU"}`
+                    )
+                  }
+                  className="mt-1 h-4 w-4 shrink-0 accent-emerald-500 disabled:opacity-40"
+                />
+              </label>
+            );
+          })}
+        </div>
+
+        <div className="mt-2.5 text-[11px] text-zinc-500">
+          说明：切换即自动保存并对下次推理/搜索实时生效。磁盘扫描、SHA-256/pHash 去重与 KMeans 聚类属于磁盘 I/O 与多核 CPU 运算，保持 CPU 运行效率最高。
+        </div>
+      </div>
+
       {/* Hardware Telemetry & Remote Settings */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 text-xs">
@@ -499,9 +707,13 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
                 <span>{sysInfo.hardware.gpu_name || "未检测到 NVIDIA GPU (当前 CPU 模式)"}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-zinc-500">CUDA 推理后端:</span>
-                <span className={sysInfo.hardware.cuda_available ? "text-emerald-400" : "text-amber-400"}>
-                  {sysInfo.hardware.cuda_available ? "CUDAExecutionProvider 已激活" : "CPUExecutionProvider"}
+                <span className="text-zinc-500">GPU 推理后端:</span>
+                <span className={hwGpuReady ? "text-emerald-400" : "text-amber-400"}>
+                  {sysInfo.hardware.cuda_available
+                    ? "CUDAExecutionProvider 已激活"
+                    : sysInfo.hardware.dml_available
+                    ? "DmlExecutionProvider (DirectML) 已激活"
+                    : "CPUExecutionProvider"}
                 </span>
               </div>
               <div className="flex justify-between">

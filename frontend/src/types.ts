@@ -54,6 +54,7 @@ export interface ImageItem {
   waste_score: number;
   aesthetic_score: number;
   primary_category: string;
+  category_manual?: boolean;
   nsfw_rating: "general" | "sensitive" | "questionable" | "explicit" | string;
   nsfw_score: number;
   nsfw_medium: string;
@@ -62,6 +63,7 @@ export interface ImageItem {
   user_status: "unreviewed" | "keep" | "trash" | "ignore" | string;
   ocr_text: string;
   search_score?: number;
+  cluster_sim?: number;
   tags?: TagItem[];
   duplicates?: DuplicateMember[];
 }
@@ -121,6 +123,18 @@ export interface SampleProject {
   pos_count: number;
   neg_count: number;
 }
+
+export const EDITABLE_CATEGORIES = [
+  "photo",
+  "anime_art",
+  "cg_3d",
+  "screenshot_chat",
+  "screenshot_doc",
+  "game",
+  "meme",
+  "ad_promo",
+  "junk_tiny",
+] as const;
 
 export const CATEGORY_LABELS: Record<string, string> = {
   photo: "实拍照片",

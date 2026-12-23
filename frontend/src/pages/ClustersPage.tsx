@@ -14,11 +14,13 @@ import {
   SlidersHorizontal,
   GitMerge,
   X,
+  Brain,
 } from "lucide-react";
 import { apiFetch, thumbUrl } from "../api";
+import { CategoryTrainerModal } from "../components/CategoryTrainerModal";
 import { ClusterParamsPanel } from "../components/ClusterParamsPanel";
 import { LightboxModal } from "../components/LightboxModal";
-import { CATEGORY_LABELS, formatBytes, isNsfwRating, JobState } from "../types";
+import { CATEGORY_LABELS, EDITABLE_CATEGORIES, formatBytes, isNsfwRating, JobState } from "../types";
 
 interface Props {
   active: boolean;
@@ -212,6 +214,8 @@ export const ClustersPage: React.FC<Props> = ({
   const [loading, setLoading] = useState<boolean>(false);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [lightboxId, setLightboxId] = useState<number | null>(null);
+  const [catTrainerOpen, setCatTrainerOpen] = useState<boolean>(false);
+  const [catTrainerClusterId, setCatTrainerClusterId] = useState<number | null>(null);
   const [pageInput, setPageInput] = useState<string>("");
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -611,6 +615,23 @@ export const ClustersPage: React.FC<Props> = ({
     load(true);
   };
 
+  const setClusterCategory = async (clusterId: number, newCategory: string) => {
+    try {
+      await apiFetch(`/api/clusters/${clusterId}/category`, {
+        method: "POST",
+        body: JSON.stringify({ category: newCategory }),
+      });
+      setData((prev) => ({
+        ...prev,
+        items: prev.items.map((g: any) =>
+          g.cluster_id === clusterId ? { ...g, sample_category: newCategory, sample_category_ratio: 1 } : g
+        ),
+      }));
+    } catch (e: any) {
+      alert(e.message);
+    }
+  };
+
   const markDupTrash = async (dupGroupId: number) => {
     await apiFetch("/api/images/batch-status-filter", {
       method: "POST",
@@ -799,6 +820,17 @@ export const ClustersPage: React.FC<Props> = ({
                     </option>
                   ))}
                 </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCatTrainerClusterId(null);
+                    setCatTrainerOpen(true);
+                  }}
+                  className="flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-600/20 px-2.5 py-1 text-xs font-medium text-indigo-200 hover:bg-indigo-600/35"
+                  title="手动修正误判大类并 2 秒训练专属大类分类器重评全库"
+                >
+                  <Brain className="h-3.5 w-3.5" /> 大类校准 / 训练
+                </button>
                 <label className="flex items-center gap-1 text-zinc-400" title="仅显示至少包含这么多张图的簇">
                   <span>最少</span>
                   <select
@@ -954,9 +986,32 @@ export const ClustersPage: React.FC<Props> = ({
                               >
                                 <div className="mb-2 flex items-center justify-between gap-2 text-xs">
                                   <div className="flex min-w-0 items-center gap-1.5">
-                                    <span className="truncate font-semibold text-zinc-100">
-                                      簇 #{g.cluster_id} · {CATEGORY_LABELS[g.sample_category] || g.sample_category}
-                                    </span>
+                                    <span className="shrink-0 font-semibold text-zinc-100">簇 #{g.cluster_id}</span>
+                                    <select
+                                      value={g.sample_category || "uncategorized"}
+                                      onChange={(e) => setClusterCategory(g.cluster_id, e.target.value)}
+                                      title="点击可直接修改本簇全部图片的大类，并自动加入专属大类训练集"
+                                      className="max-w-36 truncate rounded border border-zinc-700/80 bg-zinc-950/90 px-1.5 py-0.5 text-[11px] font-medium text-indigo-200 hover:border-indigo-500 focus:border-indigo-500 focus:outline-none"
+                                    >
+                                      {!EDITABLE_CATEGORIES.includes(g.sample_category) && (
+                                        <option value={g.sample_category || "uncategorized"}>
+                                          {CATEGORY_LABELS[g.sample_category] || g.sample_category || "待分类"}
+                                        </option>
+                                      )}
+                                      {EDITABLE_CATEGORIES.map((ck) => (
+                                        <option key={ck} value={ck}>
+                                          {CATEGORY_LABELS[ck]}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {typeof g.sample_category_ratio === "number" && g.sample_category_ratio > 0 && g.sample_category_ratio < 0.99 && (
+                                      <span
+                                        className="shrink-0 text-[10px] text-zinc-500"
+                                        title={`本簇主大类占比 ${Math.round(g.sample_category_ratio * 100)}%`}
+                                      >
+                                        {Math.round(g.sample_category_ratio * 100)}%
+                                      </span>
+                                    )}
                                     {isLastVisited && (
                                       <span className="shrink-0 rounded bg-indigo-500/25 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200">
                                         上次查看
@@ -967,6 +1022,27 @@ export const ClustersPage: React.FC<Props> = ({
                                     {g.count} 张 · {formatBytes(g.total_bytes)}
                                   </span>
                                 </div>
+
+                                {g.mismatch_count > 0 && Array.isArray(g.category_breakdown) && g.category_breakdown.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setCatTrainerClusterId(g.cluster_id);
+                                      setCatTrainerOpen(true);
+                                    }}
+                                    title="点击打开本簇纠偏视图，快速揪出大类误判或混入异类图并校准分类器"
+                                    className="mb-2 flex w-full items-center justify-between gap-1.5 rounded-lg border border-amber-500/25 bg-amber-950/20 px-2 py-1 text-left text-[10px] text-amber-200 hover:border-amber-400/50 hover:bg-amber-950/35"
+                                  >
+                                    <span className="truncate">
+                                      含异类 <b>{g.mismatch_count}</b> 张：
+                                      {g.category_breakdown
+                                        .slice(1, 3)
+                                        .map((b: any) => `${CATEGORY_LABELS[b.category] || b.category} ${b.count}`)
+                                        .join(" · ")}
+                                    </span>
+                                    <span className="shrink-0 text-amber-300">纠偏 →</span>
+                                  </button>
+                                )}
 
                                 <div className={`grid ${clusterThumbGridCols} gap-1.5`}>
                                   {previewIds.map((pid: number) => (
@@ -1003,6 +1079,20 @@ export const ClustersPage: React.FC<Props> = ({
                                   >
                                     明细{g.count > previewIds.length ? ` (${g.count})` : ""}
                                     <ArrowRight className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    onClick={() => {
+                                      setCatTrainerClusterId(g.cluster_id);
+                                      setCatTrainerOpen(true);
+                                    }}
+                                    title="查看本簇疑似大类误判图与低相似度离群混入图，标正后校准专属分类器"
+                                    className={`flex items-center gap-1 rounded-lg border px-2 py-1.5 ${
+                                      g.mismatch_count > 0
+                                        ? "border-amber-500/40 bg-amber-600/20 text-amber-200 hover:bg-amber-600/35"
+                                        : "border-zinc-700 bg-zinc-800/80 text-zinc-300 hover:bg-zinc-700"
+                                    }`}
+                                  >
+                                    <Brain className="h-3.5 w-3.5" /> 纠偏
                                   </button>
                                   <button
                                     onClick={() => openNeighborModal(g)}
@@ -1343,6 +1433,16 @@ export const ClustersPage: React.FC<Props> = ({
         onClose={() => setLightboxId(null)}
         onSelectImageId={(id) => setLightboxId(id)}
         onStatusChanged={() => load(true)}
+        onCategoryChanged={() => load(true)}
+      />
+
+      <CategoryTrainerModal
+        open={catTrainerOpen}
+        privacyMode={privacyMode}
+        initialClusterId={catTrainerClusterId}
+        onClose={() => setCatTrainerOpen(false)}
+        onTrained={() => load(true)}
+        onOpenImage={(id) => setLightboxId(id)}
       />
     </div>
   );

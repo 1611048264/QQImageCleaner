@@ -4,14 +4,14 @@ from __future__ import annotations
 
 # Primary category definitions: (code, zh_name, en_prompt_for_siglip)
 CATEGORY_DEFS: list[tuple[str, str, str]] = [
-    ("photo", "实拍照片", "a real life photograph taken with a camera or smartphone, natural photo"),
+    ("photo", "实拍照片", "a real life camera or smartphone photograph of everyday life, street scenery, food, people, pets, gadgets, or physical objects"),
     ("anime_art", "二次元/插画", "anime illustration, manga art, 2d digital anime drawing, pixiv artwork"),
     ("cg_3d", "3D/游戏CG", "3d rendered cg artwork, game character render, unreal engine 3d art"),
     ("screenshot_chat", "聊天/软件截图", "mobile phone chat screenshot, qq or wechat conversation screenshot, app interface"),
     ("screenshot_doc", "干货/文档资料", "document page, presentation slide, study notes, chart diagram, code editor screenshot, tutorial"),
     ("game", "游戏画面截图", "video game gameplay screenshot, game hud, game lobby or match result screen"),
     ("meme", "表情包/梗图", "internet meme, funny reaction sticker, panda head meme, humorous image with caption text"),
-    ("ad_promo", "广告/营销/二维码", "promotional poster, advertisement banner, ecommerce product ad, qr code flyer"),
+    ("ad_promo", "广告/营销/二维码", "commercial promotional poster with big sale discount text, marketing ad banner graphic, qr code flyer to scan, coupon poster"),
 ]
 
 # Rich zero-shot multi-tags scored against SigLIP 2 embeddings in < 1 second for 500k images:

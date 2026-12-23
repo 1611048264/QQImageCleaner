@@ -141,6 +141,12 @@ CREATE TABLE IF NOT EXISTS nsfw_manual_labels (
     updated_at REAL NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS category_manual_labels (
+    image_id INTEGER PRIMARY KEY,
+    category TEXT NOT NULL,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+
 -- High-selectivity indexes for million-scale filtering
 CREATE INDEX IF NOT EXISTS idx_images_status ON images(user_status);
 CREATE INDEX IF NOT EXISTS idx_images_category ON images(primary_category);
@@ -332,6 +338,7 @@ class Database:
         ocr_query: str | None = None,
         preset: str | None = None,
         candidate_scores: dict[int, float] | None = None,
+        cluster_sim_scores: dict[int, float] | None = None,
         sort_by: str = "id",
         sort_dir: str = "desc",
     ) -> dict[str, Any]:
@@ -544,6 +551,18 @@ class Database:
                 items.sort(key=lambda x: x["search_score"], reverse=(direction == "DESC"))
                 start = max(0, (page - 1) * page_size)
                 items = items[start : start + page_size]
+            elif cluster_sim_scores is not None and sort_by == "cluster_sim":
+                # Sort all matching images in the cluster by similarity to cluster centroid (ASC = outliers first!)
+                rows = conn.execute(
+                    f"SELECT i.* FROM images i WHERE {where_sql}",
+                    params,
+                ).fetchall()
+                items = [dict(r) for r in rows]
+                for it in items:
+                    it["cluster_sim"] = round(float(cluster_sim_scores.get(it["id"], 1.0)), 4)
+                items.sort(key=lambda x: (x["cluster_sim"], x["id"]), reverse=(direction == "DESC"))
+                start = max(0, (page - 1) * page_size)
+                items = items[start : start + page_size]
             else:
                 offset = max(0, (page - 1) * page_size)
                 rows = conn.execute(
@@ -554,6 +573,10 @@ class Database:
                 if candidate_scores is not None:
                     for it in items:
                         it["search_score"] = round(float(candidate_scores.get(it["id"], 0.0)), 4)
+                if cluster_sim_scores is not None:
+                    for it in items:
+                        if it["id"] in cluster_sim_scores:
+                            it["cluster_sim"] = round(float(cluster_sim_scores[it["id"]]), 4)
 
             # Attach top tags for returned items (chunked to stay within SQLite variable limits)
             if items:
@@ -641,6 +664,11 @@ class Database:
                 (image_id,),
             ).fetchone()
             item["nsfw_manual"] = man_row is not None
+            cat_man_row = conn.execute(
+                "SELECT category, updated_at FROM category_manual_labels WHERE image_id=?",
+                (image_id,),
+            ).fetchone()
+            item["category_manual"] = cat_man_row is not None
             return item
 
     def get_manual_nsfw_ids(self) -> set[int]:
@@ -767,6 +795,155 @@ class Database:
         if tag_rows:
             self.upsert_image_tags(tag_rows)
         return updated
+
+    def get_manual_category_ids(self) -> set[int]:
+        with self.read() as conn:
+            rows = conn.execute("SELECT image_id FROM category_manual_labels").fetchall()
+            return {int(r["image_id"]) for r in rows}
+
+    def get_manual_category_stats(self) -> dict[str, int]:
+        counts: dict[str, int] = {
+            "photo": 0,
+            "anime_art": 0,
+            "cg_3d": 0,
+            "screenshot_chat": 0,
+            "screenshot_doc": 0,
+            "game": 0,
+            "meme": 0,
+            "ad_promo": 0,
+            "junk_tiny": 0,
+            "total": 0,
+        }
+        with self.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.category, COUNT(*) AS cnt
+                FROM category_manual_labels m
+                JOIN images i ON i.id = m.image_id
+                WHERE i.corrupted = 0
+                GROUP BY m.category
+                """
+            ).fetchall()
+            for r in rows:
+                k = str(r["category"] or "")
+                c = int(r["cnt"])
+                if k in counts:
+                    counts[k] = c
+                counts["total"] += c
+        return counts
+
+    def set_manual_category_labels(self, image_ids: list[int], category: str) -> int:
+        """Manually override primary_category and persist to category_manual_labels (or 'clear' lock)."""
+        if not image_ids:
+            return 0
+        cat_zh_map = {
+            "photo": "实拍照片",
+            "anime_art": "二次元/插画",
+            "cg_3d": "3D/游戏CG",
+            "screenshot_chat": "聊天/软件截图",
+            "screenshot_doc": "干货/文档资料",
+            "game": "游戏画面",
+            "meme": "表情包/梗图",
+            "ad_promo": "广告/二维码",
+            "junk_tiny": "小图碎片",
+        }
+        if category == "clear":
+            deleted = 0
+            with self.write() as conn:
+                for i in range(0, len(image_ids), 500):
+                    chunk = [int(x) for x in image_ids[i : i + 500]]
+                    ph = ",".join("?" * len(chunk))
+                    cur = conn.execute(
+                        f"DELETE FROM category_manual_labels WHERE image_id IN ({ph})",
+                        chunk,
+                    )
+                    deleted += cur.rowcount
+            return deleted
+
+        if category not in cat_zh_map:
+            raise ValueError(f"无效的图像大类: {category}")
+
+        tmap = self.ensure_tags([(f"cat:{category}", cat_zh_map[category], "cat")])
+        tid = tmap[f"cat:{category}"]
+        now = time.time()
+        tag_rows: list[tuple[int, int, float, str]] = []
+        updated = 0
+
+        with self.write() as conn:
+            for i in range(0, len(image_ids), 500):
+                chunk = [int(x) for x in image_ids[i : i + 500]]
+                ph = ",".join("?" * len(chunk))
+                existing = [
+                    int(r["id"])
+                    for r in conn.execute(f"SELECT id FROM images WHERE id IN ({ph})", chunk).fetchall()
+                ]
+                if not existing:
+                    continue
+                eph = ",".join("?" * len(existing))
+                conn.execute(
+                    f"UPDATE images SET primary_category=? WHERE id IN ({eph})",
+                    [category, *existing],
+                )
+                conn.execute(
+                    f"""
+                    DELETE FROM image_tags
+                    WHERE image_id IN ({eph})
+                      AND tag_id IN (SELECT id FROM tags WHERE namespace = 'cat')
+                    """,
+                    existing,
+                )
+                conn.executemany(
+                    """
+                    INSERT INTO category_manual_labels(image_id, category, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(image_id) DO UPDATE SET
+                        category=excluded.category,
+                        updated_at=excluded.updated_at
+                    """,
+                    [(iid, category, now) for iid in existing],
+                )
+                for iid in existing:
+                    tag_rows.append((iid, tid, 1.0, "manual"))
+                updated += len(existing)
+
+        if tag_rows:
+            self.upsert_image_tags(tag_rows)
+        return updated
+
+    def set_cluster_category(self, cluster_id: int, category: str) -> int:
+        """Relabel all non-corrupted images in a cluster and lock them in category_manual_labels."""
+        with self.read() as conn:
+            rows = conn.execute(
+                "SELECT id FROM images WHERE corrupted = 0 AND cluster_id = ?",
+                (int(cluster_id),),
+            ).fetchall()
+        ids = [int(r["id"]) for r in rows]
+        if not ids:
+            return 0
+        return self.set_manual_category_labels(ids, category)
+
+    def remove_images_from_cluster(
+        self, image_ids: list[int], *, create_new_cluster: bool = False
+    ) -> dict[str, Any]:
+        """Remove outlier/mis-clustered images from their current cluster (or split into a new cluster)."""
+        clean_ids = sorted({int(x) for x in image_ids})
+        if not clean_ids:
+            return {"updated": 0, "new_cluster_id": -1}
+        updated = 0
+        with self.write() as conn:
+            target_cid = -1
+            if create_new_cluster:
+                row = conn.execute("SELECT COALESCE(MAX(cluster_id), -1) AS mx FROM images").fetchone()
+                target_cid = max(0, int(row["mx"]) + 1)
+            for i in range(0, len(clean_ids), 500):
+                chunk = clean_ids[i : i + 500]
+                ph = ",".join("?" * len(chunk))
+                cur = conn.execute(
+                    f"UPDATE images SET cluster_id=? WHERE id IN ({ph})",
+                    [target_cid, *chunk],
+                )
+                updated += cur.rowcount
+        return {"updated": updated, "new_cluster_id": target_cid}
 
     def batch_update_status(self, image_ids: list[int], status: str) -> int:
         if not image_ids or status not in ("unreviewed", "keep", "trash", "ignore"):
@@ -1018,8 +1195,7 @@ class Database:
                     AVG(waste_score) AS avg_waste,
                     SUM(CASE WHEN user_status='keep' THEN 1 ELSE 0 END) AS keep_count,
                     SUM(CASE WHEN user_status='trash' THEN 1 ELSE 0 END) AS trash_count,
-                    SUM(CASE WHEN user_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed_count,
-                    MIN(primary_category) AS sample_category
+                    SUM(CASE WHEN user_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed_count
                 FROM images
                 WHERE {where_sql}
                 GROUP BY cluster_id
@@ -1030,9 +1206,45 @@ class Database:
                 [*params, min_size, page_size, offset],
             ).fetchall()
 
+            # Compute true majority (mode) primary_category + top category breakdown per cluster!
+            dominant_cat: dict[int, tuple[str, int]] = {}
+            cat_breakdown: dict[int, list[dict[str, Any]]] = {}
+            cids = [int(g["cluster_id"]) for g in groups]
+            if cids:
+                cph = ",".join("?" * len(cids))
+                cat_rows = conn.execute(
+                    f"""
+                    SELECT cluster_id, primary_category, COUNT(*) AS cnt
+                    FROM images
+                    WHERE {where_sql} AND cluster_id IN ({cph})
+                    GROUP BY cluster_id, primary_category
+                    ORDER BY cluster_id ASC, cnt DESC, primary_category ASC
+                    """,
+                    [*params, *cids],
+                ).fetchall()
+                for cr in cat_rows:
+                    cid_i = int(cr["cluster_id"])
+                    cat_name = str(cr["primary_category"] or "uncategorized")
+                    cnt_i = int(cr["cnt"])
+                    if cid_i not in dominant_cat:
+                        dominant_cat[cid_i] = (cat_name, cnt_i)
+                    lst = cat_breakdown.setdefault(cid_i, [])
+                    if len(lst) < 4:
+                        lst.append({"category": cat_name, "count": cnt_i})
+
             result = []
             for g in groups:
                 d = dict(g)
+                cid_i = int(g["cluster_id"])
+                total_in_c = max(1, int(g["count"]))
+                dom_cat, dom_cnt = dominant_cat.get(cid_i, ("uncategorized", 0))
+                d["sample_category"] = dom_cat
+                d["sample_category_ratio"] = round(dom_cnt / total_in_c, 2)
+                d["mismatch_count"] = max(0, int(g["count"]) - dom_cnt)
+                d["category_breakdown"] = [
+                    {**b, "ratio": round(b["count"] / total_in_c, 2)}
+                    for b in cat_breakdown.get(cid_i, [])
+                ]
                 thumbs = conn.execute(
                     f"""
                     SELECT id, nsfw_rating, user_status FROM images

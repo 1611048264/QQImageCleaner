@@ -33,8 +33,14 @@ class AppConfig(BaseModel):
     # Active Project / Workspace inside ./data/<project_name>
     active_project: str = Field(default="default")
 
-    # Hardware tuning (defaults tuned for 8GB NVIDIA GPU + 48GB RAM + SSD)
-    device: str = Field(default="auto", description="auto | cuda | cpu")
+    # Hardware tuning & per-engine GPU acceleration switches (tuned for 8GB NVIDIA GPU + 48GB RAM)
+    device: str = Field(default="auto", description="auto | cuda | dml | cpu")
+    siglip_vision_use_gpu: bool = Field(default=True, description="Run SigLIP 2 vision encoder on GPU")
+    siglip_text_use_gpu: bool = Field(default=True, description="Run SigLIP 2 text encoder on GPU")
+    dinov2_use_gpu: bool = Field(default=True, description="Run DINOv2 (global + 1+4 tiles) on GPU")
+    wd14_use_gpu: bool = Field(default=True, description="Run WD14 v3 tagger + 2D NSFW on GPU")
+    nsfw3d_use_gpu: bool = Field(default=True, description="Run 3D/Photo NSFW classifier on GPU")
+    ocr_use_gpu: bool = Field(default=True, description="Run RapidOCR on GPU when CUDA/DirectML is available")
     batch_size_embed: int = Field(default=64, ge=4, le=256)
     batch_size_tagger: int = Field(default=48, ge=4, le=256)
     scan_workers: int = Field(default=8, ge=1, le=32)
@@ -118,6 +124,13 @@ def update_config(patch: dict[str, Any]) -> AppConfig:
     return new_cfg
 
 
+def resolve_engine_device(cfg: AppConfig, use_gpu: bool) -> str:
+    """Resolve effective ONNX Runtime device ('auto' | 'cuda' | 'dml' | 'cpu') for an engine."""
+    if cfg.device == "cpu" or not use_gpu:
+        return "cpu"
+    return cfg.device
+
+
 def detect_hardware_info() -> dict[str, Any]:
     """Detect GPU, VRAM, RAM, and available ONNX Runtime providers safely."""
     import psutil
@@ -128,6 +141,8 @@ def detect_hardware_info() -> dict[str, Any]:
         "ram_available_gb": round(psutil.virtual_memory().available / (1024**3), 1),
         "ort_providers": [],
         "cuda_available": False,
+        "dml_available": False,
+        "gpu_available": False,
         "gpu_name": None,
         "gpu_vram_gb": None,
     }
@@ -137,6 +152,8 @@ def detect_hardware_info() -> dict[str, Any]:
         providers = ort.get_available_providers()
         info["ort_providers"] = providers
         info["cuda_available"] = "CUDAExecutionProvider" in providers
+        info["dml_available"] = "DmlExecutionProvider" in providers
+        info["gpu_available"] = info["cuda_available"] or info["dml_available"]
     except Exception:
         pass
 

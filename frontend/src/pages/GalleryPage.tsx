@@ -14,17 +14,24 @@ import {
   ChevronRight,
   X,
   Brain,
+  Crosshair,
+  ThumbsUp,
+  ThumbsDown,
+  Unlink,
 } from "lucide-react";
 import { apiFetch, thumbUrl } from "../api";
+import { CategoryTrainerModal } from "../components/CategoryTrainerModal";
 import { LightboxModal } from "../components/LightboxModal";
 import { NsfwTrainerModal } from "../components/NsfwTrainerModal";
 import {
   CATEGORY_LABELS,
+  EDITABLE_CATEGORIES,
   formatBytes,
   ImageItem,
   isNsfwRating,
   NSFW_MEDIUM_LABELS,
   NSFW_RATING_LABELS,
+  SampleProject,
   STATUS_LABELS,
   TagItem,
 } from "../types";
@@ -52,8 +59,8 @@ export const GalleryPage: React.FC<Props> = ({
   const [categories, setCategories] = useState<string[]>(() => initialFilters?.categories || []);
   const [nsfwRatings, setNsfwRatings] = useState<string[]>(() => initialFilters?.nsfw_ratings || []);
   const [nsfwMediums, setNsfwMediums] = useState<string[]>(() => initialFilters?.nsfw_mediums || []);
-  const [includeTags, setIncludeTags] = useState<string[]>([]);
-  const [excludeTags, setExcludeTags] = useState<string[]>([]);
+  const [includeTags, setIncludeTags] = useState<string[]>(() => initialFilters?.include_tags || []);
+  const [excludeTags, setExcludeTags] = useState<string[]>(() => initialFilters?.exclude_tags || []);
   const [includeMode, setIncludeMode] = useState<"AND" | "OR">("AND");
   const [minSizeKb, setMinSizeKb] = useState<string>("");
   const [minInfo, setMinInfo] = useState<string>("");
@@ -115,6 +122,13 @@ export const GalleryPage: React.FC<Props> = ({
   const [lightboxOverrideId, setLightboxOverrideId] = useState<number | null>(null);
   const [batchTagInput, setBatchTagInput] = useState("");
   const [nsfwTrainerOpen, setNsfwTrainerOpen] = useState(false);
+  const [catTrainerOpen, setCatTrainerOpen] = useState(false);
+  const [catTrainerClusterId, setCatTrainerClusterId] = useState<number | null>(null);
+
+  // Custom feature training projects for direct batch labeling
+  const [sampleProjects, setSampleProjects] = useState<SampleProject[]>([]);
+  const [selectedFeatureProjId, setSelectedFeatureProjId] = useState<number | "">("");
+  const [featureNotice, setFeatureNotice] = useState<string>("");
 
   // Virtual Grid Layout
   const scrollParentRef = useRef<HTMLDivElement>(null);
@@ -154,6 +168,8 @@ export const GalleryPage: React.FC<Props> = ({
     setCategories(initialFilters.categories || []);
     setNsfwRatings(initialFilters.nsfw_ratings || []);
     setNsfwMediums(initialFilters.nsfw_mediums || []);
+    setIncludeTags(initialFilters.include_tags || []);
+    setExcludeTags(initialFilters.exclude_tags || []);
     setClusterId(initialFilters.cluster_id ?? null);
     setDupGroupId(initialFilters.dup_group_id ?? null);
     setSortBy(initialFilters.sort_by || "id");
@@ -238,6 +254,30 @@ export const GalleryPage: React.FC<Props> = ({
     return () => clearTimeout(t);
   }, [tagNs, tagSearch]);
 
+  const loadSampleProjects = useCallback(async () => {
+    try {
+      const res = await apiFetch("/api/samples/projects");
+      const list: SampleProject[] = res.projects || [];
+      setSampleProjects(list);
+      setSelectedFeatureProjId((prev) => {
+        if (prev && list.some((p) => p.id === prev)) return prev;
+        try {
+          const saved = Number(sessionStorage.getItem("qqvault_active_feature_proj"));
+          if (saved && list.some((p) => p.id === saved)) return saved;
+        } catch {
+          // ignore
+        }
+        return list.length > 0 ? list[0].id : "";
+      });
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    loadSampleProjects();
+  }, [loadSampleProjects]);
+
   const rows = useMemo(() => {
     const r: ImageItem[][] = [];
     for (let i = 0; i < items.length; i += cols) {
@@ -301,6 +341,50 @@ export const GalleryPage: React.FC<Props> = ({
     setSelected(new Set());
   };
 
+  const batchManualCategory = async (category: string) => {
+    const ids = Array.from(selected);
+    if (!ids.length || !category) return;
+    try {
+      await apiFetch("/api/category/manual-label", {
+        method: "POST",
+        body: JSON.stringify({ image_ids: ids, category }),
+      });
+      setItems((prev) =>
+        prev.map((it) => (selected.has(it.id) ? { ...it, primary_category: category, category_manual: true } : it))
+      );
+      setSelected(new Set());
+      const msg = `已将 ${ids.length} 张图大类修正为「${CATEGORY_LABELS[category] || category}」并加入专属大类训练集（可点左侧「图像大类 → 校准/训练」2秒重评全库）`;
+      setFeatureNotice(msg);
+      window.setTimeout(() => setFeatureNotice((cur) => (cur === msg ? "" : cur)), 4500);
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const batchRemoveFromCluster = async (createNewCluster = false) => {
+    const ids = Array.from(selected);
+    if (!ids.length) return;
+    try {
+      const res = await apiFetch("/api/clusters/remove-images", {
+        method: "POST",
+        body: JSON.stringify({ image_ids: ids, create_new_cluster: createNewCluster }),
+      });
+      if (clusterId !== null) {
+        const idSet = new Set(ids);
+        setItems((prev) => prev.filter((it) => !idSet.has(it.id)));
+        setTotal((t) => Math.max(0, t - ids.length));
+      }
+      setSelected(new Set());
+      const msg = createNewCluster
+        ? `已将 ${res.updated} 张图拆出到新相似簇 #${res.new_cluster_id}`
+        : `已将 ${res.updated} 张离群/误分图移出相似簇 #${clusterId}`;
+      setFeatureNotice(msg);
+      window.setTimeout(() => setFeatureNotice((cur) => (cur === msg ? "" : cur)), 4500);
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
   const batchAddTag = async () => {
     const ids = Array.from(selected);
     if (!ids.length || !batchTagInput.trim()) return;
@@ -310,6 +394,34 @@ export const GalleryPage: React.FC<Props> = ({
     });
     setBatchTagInput("");
     fetchImages();
+  };
+
+  const batchLabelFeature = async (label: 1 | -1) => {
+    const ids = Array.from(selected);
+    if (!ids.length || !selectedFeatureProjId) return;
+    const pid = Number(selectedFeatureProjId);
+    try {
+      const res = await apiFetch(`/api/samples/projects/${pid}/labels/batch`, {
+        method: "POST",
+        body: JSON.stringify({ image_ids: ids, label }),
+      });
+      const proj = sampleProjects.find((p) => p.id === pid);
+      setSampleProjects((prev) =>
+        prev.map((p) =>
+          p.id === pid
+            ? { ...p, pos_count: res.pos_count ?? p.pos_count, neg_count: res.neg_count ?? p.neg_count }
+            : p
+        )
+      );
+      setSelected(new Set());
+      const msg = `已将 ${ids.length} 张图标为特征「${proj?.name || pid}」${
+        label > 0 ? "正样本 👍" : "负样本 👎"
+      }（当前累计 +${res.pos_count} / -${res.neg_count}，可随时切到「样本精筛实验室」一键训练并扫描全库）`;
+      setFeatureNotice(msg);
+      window.setTimeout(() => setFeatureNotice((cur) => (cur === msg ? "" : cur)), 4500);
+    } catch (e: any) {
+      setError(e.message);
+    }
   };
 
   const runCustomZeroShot = async () => {
@@ -420,7 +532,13 @@ export const GalleryPage: React.FC<Props> = ({
             {clusterId !== null && (
               <span className="inline-flex items-center gap-1 rounded bg-indigo-500/20 px-2 py-0.5 text-indigo-200">
                 相似簇 #{clusterId}
-                <X className="h-3 w-3 cursor-pointer" onClick={() => setClusterId(null)} />
+                <X
+                  className="h-3 w-3 cursor-pointer"
+                  onClick={() => {
+                    setClusterId(null);
+                    if (sortBy === "cluster_sim") setSortBy("id");
+                  }}
+                />
               </span>
             )}
             {dupGroupId !== null && (
@@ -533,7 +651,20 @@ export const GalleryPage: React.FC<Props> = ({
 
         {/* Categories */}
         <div className="mt-3 border-b border-zinc-800 pb-3">
-          <div className="mb-1.5 font-medium text-zinc-400">图像大类</div>
+          <div className="mb-1.5 flex items-center justify-between gap-1">
+            <span className="font-medium text-zinc-400">图像大类</span>
+            <button
+              type="button"
+              onClick={() => {
+                setCatTrainerClusterId(null);
+                setCatTrainerOpen(true);
+              }}
+              className="flex items-center gap-1 rounded bg-indigo-600/20 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 hover:bg-indigo-600/35"
+              title="手动纠正误判大类并训练专属大类分类器"
+            >
+              <Brain className="h-3 w-3" /> 校准 / 训练
+            </button>
+          </div>
           <div className="flex flex-wrap gap-1">
             {Object.entries(CATEGORY_LABELS).map(([k, lbl]) => (
               <button
@@ -732,6 +863,35 @@ export const GalleryPage: React.FC<Props> = ({
             >
               全选本页
             </button>
+            {clusterId !== null && (
+              <>
+                <button
+                  onClick={() => {
+                    setSortBy("cluster_sim");
+                    setSortDir("asc");
+                    setPage(1);
+                  }}
+                  title="按与本簇中心向量的相似度从低到高排序，把最可能分错/混入的异类图排在最前"
+                  className={`rounded px-2 py-1 font-medium ${
+                    sortBy === "cluster_sim" && sortDir === "asc"
+                      ? "bg-amber-600 text-white"
+                      : "bg-amber-600/20 text-amber-200 hover:bg-amber-600/35"
+                  }`}
+                >
+                  离群异类优先
+                </button>
+                <button
+                  onClick={() => {
+                    setCatTrainerClusterId(clusterId);
+                    setCatTrainerOpen(true);
+                  }}
+                  title="专门排查本簇内大类误判与低相似度异类图，标正后 2 秒训练分类器"
+                  className="flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-600/20 px-2 py-1 text-indigo-200 hover:bg-indigo-600/35"
+                >
+                  <Brain className="h-3.5 w-3.5" /> 本簇纠偏
+                </button>
+              </>
+            )}
             {dupGroupId !== null && (
               <button
                 onClick={async () => {
@@ -768,6 +928,33 @@ export const GalleryPage: React.FC<Props> = ({
                 >
                   <RotateCcw className="h-3.5 w-3.5" /> 重置
                 </button>
+                <div className="flex items-center gap-1 rounded-lg border border-indigo-500/30 bg-indigo-950/20 px-1.5 py-0.5">
+                  <span className="text-[10px] text-indigo-300">改大类:</span>
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) batchManualCategory(e.target.value);
+                    }}
+                    title={`将选中的 ${selected.size} 张图批量修正为指定图像大类并加入大类训练集`}
+                    className="rounded bg-zinc-900 px-1 py-0.5 text-[10px] text-zinc-200 focus:outline-none"
+                  >
+                    <option value="">选择大类...</option>
+                    {EDITABLE_CATEGORIES.map((ck) => (
+                      <option key={ck} value={ck}>
+                        {CATEGORY_LABELS[ck]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {clusterId !== null && (
+                  <button
+                    onClick={() => batchRemoveFromCluster(false)}
+                    title={`将选中的 ${selected.size} 张误分/离群图移出当前相似簇 #${clusterId}`}
+                    className="flex items-center gap-1 rounded bg-amber-600/85 px-2 py-1 text-white hover:bg-amber-500"
+                  >
+                    <Unlink className="h-3 w-3" /> 移出本簇
+                  </button>
+                )}
                 <div className="flex items-center gap-1 rounded-lg border border-pink-500/30 bg-pink-950/20 px-1.5 py-0.5">
                   <span className="text-[10px] text-pink-300">标尺:</span>
                   {(
@@ -788,6 +975,45 @@ export const GalleryPage: React.FC<Props> = ({
                     </button>
                   ))}
                 </div>
+                {sampleProjects.length > 0 && (
+                  <div className="flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-1.5 py-0.5">
+                    <Crosshair className="h-3 w-3 shrink-0 text-emerald-400" />
+                    <select
+                      value={selectedFeatureProjId}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setSelectedFeatureProjId(v);
+                        try {
+                          sessionStorage.setItem("qqvault_active_feature_proj", String(v));
+                        } catch {
+                          // ignore
+                        }
+                      }}
+                      title="选择要加入训练的自定义特征目标"
+                      className="max-w-32 rounded bg-zinc-900 px-1 py-0.5 text-[10px] text-zinc-200 focus:outline-none"
+                    >
+                      {sampleProjects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} (+{p.pos_count}/-{p.neg_count})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      onClick={() => batchLabelFeature(1)}
+                      title={`将选中的 ${selected.size} 张图加入该特征「正样本」训练集`}
+                      className="flex items-center gap-0.5 rounded bg-emerald-600/85 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-emerald-500"
+                    >
+                      <ThumbsUp className="h-2.5 w-2.5" /> 正
+                    </button>
+                    <button
+                      onClick={() => batchLabelFeature(-1)}
+                      title={`将选中的 ${selected.size} 张图加入该特征「负样本」训练集`}
+                      className="flex items-center gap-0.5 rounded bg-rose-600/85 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-rose-500"
+                    >
+                      <ThumbsDown className="h-2.5 w-2.5" /> 负
+                    </button>
+                  </div>
+                )}
                 <div className="flex items-center gap-1">
                   <input
                     value={batchTagInput}
@@ -814,6 +1040,7 @@ export const GalleryPage: React.FC<Props> = ({
               className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200"
             >
               {semanticQuery.trim() && <option value="score">语义相关度</option>}
+              {clusterId !== null && <option value="cluster_sim">与本簇中心相似度（升序=离群优先）</option>}
               <option value="dup_group">按重复组相邻排列</option>
               <option value="waste_score">空间浪费分（大而水优先）</option>
               <option value="aesthetic_score">美观度（好看优先）</option>
@@ -833,6 +1060,14 @@ export const GalleryPage: React.FC<Props> = ({
         </div>
 
         {error && <div className="bg-rose-500/15 px-4 py-2 text-xs text-rose-300">{error}</div>}
+        {featureNotice && (
+          <div className="flex items-center justify-between bg-emerald-500/15 px-4 py-1.5 text-xs text-emerald-200">
+            <span>✓ {featureNotice}</span>
+            <button onClick={() => setFeatureNotice("")} className="text-emerald-300 hover:text-white">
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Virtualized Grid Container */}
         <div ref={scrollParentRef} className="flex-1 overflow-y-auto p-3">
@@ -910,6 +1145,18 @@ export const GalleryPage: React.FC<Props> = ({
                               {isNsfwRating(img.nsfw_rating) && (
                                 <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${ratingMeta?.color}`}>
                                   {ratingMeta?.label}
+                                </span>
+                              )}
+                              {typeof img.cluster_sim === "number" && (
+                                <span
+                                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                                    img.cluster_sim < 0.7
+                                      ? "bg-rose-600/90 text-white"
+                                      : "bg-black/75 text-emerald-300"
+                                  }`}
+                                  title="与当前相似簇中心向量的余弦相似度（越低越可能是混入异类）"
+                                >
+                                  似 {(img.cluster_sim * 100).toFixed(0)}%
                                 </span>
                               )}
                               {img.dup_count > 1 && (
@@ -1046,12 +1293,25 @@ export const GalleryPage: React.FC<Props> = ({
         onNsfwChanged={(id, rating) =>
           setItems((prev) => prev.map((it) => (it.id === id ? { ...it, nsfw_rating: rating, nsfw_manual: true } : it)))
         }
+        onCategoryChanged={(id, cat) =>
+          setItems((prev) => prev.map((it) => (it.id === id ? { ...it, primary_category: cat, category_manual: true } : it)))
+        }
+        onFeatureProjectsChanged={loadSampleProjects}
       />
 
       <NsfwTrainerModal
         open={nsfwTrainerOpen}
         privacyMode={privacyMode}
         onClose={() => setNsfwTrainerOpen(false)}
+        onTrained={() => fetchImages()}
+        onOpenImage={(id) => setLightboxOverrideId(id)}
+      />
+
+      <CategoryTrainerModal
+        open={catTrainerOpen}
+        privacyMode={privacyMode}
+        initialClusterId={catTrainerClusterId}
+        onClose={() => setCatTrainerOpen(false)}
         onTrained={() => fetchImages()}
         onOpenImage={(id) => setLightboxOverrideId(id)}
       />

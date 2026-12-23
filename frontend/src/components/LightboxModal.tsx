@@ -13,14 +13,19 @@ import {
   AlertTriangle,
   Copy,
   FolderOpen,
+  Crosshair,
+  ThumbsUp,
+  ThumbsDown,
 } from "lucide-react";
 import { apiFetch, originalUrl, previewUrl, thumbUrl } from "../api";
 import {
   CATEGORY_LABELS,
+  EDITABLE_CATEGORIES,
   formatBytes,
   ImageItem,
   NSFW_MEDIUM_LABELS,
   NSFW_RATING_LABELS,
+  SampleProject,
   SOURCE_TYPE_LABELS,
   STATUS_LABELS,
 } from "../types";
@@ -33,6 +38,8 @@ interface Props {
   onSelectImageId?: (id: number) => void;
   onStatusChanged?: (id: number, status: string) => void;
   onNsfwChanged?: (id: number, rating: string) => void;
+  onCategoryChanged?: (id: number, category: string) => void;
+  onFeatureProjectsChanged?: () => void;
 }
 
 export const LightboxModal: React.FC<Props> = ({
@@ -43,11 +50,46 @@ export const LightboxModal: React.FC<Props> = ({
   onSelectImageId,
   onStatusChanged,
   onNsfwChanged,
+  onCategoryChanged,
+  onFeatureProjectsChanged,
 }) => {
   const [detail, setDetail] = useState<ImageItem | null>(null);
   const [newTag, setNewTag] = useState("");
   const [showOriginal, setShowOriginal] = useState(false);
   const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [featureProjects, setFeatureProjects] = useState<SampleProject[]>([]);
+  const [activeFeatureProjId, setActiveFeatureProjId] = useState<number | "">("");
+  const [featureStatusMsg, setFeatureStatusMsg] = useState<string>("");
+  const [showNewFeatureInput, setShowNewFeatureInput] = useState<boolean>(false);
+  const [newFeatureName, setNewFeatureName] = useState<string>("");
+
+  const loadFeatureProjects = async (preferredId?: number) => {
+    try {
+      const res = await apiFetch("/api/samples/projects");
+      const list: SampleProject[] = res.projects || [];
+      setFeatureProjects(list);
+      setActiveFeatureProjId((prev) => {
+        if (preferredId && list.some((p) => p.id === preferredId)) return preferredId;
+        if (prev && list.some((p) => p.id === prev)) return prev;
+        try {
+          const saved = Number(sessionStorage.getItem("qqvault_active_feature_proj"));
+          if (saved && list.some((p) => p.id === saved)) return saved;
+        } catch {
+          // ignore
+        }
+        return list.length > 0 ? list[0].id : "";
+      });
+    } catch {
+      // ignore
+    }
+  };
+
+  const isOpen = imageId != null;
+  useEffect(() => {
+    if (isOpen) {
+      loadFeatureProjects();
+    }
+  }, [isOpen]);
 
   const load = async (id: number) => {
     try {
@@ -61,6 +103,7 @@ export const LightboxModal: React.FC<Props> = ({
   useEffect(() => {
     if (imageId != null) {
       setShowOriginal(false);
+      setFeatureStatusMsg("");
       load(imageId);
     }
   }, [imageId]);
@@ -133,10 +176,69 @@ export const LightboxModal: React.FC<Props> = ({
     load(detail.id);
   };
 
+  const setManualCategory = async (category: string) => {
+    if (!detail || !category) return;
+    await apiFetch("/api/category/manual-label", {
+      method: "POST",
+      body: JSON.stringify({ image_ids: [detail.id], category }),
+    });
+    setDetail((prev) => (prev ? { ...prev, primary_category: category, category_manual: true } : prev));
+    onCategoryChanged?.(detail.id, category);
+    load(detail.id);
+  };
+
+  const labelForFeature = async (label: 1 | -1) => {
+    if (!detail || !activeFeatureProjId) return;
+    const pid = Number(activeFeatureProjId);
+    try {
+      const res = await apiFetch(`/api/samples/projects/${pid}/labels/batch`, {
+        method: "POST",
+        body: JSON.stringify({ image_ids: [detail.id], label }),
+      });
+      const proj = featureProjects.find((p) => p.id === pid);
+      setFeatureProjects((prev) =>
+        prev.map((p) =>
+          p.id === pid
+            ? { ...p, pos_count: res.pos_count ?? p.pos_count, neg_count: res.neg_count ?? p.neg_count }
+            : p
+        )
+      );
+      setFeatureStatusMsg(
+        `${label > 0 ? "✓ 已加入正样本" : "✓ 已加入负样本"} · ${proj?.name || ""} (+${res.pos_count}/-${res.neg_count})`
+      );
+      onFeatureProjectsChanged?.();
+    } catch (e: any) {
+      setFeatureStatusMsg(`标注失败: ${e.message}`);
+    }
+  };
+
+  const createFeatureProjectInline = async () => {
+    const name = newFeatureName.trim();
+    if (!name) return;
+    try {
+      const res = await apiFetch("/api/samples/projects", {
+        method: "POST",
+        body: JSON.stringify({ name, target_tag: `user:${name}` }),
+      });
+      setNewFeatureName("");
+      setShowNewFeatureInput(false);
+      try {
+        sessionStorage.setItem("qqvault_active_feature_proj", String(res.id));
+      } catch {
+        // ignore
+      }
+      await loadFeatureProjects(res.id);
+      onFeatureProjectsChanged?.();
+    } catch (e: any) {
+      setFeatureStatusMsg(`新建失败: ${e.message}`);
+    }
+  };
+
   useEffect(() => {
     if (imageId == null) return;
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === "INPUT") return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "Escape") onClose();
       else if (e.key === "ArrowLeft") onPrev?.();
       else if (e.key === "ArrowRight") onNext?.();
@@ -272,6 +374,84 @@ export const LightboxModal: React.FC<Props> = ({
             </div>
           </div>
 
+          {/* Direct Custom Feature Labeling (feeds SampleLab custom classifier) */}
+          <div className="mt-2 rounded-lg border border-emerald-500/25 bg-emerald-950/15 p-2">
+            <div className="mb-1.5 flex items-center justify-between text-[11px]">
+              <span className="flex items-center gap-1 text-emerald-300">
+                <Crosshair className="h-3 w-3" /> 加入自定义特征训练
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowNewFeatureInput((v) => !v)}
+                className="text-[10px] text-indigo-300 hover:text-indigo-200"
+              >
+                {showNewFeatureInput ? "取消" : "+ 新建特征"}
+              </button>
+            </div>
+            {showNewFeatureInput && (
+              <div className="mb-1.5 flex gap-1">
+                <input
+                  value={newFeatureName}
+                  onChange={(e) => setNewFeatureName(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && createFeatureProjectInline()}
+                  placeholder="特征名（如：戴眼镜 / 猫耳 / 水印）"
+                  className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={createFeatureProjectInline}
+                  className="rounded bg-indigo-600 px-2 py-1 text-[11px] text-white hover:bg-indigo-500"
+                >
+                  创建
+                </button>
+              </div>
+            )}
+            {featureProjects.length > 0 ? (
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={activeFeatureProjId}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setActiveFeatureProjId(v);
+                    try {
+                      sessionStorage.setItem("qqvault_active_feature_proj", String(v));
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 focus:border-emerald-500 focus:outline-none"
+                >
+                  {featureProjects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} (+{p.pos_count}/-{p.neg_count})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => labelForFeature(1)}
+                  className="flex shrink-0 items-center gap-1 rounded bg-emerald-600/85 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
+                >
+                  <ThumbsUp className="h-3 w-3" /> 正样本
+                </button>
+                <button
+                  type="button"
+                  onClick={() => labelForFeature(-1)}
+                  className="flex shrink-0 items-center gap-1 rounded bg-rose-600/85 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-500"
+                >
+                  <ThumbsDown className="h-3 w-3" /> 负样本
+                </button>
+              </div>
+            ) : (
+              !showNewFeatureInput && (
+                <div className="text-[10px] text-zinc-400">
+                  暂无特征任务，点击右上角「+ 新建特征」即可直接收集正/负样本
+                </div>
+              )
+            )}
+            {featureStatusMsg && <div className="mt-1 text-[10px] text-emerald-300">{featureStatusMsg}</div>}
+          </div>
+
           <div className="mt-3 break-all text-xs font-medium text-zinc-200">{detail.filename}</div>
           <div className="mt-1 break-all text-[11px] text-zinc-500">{detail.path}</div>
 
@@ -285,9 +465,27 @@ export const LightboxModal: React.FC<Props> = ({
               <span className="text-zinc-500">体积: </span>
               <span className="text-zinc-200">{formatBytes(detail.file_size)}</span>
             </div>
-            <div>
-              <span className="text-zinc-500">分类: </span>
-              <span className="text-indigo-300">{CATEGORY_LABELS[detail.primary_category] || detail.primary_category}</span>
+            <div className="col-span-2 flex items-center justify-between gap-2">
+              <span className="shrink-0 text-zinc-500">
+                图像大类{detail.category_manual ? <span className="ml-1 text-emerald-400">✓人工</span> : ""}:
+              </span>
+              <select
+                value={detail.primary_category || "uncategorized"}
+                onChange={(e) => setManualCategory(e.target.value)}
+                title="手动修正该图的图像大类并加入大类训练集"
+                className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-xs font-medium text-indigo-300 focus:border-indigo-500 focus:outline-none"
+              >
+                {!EDITABLE_CATEGORIES.includes(detail.primary_category as any) && (
+                  <option value={detail.primary_category || "uncategorized"}>
+                    {CATEGORY_LABELS[detail.primary_category] || detail.primary_category || "待分类"}
+                  </option>
+                )}
+                {EDITABLE_CATEGORIES.map((ck) => (
+                  <option key={ck} value={ck}>
+                    {CATEGORY_LABELS[ck]}
+                  </option>
+                ))}
+              </select>
             </div>
             <div>
               <span className="text-zinc-500">重复次数: </span>

@@ -30,10 +30,12 @@ from backend.config import (
     detect_hardware_info,
     get_project_dir,
     load_config,
+    resolve_engine_device,
     update_config,
 )
 from backend.pipeline.ai_engine import (
     SigLIP2Engine,
+    compute_cluster_member_similarities,
     find_similar_clusters,
     run_clustering_pipeline,
     run_embed_pipeline,
@@ -42,6 +44,11 @@ from backend.pipeline.ai_engine import (
     run_ocr_pipeline,
     run_siglip_zero_shot_tagging,
     run_wd14_pipeline,
+)
+from backend.pipeline.category_trainer import (
+    get_category_calibration_samples,
+    get_category_trainer_status,
+    train_and_apply_category_classifier,
 )
 from backend.pipeline.exporter import (
     export_kept_images,
@@ -55,7 +62,7 @@ from backend.pipeline.nsfw_trainer import (
     get_nsfw_trainer_status,
     train_and_apply_nsfw_model,
 )
-from backend.pipeline.sample_search import run_sample_search
+from backend.pipeline.sample_search import apply_feature_model_to_library, run_sample_search
 from backend.pipeline.scanner import run_dedup_grouping, run_prune_missing_pipeline, run_scan_pipeline
 from backend.storage.database import Database
 from backend.storage.thumb_store import ThumbStore
@@ -277,6 +284,12 @@ class ConfigPatchReq(BaseModel):
     nsfw_pin: str | None = None
     default_privacy_mode: bool | None = None
     device: str | None = None
+    siglip_vision_use_gpu: bool | None = None
+    siglip_text_use_gpu: bool | None = None
+    dinov2_use_gpu: bool | None = None
+    wd14_use_gpu: bool | None = None
+    nsfw3d_use_gpu: bool | None = None
+    ocr_use_gpu: bool | None = None
     batch_size_embed: int | None = None
     batch_size_tagger: int | None = None
     scan_workers: int | None = None
@@ -384,10 +397,19 @@ class SampleItemPatchReq(BaseModel):
 class SampleSearchReq(BaseModel):
     top_k: int = 600
     use_active_learning: bool = True
+    text_query: str = ""
+    queue_mode: str = "top"  # top | uncertain | labeled
+    reg_c: float = 0.5
+    full_library_scan: bool = True
 
 
 class SampleLabelReq(BaseModel):
     image_id: int
+    label: int  # +1 positive, -1 hard negative, 0 clear
+
+
+class BatchSampleLabelReq(BaseModel):
+    image_ids: list[int] = Field(min_length=1)
     label: int  # +1 positive, -1 hard negative, 0 clear
 
 
@@ -399,9 +421,20 @@ class SampleApplyReq(BaseModel):
     tag_name: str = ""
 
 
+class SampleApplyAllReq(BaseModel):
+    min_score: float = 0.65
+    target_status: str = "none"  # none | keep | trash | unreviewed
+    add_tag: bool = True
+    tag_name: str = ""
+    reg_c: float = 0.5
+    include_labeled_pos: bool = True
+    exclude_labeled_neg: bool = True
+
+
 class PipelineScopeReq(BaseModel):
     scope: str = "default"
     n_clusters: int | None = None
+    use_gpu: bool | None = None
 
 
 class ClusterPipelineReq(BaseModel):
@@ -430,6 +463,30 @@ class ManualNsfwLabelReq(BaseModel):
     medium: str | None = None
 
 
+class ManualCategoryLabelReq(BaseModel):
+    image_ids: list[int] = Field(min_length=1)
+    category: str  # photo | anime_art | cg_3d | screenshot_chat | screenshot_doc | game | meme | ad_promo | junk_tiny | clear
+
+
+class ClusterCategoryReq(BaseModel):
+    category: str
+
+
+class ClusterRemoveImagesReq(BaseModel):
+    image_ids: list[int] = Field(min_length=1)
+    create_new_cluster: bool = False
+
+
+class CategoryTrainReq(BaseModel):
+    reg_c: float = 1.0
+    scope: str = "trained_classes_only"  # trained_classes_only | all
+    min_confidence: float = 0.50
+    preserve_manual: bool = True
+    preserve_junk_tiny: bool = True
+    preserve_animated_meme: bool = True
+    apply_to_library: bool = True
+
+
 class NsfwTrainReq(BaseModel):
     reg_c: float = 0.5
     sens_threshold: float = 0.45
@@ -446,6 +503,7 @@ class FusedPipelineReq(BaseModel):
     enable_wd14: bool = True
     enable_nsfw3d: bool = True
     enable_cluster: bool = True
+    enable_ocr: bool = False
     skip_junk_tiny: bool = True
 
 
@@ -603,6 +661,7 @@ def get_dashboard() -> dict[str, Any]:
 def query_images(req: ImageQueryReq) -> dict[str, Any]:
     db, _, vectors = ctx.ensure_ready()
     candidate_scores: dict[int, float] | None = None
+    cluster_sim_scores: dict[int, float] | None = None
     sort_by = req.sort_by
 
     if req.semantic_query and req.semantic_query.strip():
@@ -612,7 +671,8 @@ def query_images(req: ImageQueryReq) -> dict[str, Any]:
                 detail="开放语义搜图需要先下载 SigLIP 2 模型并完成特征提取（也可使用标签筛选或 OCR 搜字）",
             )
         cfg = load_config()
-        siglip = SigLIP2Engine(device="cpu", load_vision=False, load_text=True)
+        text_dev = resolve_engine_device(cfg, cfg.siglip_text_use_gpu)
+        siglip = SigLIP2Engine(device=text_dev, text_device=text_dev, load_vision=False, load_text=True)
         try:
             q_vec = siglip.encode_texts([req.semantic_query.strip()])[0]
         finally:
@@ -620,6 +680,12 @@ def query_images(req: ImageQueryReq) -> dict[str, Any]:
         candidate_scores = vectors.search_siglip(q_vec, top_k=req.semantic_top_k)
         if sort_by == "id":
             sort_by = "score"
+
+    if req.cluster_id is not None and req.cluster_id >= 0 and sort_by == "cluster_sim":
+        cfg = load_config()
+        cluster_sim_scores = compute_cluster_member_similarities(
+            db, vectors, req.cluster_id, dino_weight=cfg.cluster_dino_weight
+        )
 
     return db.query_images(
         page=req.page,
@@ -653,6 +719,7 @@ def query_images(req: ImageQueryReq) -> dict[str, Any]:
         ocr_query=req.ocr_query,
         preset=req.preset,
         candidate_scores=candidate_scores,
+        cluster_sim_scores=cluster_sim_scores,
         sort_by=sort_by,
         sort_dir=req.sort_dir,
     )
@@ -866,7 +933,8 @@ def api_custom_zeroshot_tag(req: CustomZeroShotTagReq) -> dict[str, Any]:
     tname = req.tag_name.strip()
     if ":" not in tname:
         tname = f"custom:{tname}"
-    siglip = SigLIP2Engine(device="cpu", load_vision=False, load_text=True)
+    text_dev = resolve_engine_device(cfg, cfg.siglip_text_use_gpu)
+    siglip = SigLIP2Engine(device=text_dev, text_device=text_dev, load_vision=False, load_text=True)
     try:
         q_vec = siglip.encode_texts([req.prompt.strip()])[0]
     finally:
@@ -961,6 +1029,91 @@ def api_merge_clusters(req: MergeClustersReq) -> dict[str, Any]:
         "target_cluster_id": int(req.target_cluster_id),
         "merged_sources": len(sources),
     }
+
+
+@app.post("/api/clusters/remove-images")
+def api_remove_images_from_cluster(req: ClusterRemoveImagesReq) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    res = db.remove_images_from_cluster(req.image_ids, create_new_cluster=req.create_new_cluster)
+    return {"ok": True, **res}
+
+
+@app.post("/api/clusters/{cluster_id}/category")
+def api_set_cluster_category(cluster_id: int, req: ClusterCategoryReq) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    try:
+        updated = db.set_cluster_category(cluster_id, req.category)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "cluster_id": int(cluster_id),
+        "category": req.category,
+        "updated": updated,
+        "manual_counts": db.get_manual_category_stats(),
+    }
+
+
+@app.post("/api/category/manual-label")
+def api_category_manual_label(req: ManualCategoryLabelReq) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    try:
+        updated = db.set_manual_category_labels(req.image_ids, req.category)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "updated": updated,
+        "category": req.category,
+        "manual_counts": db.get_manual_category_stats(),
+    }
+
+
+@app.get("/api/category/trainer/status")
+def api_category_trainer_status() -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    return get_category_trainer_status(db, ctx.project_dir)
+
+
+@app.get("/api/category/trainer/samples")
+def api_category_trainer_samples(
+    mode: str = Query(default="ad_promo"),
+    category: str | None = Query(default=None),
+    cluster_id: int | None = Query(default=None),
+    limit: int = Query(default=36, ge=4, le=120),
+) -> dict[str, Any]:
+    db, _, vectors = ctx.ensure_ready()
+    cfg = load_config()
+    return get_category_calibration_samples(
+        db,
+        vectors,
+        ctx.project_dir,
+        mode=mode,
+        category=category,
+        cluster_id=cluster_id,
+        dino_weight=cfg.cluster_dino_weight,
+        limit=limit,
+    )
+
+
+@app.post("/api/category/trainer/train")
+def api_category_trainer_train(req: CategoryTrainReq = CategoryTrainReq()) -> dict[str, Any]:
+    db, _, vectors = ctx.ensure_ready()
+    try:
+        return train_and_apply_category_classifier(
+            db,
+            vectors,
+            ctx.project_dir,
+            reg_c=req.reg_c,
+            scope=req.scope,
+            min_confidence=req.min_confidence,
+            preserve_manual=req.preserve_manual,
+            preserve_junk_tiny=req.preserve_junk_tiny,
+            preserve_animated_meme=req.preserve_animated_meme,
+            apply_to_library=req.apply_to_library,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/duplicates")
@@ -1127,8 +1280,13 @@ def api_sample_search(project_id: int, req: SampleSearchReq) -> dict[str, Any]:
             vectors,
             project_id,
             cfg,
-            top_k=req.top_k,
+            project_dir=ctx.project_dir,
+            top_k=max(10, min(2000, req.top_k)),
             use_active_learning=req.use_active_learning,
+            text_query=req.text_query,
+            queue_mode=req.queue_mode,
+            reg_c=req.reg_c,
+            full_library_scan=req.full_library_scan,
         )
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1155,6 +1313,68 @@ def api_sample_label(project_id: int, req: SampleLabelReq) -> dict[str, Any]:
                 (project_id, req.image_id, lbl, now),
             )
     return {"ok": True}
+
+
+@app.post("/api/samples/projects/{project_id}/labels/batch")
+def api_sample_label_batch(project_id: int, req: BatchSampleLabelReq) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    now = time.time()
+    ids = sorted({int(x) for x in req.image_ids})
+    with db.write() as conn:
+        if req.label == 0:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                ph = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"DELETE FROM sample_labels WHERE project_id=? AND image_id IN ({ph})",
+                    [project_id, *chunk],
+                )
+        else:
+            lbl = 1 if req.label > 0 else -1
+            conn.executemany(
+                """
+                INSERT INTO sample_labels(project_id, image_id, label, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(project_id, image_id) DO UPDATE SET label=excluded.label, updated_at=excluded.updated_at
+                """,
+                [(project_id, iid, lbl, now) for iid in ids],
+            )
+        lbls = conn.execute(
+            """
+            SELECT
+                SUM(CASE WHEN label > 0 THEN 1 ELSE 0 END) AS pos_count,
+                SUM(CASE WHEN label < 0 THEN 1 ELSE 0 END) AS neg_count
+            FROM sample_labels WHERE project_id=?
+            """,
+            (project_id,),
+        ).fetchone()
+    return {
+        "ok": True,
+        "count": len(ids),
+        "pos_count": int(lbls["pos_count"] or 0),
+        "neg_count": int(lbls["neg_count"] or 0),
+    }
+
+
+@app.post("/api/samples/projects/{project_id}/apply-all")
+def api_sample_apply_all(project_id: int, req: SampleApplyAllReq) -> dict[str, Any]:
+    db, _, vectors = ctx.ensure_ready()
+    try:
+        return apply_feature_model_to_library(
+            db,
+            vectors,
+            ctx.project_dir,
+            project_id,
+            min_score=req.min_score,
+            target_status=req.target_status,
+            add_tag=req.add_tag,
+            tag_name=req.tag_name,
+            reg_c=req.reg_c,
+            include_labeled_pos=req.include_labeled_pos,
+            exclude_labeled_neg=req.exclude_labeled_neg,
+        )
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/samples/projects/{project_id}/apply")
@@ -1297,6 +1517,7 @@ def api_start_fused(req: FusedPipelineReq = FusedPipelineReq()) -> dict[str, Any
                 enable_wd14=req.enable_wd14,
                 enable_nsfw3d=req.enable_nsfw3d,
                 enable_cluster=req.enable_cluster,
+                enable_ocr=req.enable_ocr,
                 skip_junk_tiny=req.skip_junk_tiny,
                 stop_event=stop,
                 pause_event=pause,
@@ -1462,13 +1683,22 @@ def api_start_ocr(req: PipelineScopeReq = PipelineScopeReq()) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
     cfg = load_config()
     scope = "screenshots_and_docs" if req.scope == "default" else req.scope
+    ocr_gpu = cfg.ocr_use_gpu if req.use_gpu is None else bool(req.use_gpu)
+    ocr_dev = resolve_engine_device(cfg, ocr_gpu)
+    hw = detect_hardware_info()
+    use_gpu_lane = (ocr_dev != "cpu") and bool(
+        (ocr_dev == "dml" and hw.get("dml_available"))
+        or (ocr_dev in ("auto", "cuda") and hw.get("cuda_available"))
+        or (ocr_dev == "auto" and hw.get("dml_available"))
+    )
+    lane = "gpu" if use_gpu_lane else "cpu"
     try:
         return ctx.jobs.start(
             "ocr",
-            lambda stop, _p, prog: run_ocr_pipeline(
-                db, cfg, scope=scope, stop_event=stop, on_progress=prog
+            lambda stop, pause, prog: run_ocr_pipeline(
+                db, cfg, scope=scope, use_gpu=ocr_gpu, stop_event=stop, pause_event=pause, on_progress=prog
             ),
-            lane="cpu",
+            lane=lane,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
