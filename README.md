@@ -1,6 +1,4 @@
-# QQPicVault — 百万级新版 QQ 图片智能分类、样本精筛与安全清理系统
-
-专为 **远端 Windows 主机（8GB NVIDIA 独显 + SSD + 48GB 内存）+ 新版 NTQQ** 打造的本地/远端开箱即用 Web 管理系统。
+# QQPicVault — 百万级 QQ 聊天图片智能分类、样本精筛与安全清理系统
 
 ## 核心特性
 
