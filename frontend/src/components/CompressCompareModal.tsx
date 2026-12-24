@@ -148,7 +148,7 @@ export const CompressCompareModal: React.FC<Props> = ({
       });
       if (seq !== reqSeqRef.current) return;
       setResult(res);
-      setNatOrig({ w: Number(res.width) || 0, h: Number(res.height) || 0 });
+      setNatOrig((prev) => (prev.w > 0 && prev.h > 0 ? prev : { w: Number(res.width) || 0, h: Number(res.height) || 0 }));
     } catch (e: any) {
       if (seq !== reqSeqRef.current) return;
       setError(e.message || "试压对比失败");
@@ -157,6 +157,11 @@ export const CompressCompareModal: React.FC<Props> = ({
       if (seq === reqSeqRef.current) setLoading(false);
     }
   }, []);
+
+  // Reset cached natural dimensions whenever switching to a different image
+  useEffect(() => {
+    setNatOrig({ w: 0, h: 0 });
+  }, [currentItem?.id]);
 
   useEffect(() => {
     if (!open || !currentItem) return;
@@ -357,6 +362,14 @@ export const CompressCompareModal: React.FC<Props> = ({
   const posLeft = Math.round(imgDims.paneW / 2 - dispW / 2 + curPanX);
   const posTop = Math.round(imgDims.paneH / 2 - dispH / 2 + curPanY);
 
+  const handleOrigLoaded = (e: React.SyntheticEvent<HTMLImageElement>) => {
+    const nw = e.currentTarget.naturalWidth;
+    const nh = e.currentTarget.naturalHeight;
+    if (nw > 0 && nh > 0 && (natOrig.w !== nw || natOrig.h !== nh)) {
+      setNatOrig({ w: nw, h: nh });
+    }
+  };
+
   const imgBoxStyle: React.CSSProperties = {
     position: "absolute",
     left: `${posLeft}px`,
@@ -365,7 +378,7 @@ export const CompressCompareModal: React.FC<Props> = ({
     height: `${dispH}px`,
     maxWidth: "none",
     maxHeight: "none",
-    objectFit: "fill",
+    objectFit: "contain",
     imageRendering: actualPixelPct >= 200 ? "pixelated" : "auto",
   };
 
@@ -385,7 +398,10 @@ export const CompressCompareModal: React.FC<Props> = ({
   const isPassed = result?.status === "ok";
 
   return (
-    <div className="fixed inset-0 z-[70] flex flex-col bg-black/95 text-zinc-100 select-none">
+    <div
+      style={{ position: "fixed", top: 0, right: 0, bottom: 0, left: 0 }}
+      className="z-[70] flex flex-col bg-black/95 text-zinc-100 select-none"
+    >
       {/* Top Info & Mode Bar */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-950/95 px-4 py-2 text-xs">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -685,13 +701,7 @@ export const CompressCompareModal: React.FC<Props> = ({
               src={origSrc}
               alt={result.filename}
               draggable={false}
-              onLoad={(e) => {
-                const nw = e.currentTarget.naturalWidth;
-                const nh = e.currentTarget.naturalHeight;
-                if (nw > 0 && nh > 0 && (natOrig.w === 0 || natOrig.h === 0)) {
-                  setNatOrig({ w: nw, h: nh });
-                }
-              }}
+              onLoad={handleOrigLoaded}
               onError={() => !origCompat && setOrigCompat(true)}
               style={imgBoxStyle}
               className="pointer-events-none"
@@ -702,31 +712,35 @@ export const CompressCompareModal: React.FC<Props> = ({
           </>
         )}
 
-        {/* Mode 1: Split Curtain (Pure overflow:hidden clipping — zero clip-path / transform:scale issues!) */}
+        {/* Mode 1: Split Curtain (Pure overflow:hidden clipping with explicit top/bottom for full browser compat!) */}
         {!error && canCompareVisual && mode === "split" && (
           <>
             {/* Bottom Layer: Compressed (Right side) */}
-            <div className="pointer-events-none absolute inset-0 overflow-hidden">
+            <div
+              style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, overflow: "hidden" }}
+              className="pointer-events-none"
+            >
               <img src={compSrc} alt="压缩后" draggable={false} style={imgBoxStyle} />
             </div>
 
             {/* Top Layer: Original (Left side, clipped cleanly by outer width + overflow:hidden) */}
             <div
-              className="pointer-events-none absolute inset-y-0 left-0 overflow-hidden"
-              style={{ width: blinkShowOrig ? "100%" : `${splitPct}%` }}
+              className="pointer-events-none"
+              style={{
+                position: "absolute",
+                top: 0,
+                bottom: 0,
+                left: 0,
+                width: blinkShowOrig ? "100%" : `${splitPct}%`,
+                overflow: "hidden",
+              }}
             >
-              <div className="relative h-full" style={{ width: `${vpSize.w}px` }}>
+              <div style={{ position: "relative", width: `${vpSize.w}px`, height: "100%" }}>
                 <img
                   src={origSrc}
                   alt="原图"
                   draggable={false}
-                  onLoad={(e) => {
-                    const nw = e.currentTarget.naturalWidth;
-                    const nh = e.currentTarget.naturalHeight;
-                    if (nw > 0 && nh > 0 && (natOrig.w === 0 || natOrig.h === 0)) {
-                      setNatOrig({ w: nw, h: nh });
-                    }
-                  }}
+                  onLoad={handleOrigLoaded}
                   onError={() => !origCompat && setOrigCompat(true)}
                   style={imgBoxStyle}
                 />
@@ -734,25 +748,86 @@ export const CompressCompareModal: React.FC<Props> = ({
             </div>
 
             {/* Corner Floating Labels */}
-            <div className="pointer-events-none absolute left-3 top-3 z-20 rounded-md border border-zinc-700/80 bg-black/75 px-2.5 py-1 text-[11px] font-medium text-zinc-100 backdrop-blur">
-              ← 原图 · {formatBytes(result.orig_bytes)} ({result.width}×{result.height})
+            <div className="pointer-events-none absolute left-3 top-3 z-20 rounded-md border border-amber-500/50 bg-black/80 px-2.5 py-1 text-[11px] font-medium text-amber-200 backdrop-blur">
+              ← 左侧：原图 · {formatBytes(result.orig_bytes)} ({result.width}×{result.height})
             </div>
-            <div className="pointer-events-none absolute right-3 top-3 z-20 rounded-md border border-sky-500/50 bg-black/75 px-2.5 py-1 text-[11px] font-medium text-sky-200 backdrop-blur">
-              压缩后 · {formatBytes(result.new_bytes)} ({result.new_width}×{result.new_height} · {result.used_quality}) →
+            <div className="pointer-events-none absolute right-3 top-3 z-20 rounded-md border border-sky-500/60 bg-black/80 px-2.5 py-1 text-[11px] font-medium text-sky-200 backdrop-blur">
+              右侧：压缩后 · {formatBytes(result.new_bytes)} ({result.new_width}×{result.new_height} · {result.used_quality}) →
             </div>
 
-            {/* Draggable Vertical Split Curtain Handle */}
+            {/* High-Contrast Draggable Vertical Split Curtain Divider + Moving Labels */}
             {!blinkShowOrig && (
               <div
                 onMouseDown={(e) => {
                   e.stopPropagation();
                   setDraggingSplit(true);
                 }}
-                style={{ left: `${splitPct}%` }}
-                className="absolute inset-y-0 z-20 -ml-4 flex w-8 cursor-ew-resize items-center justify-center"
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  setSplitPct(50);
+                }}
+                title="左右拖动分界线对比原图与压缩后（双击复位到 50%）"
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  bottom: 0,
+                  left: `${splitPct}%`,
+                  width: "36px",
+                  marginLeft: "-18px",
+                  zIndex: 25,
+                  cursor: "ew-resize",
+                }}
               >
-                <div className="h-full w-0.5 bg-white/90 shadow-[0_0_8px_rgba(0,0,0,0.9)]" />
-                <div className="absolute flex h-9 w-9 items-center justify-center rounded-full border-2 border-white bg-sky-600/95 text-[11px] font-bold text-white shadow-xl">
+                {/* Dual-stroke high-contrast vertical line (always visible on pure white OR pure black!) */}
+                <div
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    bottom: 0,
+                    left: "50%",
+                    width: "3px",
+                    marginLeft: "-1.5px",
+                    backgroundColor: "#38bdf8",
+                    boxShadow: "0 0 0 1px rgba(0,0,0,0.95), 0 0 10px rgba(0,0,0,0.9)",
+                  }}
+                />
+                {/* Moving inline tags right next to the divider so you always know which side is which */}
+                <div
+                  style={{
+                    position: "absolute",
+                    top: "44px",
+                    right: "22px",
+                    whiteSpace: "nowrap",
+                  }}
+                  className="pointer-events-none rounded bg-amber-600/90 px-1.5 py-0.5 text-[10px] font-bold text-white shadow"
+                >
+                  ◀ 原图
+                </div>
+                <div
+                  style={{
+                    position: "absolute",
+                    top: "44px",
+                    left: "22px",
+                    whiteSpace: "nowrap",
+                  }}
+                  className="pointer-events-none rounded bg-sky-600/90 px-1.5 py-0.5 text-[10px] font-bold text-white shadow"
+                >
+                  压缩后 ▶
+                </div>
+                {/* Center Circular Grab Handle */}
+                <div
+                  style={{
+                    position: "absolute",
+                    top: "50%",
+                    left: "50%",
+                    width: "40px",
+                    height: "40px",
+                    marginTop: "-20px",
+                    marginLeft: "-20px",
+                    boxShadow: "0 0 0 2px rgba(0,0,0,0.85), 0 4px 16px rgba(0,0,0,0.7)",
+                  }}
+                  className="flex items-center justify-center rounded-full border-2 border-white bg-sky-500 text-xs font-extrabold text-white"
+                >
                   ◄►
                 </div>
               </div>
@@ -763,7 +838,10 @@ export const CompressCompareModal: React.FC<Props> = ({
         {/* Mode 2: Blink Toggle (click toggles orig/compressed, drag pans, Space peeks original!) */}
         {!error && canCompareVisual && mode === "blink" && (
           <>
-            <div className="pointer-events-none absolute inset-0 overflow-hidden">
+            <div
+              style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, overflow: "hidden" }}
+              className="pointer-events-none"
+            >
               <img
                 src={compSrc}
                 alt="压缩后"
@@ -774,6 +852,7 @@ export const CompressCompareModal: React.FC<Props> = ({
                 src={origSrc}
                 alt="原图"
                 draggable={false}
+                onLoad={handleOrigLoaded}
                 onError={() => !origCompat && setOrigCompat(true)}
                 style={{ ...imgBoxStyle, opacity: blinkShowOrig ? 1 : 0 }}
               />
@@ -801,6 +880,7 @@ export const CompressCompareModal: React.FC<Props> = ({
                 src={origSrc}
                 alt="原图"
                 draggable={false}
+                onLoad={handleOrigLoaded}
                 onError={() => !origCompat && setOrigCompat(true)}
                 style={imgBoxStyle}
                 className="pointer-events-none"
@@ -824,6 +904,29 @@ export const CompressCompareModal: React.FC<Props> = ({
           </div>
         )}
       </div>
+
+      {/* Always-visible Split Curtain Slider Bar in split mode */}
+      {canCompareVisual && mode === "split" && (
+        <div className="flex shrink-0 items-center justify-center gap-3 border-t border-zinc-800 bg-zinc-900/95 px-4 py-2 text-xs">
+          <span className="font-medium text-amber-300">◀ 原图 ({Math.round(splitPct)}%)</span>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            value={Math.round(splitPct)}
+            onChange={(e) => setSplitPct(Number(e.target.value))}
+            className="w-64 max-w-[55vw] cursor-ew-resize accent-sky-400"
+          />
+          <span className="font-medium text-sky-300">压缩后 ({100 - Math.round(splitPct)}%) ▶</span>
+          <button
+            type="button"
+            onClick={() => setSplitPct(50)}
+            className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-700"
+          >
+            居中 50%
+          </button>
+        </div>
+      )}
 
       {/* Bottom Tip Strip */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-zinc-800 bg-zinc-950 px-4 py-1.5 text-[11px] text-zinc-400">

@@ -445,6 +445,8 @@ def evaluate_and_compress_one(
             except Exception:
                 ex_orient = 1
             disp_w, disp_h = (h_raw, w_raw) if ex_orient in (5, 6, 7, 8) else (w_raw, h_raw)
+            base_info["width"] = disp_w
+            base_info["height"] = disp_h
             tgt_w, tgt_h, will_downscale = _compute_target_size(
                 disp_w, disp_h, opts.max_long_edge, opts.protect_long_strips
             )
@@ -476,19 +478,21 @@ def evaluate_and_compress_one(
                 eff_fmt = "jpeg"
 
             transposed = False
-            if will_downscale:
+            needs_orient_fix = ex_orient in (2, 3, 4, 5, 6, 7, 8)
+            if will_downscale or needs_orient_fix:
                 work_im = ImageOps.exif_transpose(im)
-                transposed = True
+                transposed = needs_orient_fix or will_downscale
                 work_im = work_im.convert("RGBA" if has_alpha else "RGB")
-                work_im = work_im.resize((tgt_w, tgt_h), Image.Resampling.LANCZOS)
+                if will_downscale:
+                    work_im = work_im.resize((tgt_w, tgt_h), Image.Resampling.LANCZOS)
             else:
                 work_im = im.convert("RGBA" if has_alpha else "RGB")
 
             meta = _extract_metadata(im, transposed=transposed)
             ref_eval = np.asarray(work_im, dtype=np.uint8)
             out_w, out_h = work_im.size
-            base_info["new_width"] = disp_w if not will_downscale else out_w
-            base_info["new_height"] = disp_h if not will_downscale else out_h
+            base_info["new_width"] = out_w
+            base_info["new_height"] = out_h
             base_info["downscaled"] = will_downscale
 
             cat = str(row.get("primary_category") or "")
