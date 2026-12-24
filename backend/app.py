@@ -74,6 +74,7 @@ from backend.pipeline.compressor import (
     backfill_compressed_marks,
     evaluate_and_compress_one,
     preview_compress_sample,
+    restore_compressed_extensions_batch,
     run_compress_batch_pipeline,
     undo_compress_batch,
 )
@@ -693,6 +694,11 @@ class CompressReq(BaseModel):
 
 class CompressBackfillReq(BaseModel):
     backup_dir: str = ""
+
+
+class RestoreExtReq(BaseModel):
+    manifest_path: str = ""  # empty -> restore across all recorded compress batches in export_history
+    history_id: int | None = None
 
 
 class CompressCompareReq(BaseModel):
@@ -2543,6 +2549,80 @@ def api_compress_run(req: CompressReq) -> dict[str, Any]:
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/compress/restore-extensions")
+def api_compress_restore_extensions(req: RestoreExtReq) -> dict[str, Any]:
+    """Rename compressed WebP/JPEG files back to original filenames/extensions while keeping compressed bytes."""
+    if ctx.jobs.is_running():
+        raise HTTPException(status_code=409, detail="当前有后台任务运行中，请先等待完成或暂停后再批量恢复文件名后缀")
+    db, _, _ = ctx.ensure_ready()
+    manifests: list[str] = []
+    if req.manifest_path and req.manifest_path.strip():
+        manifests.append(req.manifest_path.strip())
+    elif req.history_id is not None:
+        with db.read() as conn:
+            row = conn.execute(
+                "SELECT manifest_path FROM export_history WHERE id=? AND mode='compress'",
+                (int(req.history_id),),
+            ).fetchone()
+        if not row or not row["manifest_path"]:
+            raise HTTPException(status_code=404, detail="未找到对应的压缩历史清单")
+        manifests.append(str(row["manifest_path"]))
+    else:
+        with db.read() as conn:
+            rows = conn.execute(
+                "SELECT manifest_path FROM export_history WHERE mode='compress' AND manifest_path != '' ORDER BY created_at ASC"
+            ).fetchall()
+        manifests = [str(r["manifest_path"]) for r in rows if r["manifest_path"]]
+
+    if not manifests:
+        return {
+            "ok": True,
+            "batches": 0,
+            "renamed": 0,
+            "already_same": 0,
+            "conflict": 0,
+            "missing": 0,
+            "failed": 0,
+            "message": "没有找到可恢复后缀的历史压缩清单",
+        }
+
+    tot_renamed = tot_same = tot_conflict = tot_missing = tot_failed = batches_ok = 0
+    for mp in manifests:
+        if not Path(mp).is_file():
+            continue
+        try:
+            r = restore_compressed_extensions_batch(db, mp)
+            batches_ok += 1
+            tot_renamed += int(r["renamed"])
+            tot_same += int(r["already_same"])
+            tot_conflict += int(r["conflict"])
+            tot_missing += int(r["missing"])
+            tot_failed += int(r["failed"])
+        except Exception as exc:
+            if len(manifests) == 1:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            tot_failed += 1
+
+    msg = (
+        f"已完成后缀恢复（处理 {batches_ok} 个批次）：成功改回原后缀 {tot_renamed:,} 张"
+        + (f"，原本已一致 {tot_same:,} 张" if tot_same > 0 else "")
+        + (f"，跳过重名冲突 {tot_conflict:,} 张" if tot_conflict > 0 else "")
+        + (f"，文件缺失 {tot_missing:,} 张" if tot_missing > 0 else "")
+        + (f"，失败 {tot_failed:,} 张" if tot_failed > 0 else "")
+        + "（已压缩的 WebP 内容完整保留，且仍支持一键撤销恢复原始大图）"
+    )
+    return {
+        "ok": True,
+        "batches": batches_ok,
+        "renamed": tot_renamed,
+        "already_same": tot_same,
+        "conflict": tot_conflict,
+        "missing": tot_missing,
+        "failed": tot_failed,
+        "message": msg,
+    }
 
 
 @app.post("/api/export/undo")

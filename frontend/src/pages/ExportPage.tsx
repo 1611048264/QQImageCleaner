@@ -48,8 +48,32 @@ const SKIP_REASON_LABELS: Record<string, string> = {
   alpha_channel_jpeg: "含透明通道跳过JPEG",
   not_native_lossless: "非原生无损格式(跳过)",
   exceeds_webp_max_dim: "超WebP单边上限",
+  below_min_size: "实际体积低于门槛",
   missing_file: "原文件缺失",
 };
+
+const SKIP_REASON_TIPS: Record<string, string> = {
+  saving_too_small: "原图本身已很紧凑（例如已是高压缩 JPG/WebP），按当前画质压缩后缩小比例未达到设定的「最小省空间门槛」，可适当调低门槛（如 10%）或启用降分辨率",
+  quality_below_gate: "实测全图 SSIM、局部块 SSIM 或 PSNR 低于设定的画质门禁，为防止文字/细节变糊已自动保留原图；可放宽至 SSIM≥0.975 或点明细里的「画质对比」肉眼确认",
+  animated: "检测为多帧动图（GIF/APNG/动态WebP），未勾选「大体积动图转动态 WebP 瘦身」所以已跳过",
+  animated_too_many_frames: "动图超过 450 帧或解码占用超 320MB 内存，为防止卡死自动跳过",
+  motion_photo: "检测到手机实况/动态照片（文件尾内嵌 MP4 视频），直接转码会丢失动态视频，已安全跳过",
+  hdr_gainmap: "检测到手机 HDR GainMap 增益图，直接转码会丢失 HDR 高亮信息，已安全跳过",
+  hdr_16bit: "检测到 16-bit 高色深 HDR 图片，已安全跳过",
+  ai_meta_protected: "PNG 内含 SD/ComfyUI/NovelAI 绘图提示词参数；如需压缩可取消勾选「保护含 AI 生成信息 PNG」",
+  alpha_channel_jpeg: "图片含透明通道，JPEG 不支持透明；可改选 WebP 目标格式",
+  not_native_lossless: "当前目标格式选了「仅原生无损转 WebP」，已跳过 JPG/WebP 等非无损源图",
+  exceeds_webp_max_dim: "单边像素超过 WebP 16383px 硬上限且含透明通道，无法直转 WebP",
+  below_min_size: "磁盘实际文件体积小于设定的最小体积门槛",
+  missing_file: "磁盘上找不到原文件（可能已被外部移动或删除，可在扫描页同步已删文件）",
+};
+
+function formatSkipReasonLabel(code: string): string {
+  if (SKIP_REASON_LABELS[code]) return SKIP_REASON_LABELS[code];
+  if (code.startsWith("io_error:")) return `文件读写失败 (${code.slice(9)})`;
+  if (code.startsWith("error:")) return `解码异常 (${code.slice(6)})`;
+  return code;
+}
 
 interface Props {
   active?: boolean;
@@ -166,6 +190,8 @@ export const ExportPage: React.FC<Props> = ({
   const [compPreviewBusy, setCompPreviewBusy] = useState<boolean>(false);
   const [compPreview, setCompPreview] = useState<any>(null);
   const [showPreviewRows, setShowPreviewRows] = useState<boolean>(false);
+  const [showSkipSamples, setShowSkipSamples] = useState<boolean>(false);
+  const [skipReasonFilter, setSkipReasonFilter] = useState<string>("all");
   const [compareOpen, setCompareOpen] = useState<boolean>(false);
   const [compareItems, setCompareItems] = useState<CompareSampleRef[]>([]);
   const [compareIdx, setCompareIdx] = useState<number>(0);
@@ -553,6 +579,32 @@ export const ExportPage: React.FC<Props> = ({
         const dbHint = res.db_restored > 0 ? `，同步恢复图库记录 ${res.db_restored} 条（状态已重置为未审）` : "";
         alert(`已恢复 ${res.restored} 个文件（失败 ${res.failed}）${dbHint}`);
       }
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const restoreBatchExtensions = async (item?: any) => {
+    const label = item ? `该批次（${item.item_count} 张）` : "全部历史瘦身批次";
+    if (
+      !window.confirm(
+        `确认将${label}中已改名（如 .webp）的图片改回压缩前的原文件名与原扩展名吗？\n\n• 不会重新压缩，保留已省下的空间（几秒完成）\n• 仅原地重命名（例如 a.webp → a.png），数据库同步记录真实格式 .webp\n• 之后依然可以随时点「撤销恢复原图」还原未压缩原始文件`
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await apiFetch("/api/compress/restore-extensions", {
+        method: "POST",
+        body: JSON.stringify(
+          item ? { manifest_path: item.manifest_path, history_id: item.id } : {}
+        ),
+      });
+      alert(res.message || `已改回原后缀 ${res.renamed || 0} 张`);
+      await loadHistory();
     } catch (e: any) {
       alert(e.message);
     } finally {
@@ -1105,9 +1157,25 @@ export const ExportPage: React.FC<Props> = ({
           )}
         </div>
 
-        {/* Live Background Compression Progress */}
-        {cpuLane?.kind === "compress" && (cpuLane.status === "running" || cpuLane.status === "paused" || cpuLane.status === "done" || cpuLane.status === "cancelled" || cpuLane.status === "error") && (
-          <div className="space-y-2 rounded-lg border border-sky-500/35 bg-sky-950/20 p-3 text-xs">
+        {/* Live Background Compression Progress & Skip Reasons Breakdown */}
+        {cpuLane?.kind === "compress" && (cpuLane.status === "running" || cpuLane.status === "paused" || cpuLane.status === "done" || cpuLane.status === "cancelled" || cpuLane.status === "error") && (() => {
+          const skipMap: Record<string, number> =
+            (cpuLane.result?.skipped_reasons && Object.keys(cpuLane.result.skipped_reasons).length > 0
+              ? cpuLane.result.skipped_reasons
+              : cpuLane.progress?.skipped_reasons) || {};
+          const skipEntries = Object.entries(skipMap).sort((a, b) => Number(b[1]) - Number(a[1]));
+          const totalSkippedInMap = skipEntries.reduce((acc, [, n]) => acc + Number(n || 0), 0);
+          const skipSamples: any[] =
+            (Array.isArray(cpuLane.result?.skipped_samples) && cpuLane.result.skipped_samples.length > 0
+              ? cpuLane.result.skipped_samples
+              : cpuLane.progress?.skipped_samples) || [];
+          const filteredSkipSamples =
+            skipReasonFilter === "all"
+              ? skipSamples
+              : skipSamples.filter((it) => it.reason === skipReasonFilter);
+
+          return (
+          <div className="space-y-2.5 rounded-lg border border-sky-500/35 bg-sky-950/20 p-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium text-sky-200">{cpuLane.progress?.message || cpuLane.status}</span>
               <div className="flex items-center gap-1.5">
@@ -1159,8 +1227,147 @@ export const ExportPage: React.FC<Props> = ({
                 />
               </div>
             )}
+
+            {/* Live & Final Skip Reason Breakdown */}
+            {skipEntries.length > 0 && (
+              <div className="space-y-2 rounded-lg border border-zinc-800/90 bg-zinc-950/75 p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-amber-300">
+                    跳过原因分布（共跳过 {totalSkippedInMap.toLocaleString()} 张 · 点击原因可筛选明细，悬停看调参建议）
+                  </span>
+                  {skipSamples.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowSkipSamples((v) => !v)}
+                      className="text-[11px] text-sky-400 hover:text-sky-300"
+                    >
+                      {showSkipSamples ? "收起跳过明细" : `查看跳过图片抽样 (${skipSamples.length} 张)`}
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap gap-1.5 text-[11px]">
+                  {skipEntries.map(([rk, cnt]) => {
+                    const n = Number(cnt || 0);
+                    const pct = totalSkippedInMap > 0 ? Math.round((n / totalSkippedInMap) * 100) : 0;
+                    const active = showSkipSamples && skipReasonFilter === rk;
+                    return (
+                      <button
+                        key={rk}
+                        type="button"
+                        onClick={() => {
+                          if (active) {
+                            setSkipReasonFilter("all");
+                          } else {
+                            setSkipReasonFilter(rk);
+                            setShowSkipSamples(true);
+                          }
+                        }}
+                        title={SKIP_REASON_TIPS[rk] || formatSkipReasonLabel(rk)}
+                        className={`flex items-center gap-1 rounded-md border px-2 py-0.5 transition ${
+                          active
+                            ? "border-amber-400 bg-amber-500/25 text-amber-100"
+                            : "border-zinc-700/80 bg-zinc-900 text-zinc-300 hover:border-amber-500/50 hover:text-white"
+                        }`}
+                      >
+                        <span>{formatSkipReasonLabel(rk)}</span>
+                        <b className="font-mono text-amber-300">{n.toLocaleString()}</b>
+                        <span className="text-[10px] text-zinc-500">({pct}%)</span>
+                      </button>
+                    );
+                  })}
+                  {showSkipSamples && skipReasonFilter !== "all" && (
+                    <button
+                      type="button"
+                      onClick={() => setSkipReasonFilter("all")}
+                      className="rounded px-1.5 py-0.5 text-[10px] text-sky-400 hover:text-sky-300"
+                    >
+                      显示全部原因
+                    </button>
+                  )}
+                </div>
+
+                {/* Top Reason Actionable Hint */}
+                {(() => {
+                  const focusRk = skipReasonFilter !== "all" ? skipReasonFilter : skipEntries[0]?.[0];
+                  const tip = focusRk ? SKIP_REASON_TIPS[focusRk] : "";
+                  if (!tip) return null;
+                  return (
+                    <div className="text-[10px] text-zinc-400">
+                      说明（{formatSkipReasonLabel(focusRk)}）：{tip}
+                    </div>
+                  );
+                })()}
+
+                {/* Expandable Skipped Image Samples Table with 1-Click Visual Compare */}
+                {showSkipSamples && filteredSkipSamples.length > 0 && (
+                  <div className="max-h-60 overflow-y-auto rounded border border-zinc-800/80">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="sticky top-0 bg-zinc-900 text-zinc-400">
+                        <tr>
+                          <th className="px-2 py-1">文件名</th>
+                          <th className="px-2 py-1">格式 / 分辨率</th>
+                          <th className="px-2 py-1">原体积 / 试压体积</th>
+                          <th className="px-2 py-1">实测画质</th>
+                          <th className="px-2 py-1">跳过原因</th>
+                          <th className="px-2 py-1 text-right">诊断</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-800/70">
+                        {filteredSkipSamples.map((it: any, rIdx: number) => (
+                          <tr key={`${it.id}-${rIdx}`} className="hover:bg-zinc-900/50">
+                            <td className="max-w-44 truncate px-2 py-1 text-zinc-200" title={it.path}>
+                              {it.filename}
+                            </td>
+                            <td className="px-2 py-1 font-mono text-[10px] text-zinc-400">
+                              {(it.real_ext || "").replace(/^\./, "").toUpperCase() || "?"} · {it.width}×{it.height}
+                            </td>
+                            <td className="px-2 py-1 font-mono text-[10px] text-zinc-300">
+                              {formatBytes(it.orig_bytes)}
+                              {it.new_bytes > 0 && (
+                                <span className="ml-1 text-zinc-400">
+                                  → {formatBytes(it.new_bytes)} ({it.saving_ratio >= 0 ? `-${(it.saving_ratio * 100).toFixed(0)}%` : `+${Math.abs(it.saving_ratio * 100).toFixed(0)}%`})
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-2 py-1 font-mono text-[10px] text-zinc-400">
+                              {it.ssim > 0 && it.ssim < 1
+                                ? `SSIM ${it.ssim.toFixed(4)} (块${(it.min_block_ssim || 0).toFixed(3)}) / ${(it.psnr || 0).toFixed(1)}dB`
+                                : "-"}
+                            </td>
+                            <td className="px-2 py-1">
+                              <span
+                                className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-amber-200"
+                                title={SKIP_REASON_TIPS[it.reason] || it.reason}
+                              >
+                                {formatSkipReasonLabel(it.reason)}
+                              </span>
+                            </td>
+                            <td className="px-2 py-1 text-right">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openCompareModal(
+                                    filteredSkipSamples.map((x: any) => ({ id: x.id, filename: x.filename })),
+                                    rIdx
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded bg-sky-600/20 px-2 py-0.5 text-[10px] text-sky-300 hover:bg-sky-600 hover:text-white"
+                              >
+                                <Eye className="h-3 w-3" /> 对比试调
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
-        )}
+          );
+        })()}
 
         {/* Dry-Run Sample Estimation Summary */}
         {compPreview && (
@@ -1218,11 +1425,17 @@ export const ExportPage: React.FC<Props> = ({
 
             {compPreview.skipped_reasons && Object.keys(compPreview.skipped_reasons).length > 0 && (
               <div className="flex flex-wrap gap-1.5 text-[10px]">
-                {Object.entries(compPreview.skipped_reasons).map(([k, cnt]) => (
-                  <span key={k} className="rounded bg-zinc-900 px-1.5 py-0.5 text-zinc-400">
-                    {SKIP_REASON_LABELS[k] || k}: {String(cnt)}
-                  </span>
-                ))}
+                {Object.entries(compPreview.skipped_reasons)
+                  .sort((a, b) => Number(b[1]) - Number(a[1]))
+                  .map(([k, cnt]) => (
+                    <span
+                      key={k}
+                      title={SKIP_REASON_TIPS[k] || formatSkipReasonLabel(k)}
+                      className="rounded bg-zinc-900 px-1.5 py-0.5 text-amber-200/90"
+                    >
+                      {formatSkipReasonLabel(k)}: {String(cnt)}
+                    </span>
+                  ))}
               </div>
             )}
 
@@ -1303,7 +1516,20 @@ export const ExportPage: React.FC<Props> = ({
 
       {/* History & Undo */}
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-        <h2 className="mb-3 text-sm font-semibold text-zinc-200">历史导出与隔离记录</h2>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-zinc-200">历史导出与隔离记录</h2>
+          {history.some((h) => h.mode === "compress" && h.manifest_path) && (
+            <button
+              type="button"
+              disabled={busy || cpuBusy}
+              onClick={() => restoreBatchExtensions()}
+              title="扫描所有压缩批次清单，把已改为 .webp 等后缀的图片原地改回原文件名与原后缀（保留瘦身后的小体积内容，不重压）"
+              className="rounded-lg border border-sky-500/40 bg-sky-600/15 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-600/30 disabled:opacity-40"
+            >
+              全部瘦身批次改回原后缀（保留瘦身）
+            </button>
+          )}
+        </div>
         {history.length === 0 ? (
           <div className="py-6 text-center text-xs text-zinc-500">暂无记录</div>
         ) : (
@@ -1317,7 +1543,18 @@ export const ExportPage: React.FC<Props> = ({
                   )}
                   <div className="text-[11px] text-zinc-500">{h.target_dir}</div>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {h.mode === "compress" && h.manifest_path && (
+                    <button
+                      type="button"
+                      disabled={busy || cpuBusy}
+                      onClick={() => restoreBatchExtensions(h)}
+                      title="仅把该批次改名后的文件改回原文件名与扩展名（保留已压缩的 WebP 内容不重压，且仍可随时撤销恢复原图）"
+                      className="rounded border border-sky-500/40 bg-sky-600/20 px-2.5 py-1 text-sky-200 hover:bg-sky-600/35 disabled:opacity-40"
+                    >
+                      改回原后缀
+                    </button>
+                  )}
                   {(h.mode === "quarantine" || h.mode === "compress") && h.manifest_path && (
                     <button
                       disabled={busy}

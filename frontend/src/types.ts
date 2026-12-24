@@ -109,6 +109,25 @@ export interface LaneState {
     total?: number;
     speed?: number;
     speed_mb_s?: number;
+    replaced?: number;
+    skipped?: number;
+    saved_bytes?: number;
+    skipped_reasons?: Record<string, number>;
+    skipped_samples?: Array<{
+      id: number;
+      filename: string;
+      path: string;
+      real_ext: string;
+      width: number;
+      height: number;
+      orig_bytes: number;
+      new_bytes: number;
+      saving_ratio: number;
+      ssim: number;
+      min_block_ssim: number;
+      psnr: number;
+      reason: string;
+    }>;
   };
   result?: any;
   error?: string | null;

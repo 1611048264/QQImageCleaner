@@ -30,7 +30,7 @@ from typing import Any, Callable
 import blake3
 import cv2
 import numpy as np
-from PIL import Image, ImageOps, PngImagePlugin
+from PIL import Image, ImageFile, ImageOps, PngImagePlugin
 
 from backend.config import AppConfig
 from backend.memory_guard import trim_process_memory
@@ -40,6 +40,8 @@ from backend.pipeline.ntqq import detect_magic_ext
 from backend.storage.database import Database
 
 Image.MAX_IMAGE_PIXELS = None
+# Prevent libjpeg "Suspension not allowed here / broken data stream" on high-entropy progressive 4:4:4 JPEGs
+ImageFile.MAXBLOCK = max(int(getattr(ImageFile, "MAXBLOCK", 65536)), 32 * 1024 * 1024)
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -363,27 +365,46 @@ def _encode_candidate(
         if "xmp" in meta:
             save_kwargs["xmp"] = meta["xmp"]
         try:
-            rgb.save(
-                buf,
-                format="JPEG",
-                quality=quality,
-                subsampling=subsampling,
-                optimize=True,
-                progressive=True,
-                **save_kwargs,
-            )
-        except TypeError:
-            save_kwargs.pop("xmp", None)
-            buf = io.BytesIO()
-            rgb.save(
-                buf,
-                format="JPEG",
-                quality=quality,
-                subsampling=subsampling,
-                optimize=True,
-                progressive=True,
-                **save_kwargs,
-            )
+            try:
+                rgb.save(
+                    buf,
+                    format="JPEG",
+                    quality=quality,
+                    subsampling=subsampling,
+                    optimize=True,
+                    progressive=True,
+                    **save_kwargs,
+                )
+            except TypeError:
+                save_kwargs.pop("xmp", None)
+                buf = io.BytesIO()
+                rgb.save(
+                    buf,
+                    format="JPEG",
+                    quality=quality,
+                    subsampling=subsampling,
+                    optimize=True,
+                    progressive=True,
+                    **save_kwargs,
+                )
+            except OSError:
+                # Fallback if progressive/optimize buffer still hits libjpeg limits on extreme high-entropy frames
+                buf = io.BytesIO()
+                rgb.save(
+                    buf,
+                    format="JPEG",
+                    quality=quality,
+                    subsampling=subsampling,
+                    optimize=False,
+                    progressive=False,
+                    **save_kwargs,
+                )
+        finally:
+            if rgb is not img:
+                try:
+                    rgb.close()
+                except Exception:
+                    pass
     elif fmt == "png":
         if "xmp" in meta:
             pinfo = PngImagePlugin.PngInfo()
@@ -487,6 +508,7 @@ def _compress_animated_to_webp(
         best_metrics: tuple[float, float, float] = (0.0, 0.0, 0.0)
         best_label = ""
         reject_reason = "saving_too_small"
+        last_too_big_bytes = 0
         fallback_cand: tuple[bytes, tuple[float, float, float], str] | None = None
 
         anim_m = 2 if opts.speed_preset != "balanced" else 4
@@ -509,6 +531,8 @@ def _compress_animated_to_webp(
             label = f"动态WebP Q{q} ({n_frames}帧)"
             if len(enc) > max_allowed_bytes:
                 reject_reason = "saving_too_small"
+                if last_too_big_bytes == 0 or len(enc) < last_too_big_bytes:
+                    last_too_big_bytes = len(enc)
                 if return_best_even_if_rejected and fallback_cand is None:
                     with Image.open(io.BytesIO(enc)) as dec:
                         ss_list, mb_list, ps_list = [], [], []
@@ -554,6 +578,9 @@ def _compress_animated_to_webp(
             base_info["ssim"] = best_metrics[0]
             base_info["min_block_ssim"] = best_metrics[1]
             base_info["psnr"] = best_metrics[2]
+            if last_too_big_bytes > 0:
+                base_info["new_bytes"] = last_too_big_bytes
+                base_info["saving_ratio"] = round((orig_bytes - last_too_big_bytes) / max(1, orig_bytes), 4)
             if return_best_even_if_rejected and fallback_cand is not None:
                 fb_b, fb_m, fb_l = fallback_cand
                 base_info.update(
@@ -781,6 +808,7 @@ def evaluate_and_compress_one(
         best_q_label = ""
         best_ext = ".webp" if eff_fmt in ("webp", "webp_lossless") else (".png" if eff_fmt == "png" else ".jpg")
         reject_reason = "saving_too_small"
+        last_too_big_bytes = 0
         fallback_cand: tuple[bytes, tuple[float, float, float], str, str] | None = None
 
         def _ensure_ref() -> tuple[np.ndarray, _RefSSIMCache]:
@@ -792,7 +820,7 @@ def evaluate_and_compress_one(
             return ref_eval, ref_cache
 
         def _try_candidate(enc_fmt: str, q: int, lossless: bool, label: str, ext_out: str) -> str:
-            nonlocal best_bytes, best_metrics, best_q_label, best_ext, reject_reason, fallback_cand
+            nonlocal best_bytes, best_metrics, best_q_label, best_ext, reject_reason, last_too_big_bytes, fallback_cand
             assert work_im is not None
             enc = _encode_candidate(
                 work_im,
@@ -805,6 +833,8 @@ def evaluate_and_compress_one(
             )
             if len(enc) > max_allowed_bytes:
                 reject_reason = "saving_too_small"
+                if last_too_big_bytes == 0 or len(enc) < last_too_big_bytes:
+                    last_too_big_bytes = len(enc)
                 if return_best_even_if_rejected and fallback_cand is None:
                     if lossless or enc_fmt == "png":
                         fallback_cand = (enc, (1.0, 1.0, 99.9), label, ext_out)
@@ -874,6 +904,9 @@ def evaluate_and_compress_one(
             base_info["ssim"] = best_metrics[0]
             base_info["min_block_ssim"] = best_metrics[1]
             base_info["psnr"] = best_metrics[2]
+            if last_too_big_bytes > 0:
+                base_info["new_bytes"] = last_too_big_bytes
+                base_info["saving_ratio"] = round((orig_bytes - last_too_big_bytes) / max(1, orig_bytes), 4)
             if return_best_even_if_rejected and fallback_cand is not None:
                 fb_bytes, fb_metrics, fb_label, fb_ext = fallback_cand
                 base_info.update(
@@ -1164,6 +1197,8 @@ def run_compress_batch_pipeline(
 
     manifest_items: list[dict[str, Any]] = []
     skipped_reasons: dict[str, int] = {}
+    skipped_samples: list[dict[str, Any]] = []
+    skipped_samples_per_reason: dict[str, int] = {}
     replaced = 0
     skipped = 0
     done = 0
@@ -1172,6 +1207,46 @@ def run_compress_batch_pipeline(
     ssim_sum = 0.0
     psnr_sum = 0.0
     fts_ids: list[int] = []
+
+    _REASON_ZH_SHORT: dict[str, str] = {
+        "saving_too_small": "省空间不足门槛",
+        "quality_below_gate": "画质未达门禁",
+        "animated": "动图跳过",
+        "animated_too_many_frames": "动图帧数过多",
+        "motion_photo": "实况动态照",
+        "hdr_gainmap": "HDR增益图",
+        "hdr_16bit": "16-bit HDR",
+        "ai_meta_protected": "含AI参数保护",
+        "alpha_channel_jpeg": "透明图跳过JPEG",
+        "not_native_lossless": "非原生无损格式",
+        "exceeds_webp_max_dim": "超WebP单边上限",
+        "below_min_size": "低于最小体积",
+        "missing_file": "文件缺失",
+    }
+
+    def _record_skip(rk: str, row_info: dict[str, Any], res_info: dict[str, Any] | None = None) -> None:
+        skipped_reasons[rk] = skipped_reasons.get(rk, 0) + 1
+        # Keep up to 20 sample items per reason (max 120 total) so UI can inspect exact skipped files with tiny RAM
+        if len(skipped_samples) < 120 and skipped_samples_per_reason.get(rk, 0) < 20:
+            skipped_samples_per_reason[rk] = skipped_samples_per_reason.get(rk, 0) + 1
+            ri = res_info or {}
+            skipped_samples.append(
+                {
+                    "id": int(row_info["id"]),
+                    "filename": str(row_info.get("filename") or ""),
+                    "path": str(row_info.get("path") or ""),
+                    "real_ext": str(ri.get("orig_real_ext") or row_info.get("real_ext") or ""),
+                    "width": int(ri.get("width") or row_info.get("width") or 0),
+                    "height": int(ri.get("height") or row_info.get("height") or 0),
+                    "orig_bytes": int(ri.get("orig_bytes") or row_info.get("file_size") or 0),
+                    "new_bytes": int(ri.get("new_bytes") or 0),
+                    "saving_ratio": float(ri.get("saving_ratio") or 0.0),
+                    "ssim": float(ri.get("ssim") or 0.0),
+                    "min_block_ssim": float(ri.get("min_block_ssim") or 0.0),
+                    "psnr": float(ri.get("psnr") or 0.0),
+                    "reason": rk,
+                }
+            )
 
     def _flush_manifest() -> None:
         if not manifest_items:
@@ -1251,13 +1326,23 @@ def run_compress_batch_pipeline(
         saved_mb = (orig_bytes_sum - new_bytes_sum) / (1024.0 * 1024.0)
         spd = done / max(0.05, now - t0)
         avg_s = (ssim_sum / replaced) if replaced > 0 else 1.0
+        top_skip_hint = ""
+        if skipped > 0 and skipped_reasons:
+            top_rk, top_cnt = max(skipped_reasons.items(), key=lambda kv: kv[1])
+            top_lbl = _REASON_ZH_SHORT.get(top_rk, top_rk[:24])
+            top_skip_hint = f"（主因: {top_lbl} {top_cnt:,}）"
         on_progress(
             {
                 "stage": "compress",
-                "message": f"画质门禁瘦身中 ({done:,}/{total:,})：已替换 {replaced:,} · 跳过 {skipped:,} · 已省 {saved_mb:.1f} MB · 均SSIM {avg_s:.4f}",
+                "message": f"画质门禁瘦身中 ({done:,}/{total:,})：已替换 {replaced:,} · 跳过 {skipped:,}{top_skip_hint} · 已省 {saved_mb:.1f} MB · 均SSIM {avg_s:.4f}",
                 "done": done,
                 "total": total,
                 "speed": round(spd, 1),
+                "replaced": replaced,
+                "skipped": skipped,
+                "saved_bytes": max(0, orig_bytes_sum - new_bytes_sum),
+                "skipped_reasons": dict(skipped_reasons),
+                "skipped_samples": list(skipped_samples),
             }
         )
 
@@ -1308,7 +1393,7 @@ def run_compress_batch_pipeline(
                     if res["status"] != "ok" or not res.get("encoded_bytes"):
                         skipped += 1
                         rk = res.get("reason") or "skipped"
-                        skipped_reasons[rk] = skipped_reasons.get(rk, 0) + 1
+                        _record_skip(rk, row, res)
                         res.clear()
                         if done % 32 == 0:
                             trim_process_memory(db, trim_working_set=True)
@@ -1318,7 +1403,7 @@ def run_compress_batch_pipeline(
                     src = Path(row["path"])
                     if not src.exists():
                         skipped += 1
-                        skipped_reasons["missing_file"] = skipped_reasons.get("missing_file", 0) + 1
+                        _record_skip("missing_file", row, res)
                         res.clear()
                         _emit_progress()
                         continue
@@ -1367,7 +1452,7 @@ def run_compress_batch_pipeline(
                     except Exception as exc:
                         tmp_out.unlink(missing_ok=True)
                         skipped += 1
-                        skipped_reasons[f"io_error:{str(exc)[:40]}"] = skipped_reasons.get(f"io_error:{str(exc)[:40]}", 0) + 1
+                        _record_skip(f"io_error:{str(exc)[:40]}", row, res)
                         del enc_bytes
                         _emit_progress()
                         continue
@@ -1503,7 +1588,19 @@ def run_compress_batch_pipeline(
         else f"批量瘦身完成 ({elapsed}s)：评估 {done:,} 张，均未达标或收益不足，全部保留原图未改动"
     )
     if on_progress:
-        on_progress({"stage": "compress", "message": msg, "done": done, "total": total})
+        on_progress(
+            {
+                "stage": "compress",
+                "message": msg,
+                "done": done,
+                "total": total,
+                "replaced": replaced,
+                "skipped": skipped,
+                "saved_bytes": saved_bytes,
+                "skipped_reasons": dict(skipped_reasons),
+                "skipped_samples": list(skipped_samples),
+            }
+        )
 
     return {
         "total": total,
@@ -1511,6 +1608,7 @@ def run_compress_batch_pipeline(
         "replaced": replaced,
         "skipped": skipped,
         "skipped_reasons": skipped_reasons,
+        "skipped_samples": skipped_samples,
         "orig_bytes": orig_bytes_sum,
         "new_bytes": new_bytes_sum,
         "saved_bytes": saved_bytes,
@@ -1893,4 +1991,126 @@ def backfill_compressed_marks(
         "already_marked": already_marked,
         "total_compressed_in_db": total_comp,
         "total_saved_bytes": total_saved,
+    }
+
+
+def restore_compressed_extensions_batch(
+    db: Database,
+    manifest_path: str,
+) -> dict[str, Any]:
+    """
+    Rename already-compressed files (e.g. `.webp`) back to their original filenames/extensions
+    recorded in `undo_manifest.json` WITHOUT re-compressing or reverting to the uncompressed originals.
+    Updates SQLite `path`/`filename` (keeping `real_ext`, `compressed=1`, `orig_file_size`) and updates
+    `manifest.items[i].new_path = orig_path` so full `undo_compress_batch()` still works 100% afterwards!
+    """
+    mpath = Path(manifest_path) if manifest_path else None
+    if mpath is None or not mpath.is_file():
+        raise FileNotFoundError("找不到该批次的压缩清单文件 (undo_manifest.json)，无法获取原始文件名")
+
+    data = json.loads(mpath.read_text(encoding="utf-8"))
+    if data.get("kind") != "compress" or not isinstance(data.get("items"), list):
+        raise ValueError("该清单不是有效的批量瘦身记录")
+
+    items: list[dict[str, Any]] = data["items"]
+    renamed = 0
+    already_same = 0
+    conflict = 0
+    missing = 0
+    failed = 0
+    manifest_dirty = False
+    db_updates: list[tuple[str, str, str, str, int]] = []
+    fts_ids: list[int] = []
+
+    with db.read() as conn:
+        existing_paths = {
+            str(r["path"]).lower(): int(r["id"])
+            for r in conn.execute("SELECT id, path FROM images").fetchall()
+        }
+
+    for item in items:
+        orig_str = str(item.get("orig_path") or "").strip()
+        cur_str = str(item.get("new_path") or "").strip()
+        if not orig_str or not cur_str:
+            continue
+        orig_p = Path(orig_str)
+        cur_p = Path(cur_str)
+        iid = int(item.get("id") or 0)
+
+        same_path = False
+        try:
+            same_path = cur_p.resolve() == orig_p.resolve()
+        except OSError:
+            same_path = cur_str.lower() == orig_str.lower()
+
+        if same_path:
+            already_same += 1
+            continue
+
+        if not cur_p.exists():
+            if orig_p.exists():
+                already_same += 1
+            else:
+                missing += 1
+            continue
+
+        # Never overwrite a different file already occupying orig_p on disk or in SQLite
+        if orig_p.exists():
+            conflict += 1
+            continue
+        owner_id = existing_paths.get(orig_str.lower())
+        if owner_id is not None and iid > 0 and owner_id != iid:
+            conflict += 1
+            continue
+
+        try:
+            orig_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(cur_p), str(orig_p))
+            item["new_path"] = str(orig_p)
+            manifest_dirty = True
+            existing_paths.pop(cur_str.lower(), None)
+            if iid > 0:
+                existing_paths[orig_str.lower()] = iid
+                suf_tag = f"保留原后缀{orig_p.suffix or '(无)'}"
+                db_updates.append((str(orig_p), orig_p.name, suf_tag, suf_tag, iid))
+                fts_ids.append(iid)
+            renamed += 1
+        except Exception:
+            failed += 1
+
+    if db_updates:
+        with db.write() as conn:
+            conn.executemany(
+                """
+                UPDATE images
+                SET path=?,
+                    filename=?,
+                    compress_note=CASE
+                        WHEN compress_note LIKE '%保留原后缀%' THEN compress_note
+                        WHEN compress_note = '' THEN ?
+                        ELSE compress_note || ' · ' || ?
+                    END
+                WHERE id=?
+                """,
+                db_updates,
+            )
+        if fts_ids:
+            db.sync_fts_batch(fts_ids)
+
+    if manifest_dirty:
+        opts_meta = data.get("options") if isinstance(data.get("options"), dict) else {}
+        opts_meta["keep_extension"] = True
+        data["options"] = opts_meta
+        tmp = mpath.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, mpath)
+
+    return {
+        "ok": True,
+        "renamed": renamed,
+        "already_same": already_same,
+        "conflict": conflict,
+        "missing": missing,
+        "failed": failed,
+        "total": len(items),
     }
