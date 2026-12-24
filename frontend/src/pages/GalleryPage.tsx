@@ -389,17 +389,32 @@ export const GalleryPage: React.FC<Props> = ({
     setSelected(new Set());
   };
 
-  const batchManualNsfw = async (rating: "general" | "sensitive" | "questionable" | "explicit") => {
-    const ids = Array.from(selected);
+  const showNotice = (msg: string, ms = 4000) => {
+    setFeatureNotice(msg);
+    window.setTimeout(() => setFeatureNotice((cur) => (cur === msg ? "" : cur)), ms);
+  };
+
+  const batchManualNsfw = async (
+    rating: "general" | "sensitive" | "questionable" | "explicit",
+    targetIds?: number[]
+  ) => {
+    const ids = targetIds ?? Array.from(selected);
     if (!ids.length) return;
-    await apiFetch("/api/nsfw/manual-label", {
-      method: "POST",
-      body: JSON.stringify({ image_ids: ids, rating }),
-    });
-    setItems((prev) =>
-      prev.map((it) => (selected.has(it.id) ? { ...it, nsfw_rating: rating, nsfw_manual: true } : it))
-    );
-    setSelected(new Set());
+    try {
+      await apiFetch("/api/nsfw/manual-label", {
+        method: "POST",
+        body: JSON.stringify({ image_ids: ids, rating }),
+      });
+      const idSet = new Set(ids);
+      setItems((prev) =>
+        prev.map((it) => (idSet.has(it.id) ? { ...it, nsfw_rating: rating, nsfw_manual: true } : it))
+      );
+      if (!targetIds) setSelected(new Set());
+      const lbl = NSFW_RATING_LABELS[rating]?.label || rating;
+      showNotice(`已将 ${ids.length} 张图 NSFW 尺度标为「${lbl}」并加入训练集（左侧「NSFW → 校准/训练」可 2 秒重评全库）`);
+    } catch (e: any) {
+      setError(e.message);
+    }
   };
 
   const batchManualCategory = async (category: string) => {
@@ -448,13 +463,41 @@ export const GalleryPage: React.FC<Props> = ({
 
   const batchAddTag = async () => {
     const ids = Array.from(selected);
-    if (!ids.length || !batchTagInput.trim()) return;
-    await apiFetch("/api/images/batch-tag", {
-      method: "POST",
-      body: JSON.stringify({ image_ids: ids, tag_name: batchTagInput.trim(), zh_name: batchTagInput.trim(), action: "add" }),
-    });
-    setBatchTagInput("");
-    fetchImages();
+    const t = batchTagInput.trim();
+    if (!ids.length || !t) return;
+    try {
+      await apiFetch("/api/images/batch-tag", {
+        method: "POST",
+        body: JSON.stringify({ image_ids: ids, tag_name: t, zh_name: t, action: "add" }),
+      });
+      setBatchTagInput("");
+      showNotice(`已为选中的 ${ids.length} 张图添加标签 #${t}`);
+      fetchImages();
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const batchRemoveTag = async (explicitTag?: string) => {
+    const ids = Array.from(selected);
+    const t = (explicitTag ?? batchTagInput).trim();
+    if (!ids.length || !t) return;
+    try {
+      const res = await apiFetch("/api/images/batch-tag", {
+        method: "POST",
+        body: JSON.stringify({ image_ids: ids, tag_name: t, action: "remove" }),
+      });
+      if (!explicitTag) setBatchTagInput("");
+      const removed = Number(res.removed_links || 0);
+      showNotice(
+        removed > 0
+          ? `已从选中的 ${ids.length} 张图移除错误标签 #${t}（清除 ${removed} 条标签关联）`
+          : `选中的 ${ids.length} 张图中未找到标签 #${t}`
+      );
+      if (removed > 0) fetchImages();
+    } catch (e: any) {
+      setError(e.message);
+    }
   };
 
   const batchLabelFeature = async (label: 1 | -1) => {
@@ -502,13 +545,18 @@ export const GalleryPage: React.FC<Props> = ({
     }
   };
 
-  // Keyboard shortcuts when lightbox closed
+  // Keyboard shortcuts when lightbox & trainer modals are closed
   useEffect(() => {
-    if (lightboxIdx !== null) return;
+    if (lightboxIdx !== null || lightboxOverrideId !== null || nsfwTrainerOpen || catTrainerOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "SELECT") return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
       if (e.key.toLowerCase() === "k" && selected.size > 0) batchStatus("keep");
       else if (e.key.toLowerCase() === "d" && selected.size > 0) batchStatus("trash");
+      else if (e.key === "1" && selected.size > 0) batchManualNsfw("general");
+      else if (e.key === "2" && selected.size > 0) batchManualNsfw("sensitive");
+      else if (e.key === "3" && selected.size > 0) batchManualNsfw("questionable");
+      else if (e.key === "4" && selected.size > 0) batchManualNsfw("explicit");
       else if (e.key.toLowerCase() === "a" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         setSelected(new Set(items.map((x) => x.id)));
@@ -516,7 +564,7 @@ export const GalleryPage: React.FC<Props> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [lightboxIdx, selected, items]);
+  }, [lightboxIdx, lightboxOverrideId, nsfwTrainerOpen, catTrainerOpen, selected, items]);
 
   const applyBulkCategoryByFilter = async () => {
     if (!bulkFilterCat || total <= 0) return;
@@ -1404,16 +1452,41 @@ export const GalleryPage: React.FC<Props> = ({
                     </button>
                   </div>
                 )}
+                {includeTags.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {includeTags.map((t) => (
+                      <button
+                        key={t}
+                        onClick={() => batchRemoveTag(t)}
+                        title={`从选中的 ${selected.size} 张图中批量移除当前筛选的错误标签 #${t}`}
+                        className="flex items-center gap-0.5 rounded border border-rose-500/40 bg-rose-600/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-600 hover:text-white"
+                      >
+                        <X className="h-2.5 w-2.5" /> 移出 #{t}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <div className="flex items-center gap-1">
                   <input
                     value={batchTagInput}
                     onChange={(e) => setBatchTagInput(e.target.value)}
                     onKeyDown={(e) => e.key === "Enter" && batchAddTag()}
-                    placeholder="批量打Tag..."
-                    className="w-28 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs"
+                    placeholder="增/删Tag(中/英)..."
+                    className="w-32 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs"
                   />
-                  <button onClick={batchAddTag} className="rounded bg-indigo-600 px-2 py-1 text-white hover:bg-indigo-500">
-                    <Tag className="h-3.5 w-3.5" />
+                  <button
+                    onClick={batchAddTag}
+                    title="为所选图片批量添加该 Tag"
+                    className="flex items-center gap-0.5 rounded bg-indigo-600 px-2 py-1 text-[11px] text-white hover:bg-indigo-500"
+                  >
+                    <Plus className="h-3 w-3" /> 加
+                  </button>
+                  <button
+                    onClick={() => batchRemoveTag()}
+                    title="从所选图片中批量移除该错误 Tag（支持中文名或英文名）"
+                    className="flex items-center gap-0.5 rounded bg-rose-600/80 px-2 py-1 text-[11px] text-white hover:bg-rose-500"
+                  >
+                    <X className="h-3 w-3" /> 删
                   </button>
                 </div>
               </>
@@ -1590,6 +1663,36 @@ export const GalleryPage: React.FC<Props> = ({
                             >
                               详情
                             </button>
+
+                            {/* Hover 1-Click NSFW Quick-Label Bar (zero-select instant correction) */}
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="absolute inset-x-1 bottom-1 flex items-center justify-center gap-1 rounded-md bg-black/75 p-0.5 opacity-0 backdrop-blur-sm transition group-hover:opacity-100"
+                            >
+                              {(
+                                [
+                                  ["general", "全", "bg-emerald-600 text-white", "hover:bg-emerald-600"],
+                                  ["sensitive", "微", "bg-amber-600 text-white", "hover:bg-amber-600"],
+                                  ["questionable", "R15", "bg-orange-600 text-white", "hover:bg-orange-600"],
+                                  ["explicit", "R18", "bg-rose-600 text-white", "hover:bg-rose-600"],
+                                ] as const
+                              ).map(([rk, shortLbl, activeCls, hoverCls]) => {
+                                const isCur = img.nsfw_rating === rk && !!img.nsfw_manual;
+                                return (
+                                  <button
+                                    key={rk}
+                                    type="button"
+                                    title={`一键将该图 NSFW 尺度标为「${NSFW_RATING_LABELS[rk]?.label || rk}」并加入训练集`}
+                                    onClick={() => batchManualNsfw(rk, [img.id])}
+                                    className={`flex-1 rounded py-0.5 text-[9px] font-medium transition ${
+                                      isCur ? activeCls : `bg-zinc-800/90 text-zinc-200 hover:text-white ${hoverCls}`
+                                    }`}
+                                  >
+                                    {shortLbl}
+                                  </button>
+                                );
+                              })}
+                            </div>
                           </div>
 
                           {/* Card Footer Metrics */}
@@ -1626,7 +1729,7 @@ export const GalleryPage: React.FC<Props> = ({
 
         {/* Pagination Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 bg-zinc-900/70 px-4 py-2 text-xs text-zinc-400">
-          <span>快捷键: 单击多选 · Shift 区间选 · 双击看详情 · K 保留 · D 待删 · Ctrl+A 全选</span>
+          <span>快捷键: 单击多选 · Shift 区间选 · 双击看详情 · K 保留 · D 待删 · 1~4 标尺度 · Ctrl+A 全选</span>
           <div className="flex items-center gap-2">
             <label className="flex items-center gap-1.5 text-zinc-400">
               <span>每页</span>
@@ -1698,6 +1801,9 @@ export const GalleryPage: React.FC<Props> = ({
         onCategoryChanged={(id, cat) =>
           setItems((prev) => prev.map((it) => (it.id === id ? { ...it, primary_category: cat, category_manual: true } : it)))
         }
+        onTagsChanged={() => {
+          if (includeTags.length > 0 || excludeTags.length > 0) fetchImages();
+        }}
         onFeatureProjectsChanged={loadSampleProjects}
       />
 

@@ -40,6 +40,7 @@ interface Props {
   onStatusChanged?: (id: number, status: string) => void;
   onNsfwChanged?: (id: number, rating: string) => void;
   onCategoryChanged?: (id: number, category: string) => void;
+  onTagsChanged?: (id: number) => void;
   onFeatureProjectsChanged?: () => void;
 }
 
@@ -52,6 +53,7 @@ export const LightboxModal: React.FC<Props> = ({
   onStatusChanged,
   onNsfwChanged,
   onCategoryChanged,
+  onTagsChanged,
   onFeatureProjectsChanged,
 }) => {
   const [detail, setDetail] = useState<ImageItem | null>(null);
@@ -163,7 +165,20 @@ export const LightboxModal: React.FC<Props> = ({
       body: JSON.stringify({ image_ids: [detail.id], tag_name: newTag.trim(), zh_name: newTag.trim(), action: "add" }),
     });
     setNewTag("");
+    onTagsChanged?.(detail.id);
     load(detail.id);
+  };
+
+  const removeTag = async (tagName: string) => {
+    if (!detail) return;
+    await apiFetch("/api/images/batch-tag", {
+      method: "POST",
+      body: JSON.stringify({ image_ids: [detail.id], tag_name: tagName, action: "remove" }),
+    });
+    setDetail((prev) =>
+      prev ? { ...prev, tags: (prev.tags || []).filter((t) => t.name !== tagName) } : prev
+    );
+    onTagsChanged?.(detail.id);
   };
 
   const setManualNsfw = async (rating: "general" | "sensitive" | "questionable" | "explicit") => {
@@ -261,7 +276,7 @@ export const LightboxModal: React.FC<Props> = ({
   const statusInfo = STATUS_LABELS[detail?.user_status || "unreviewed"] || STATUS_LABELS.unreviewed;
 
   return (
-    <div className="fixed inset-0 z-50 flex bg-black/90 backdrop-blur-md">
+    <div className="fixed inset-0 z-[60] flex bg-black/90 backdrop-blur-md">
       {/* Image Canvas */}
       <div className="relative flex flex-1 items-center justify-center overflow-hidden p-6">
         <button
@@ -676,25 +691,41 @@ export const LightboxModal: React.FC<Props> = ({
 
           {/* All Multi-Dimensional Tags */}
           <div className="mt-4">
-            <div className="mb-2 text-xs font-semibold text-zinc-300">文字标签 ({detail.tags?.length || 0})</div>
+            <div className="mb-2 flex items-center justify-between text-xs">
+              <span className="font-semibold text-zinc-300">文字标签 ({detail.tags?.length || 0})</span>
+              <span className="text-[10px] text-zinc-500">点标签右侧 × 可删除错标</span>
+            </div>
             <div className="flex flex-wrap gap-1.5">
-              {(detail.tags || []).map((t) => (
-                <span
-                  key={t.name}
-                  title={`${t.name} (${t.source}, 置信度 ${((t.score || 1) * 100).toFixed(0)}%)`}
-                  className={`rounded-md border px-2 py-0.5 text-[11px] ${
-                    t.namespace === "rating" || t.namespace === "nsfw"
-                      ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
-                      : t.namespace === "char"
-                      ? "border-pink-500/40 bg-pink-500/15 text-pink-200"
-                      : t.namespace === "user"
-                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                      : "border-zinc-700 bg-zinc-900 text-zinc-300"
-                  }`}
-                >
-                  #{t.zh_name || t.name}
-                </span>
-              ))}
+              {(detail.tags || []).map((t) => {
+                const isCore = t.namespace === "rating" || t.namespace === "nsfw" || t.namespace === "cat";
+                return (
+                  <span
+                    key={t.name}
+                    title={`${t.name} (${t.source}, 置信度 ${((t.score || 1) * 100).toFixed(0)}%)`}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${
+                      t.namespace === "rating" || t.namespace === "nsfw"
+                        ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                        : t.namespace === "char"
+                        ? "border-pink-500/40 bg-pink-500/15 text-pink-200"
+                        : t.namespace === "user"
+                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                        : "border-zinc-700 bg-zinc-900 text-zinc-300"
+                    }`}
+                  >
+                    <span>#{t.zh_name || t.name}</span>
+                    {!isCore && (
+                      <button
+                        type="button"
+                        onClick={() => removeTag(t.name)}
+                        title={`移除错误标签 #${t.zh_name || t.name}`}
+                        className="-mr-0.5 rounded p-0.5 text-zinc-400 hover:bg-rose-500/30 hover:text-rose-200"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
             </div>
 
             <div className="mt-3 flex gap-1.5">

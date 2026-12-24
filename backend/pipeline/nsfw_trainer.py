@@ -12,7 +12,9 @@ Human-in-the-Loop Custom NSFW Classifier & Whole-Library Re-Scorer:
 from __future__ import annotations
 
 import json
+import random
 import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -65,75 +67,189 @@ def get_nsfw_trainer_status(db: Database, project_dir: Path) -> dict[str, Any]:
     }
 
 
+def _pick_diverse_from_pool(
+    rows: list[dict[str, Any]],
+    limit: int,
+    *,
+    shuffle: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Pick up to `limit` images from a priority-ordered pool while spreading picks across
+    different visual clusters (so 36 burst screenshots from 1 cluster don't clog the batch).
+    When `shuffle=True`, adds controlled randomness so every refresh yields fresh variety.
+    """
+    if len(rows) <= limit:
+        out = list(rows)
+        if shuffle and len(out) > 1:
+            random.shuffle(out)
+        return out
+
+    buckets: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    singleton_key = -10
+    for r in rows:
+        cid = int(r.get("cluster_id") if r.get("cluster_id") is not None else -1)
+        if cid >= 0:
+            buckets[cid].append(r)
+        else:
+            buckets[singleton_key].append(r)
+            singleton_key -= 1
+
+    bucket_list = list(buckets.values())
+    if shuffle:
+        for b in bucket_list:
+            random.shuffle(b)
+        # Keep mild priority bias by shuffling within rank windows rather than purely uniform
+        half = max(limit, len(bucket_list) // 2)
+        top_b = bucket_list[:half]
+        rest_b = bucket_list[half:]
+        random.shuffle(top_b)
+        random.shuffle(rest_b)
+        bucket_list = top_b + rest_b
+
+    picked: list[dict[str, Any]] = []
+    pos = 0
+    while len(picked) < limit:
+        added = False
+        for b in bucket_list:
+            if pos < len(b):
+                picked.append(b[pos])
+                added = True
+                if len(picked) >= limit:
+                    break
+        if not added:
+            break
+        pos += 1
+    return picked
+
+
 def get_calibration_samples(
     db: Database,
     *,
     mode: str = "uncertain",  # uncertain | high_risk | low_risk | manual
     limit: int = 36,
-) -> list[dict[str, Any]]:
-    """Fetch prioritized images for fast manual NSFW labeling / error correction."""
+    exclude_ids: list[int] | None = None,
+    offset: int = 0,
+    shuffle: bool = False,
+) -> dict[str, Any]:
+    """
+    Fetch prioritized, cluster-diverse images for fast manual NSFW labeling / error correction.
+    Supports `exclude_ids` + `shuffle` so clicking "换一批 / 刷新" always surfaces brand-new unseen images,
+    and automatically wraps around when the queue has been fully traversed.
+    """
     lim = max(4, min(120, int(limit)))
+    off = max(0, int(offset))
+    excl = sorted({int(x) for x in (exclude_ids or []) if int(x) > 0})[:4000]
+    wrapped = False
+
     with db.read() as conn:
         if mode == "manual":
+            total_in_queue = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM nsfw_manual_labels m
+                    JOIN images i ON i.id = m.image_id
+                    WHERE i.corrupted = 0
+                    """
+                ).fetchone()[0]
+            )
+            if total_in_queue > 0 and off >= total_in_queue:
+                off = 0
+                wrapped = True
             rows = conn.execute(
                 """
-                SELECT i.id, i.filename, i.width, i.height, i.file_size, i.primary_category,
-                       i.nsfw_rating, i.nsfw_score, i.nsfw_medium, i.user_status,
+                SELECT i.id, i.filename, i.width, i.height, i.file_size, i.mtime, i.primary_category,
+                       i.nsfw_rating, i.nsfw_score, i.nsfw_medium, i.user_status, i.cluster_id,
                        1 AS nsfw_manual, m.updated_at AS labeled_at
                 FROM nsfw_manual_labels m
                 JOIN images i ON i.id = m.image_id
                 WHERE i.corrupted = 0
-                ORDER BY m.updated_at DESC
-                LIMIT ?
+                ORDER BY m.updated_at DESC, i.id DESC
+                LIMIT ? OFFSET ?
                 """,
-                (lim,),
+                (lim, off),
             ).fetchall()
-        elif mode == "high_risk":
-            rows = conn.execute(
-                """
-                SELECT i.id, i.filename, i.width, i.height, i.file_size, i.primary_category,
-                       i.nsfw_rating, i.nsfw_score, i.nsfw_medium, i.user_status,
-                       0 AS nsfw_manual
-                FROM images i
-                WHERE i.corrupted = 0 AND i.embedding_idx >= 0
-                  AND i.nsfw_rating IN ('questionable', 'explicit')
-                  AND NOT EXISTS (SELECT 1 FROM nsfw_manual_labels m WHERE m.image_id = i.id)
-                ORDER BY i.nsfw_score DESC, i.id DESC
-                LIMIT ?
-                """,
-                (lim,),
-            ).fetchall()
+            return {
+                "items": [dict(r) for r in rows],
+                "total_in_queue": total_in_queue,
+                "wrapped": wrapped,
+                "offset": off,
+            }
+
+        if mode == "high_risk":
+            base_where = (
+                "i.corrupted = 0 AND i.embedding_idx >= 0 "
+                "AND i.nsfw_rating IN ('questionable', 'explicit') "
+                "AND NOT EXISTS (SELECT 1 FROM nsfw_manual_labels m WHERE m.image_id = i.id)"
+            )
+            order_sql = "i.nsfw_score DESC, i.id DESC"
         elif mode == "low_risk":
-            rows = conn.execute(
-                """
-                SELECT i.id, i.filename, i.width, i.height, i.file_size, i.primary_category,
-                       i.nsfw_rating, i.nsfw_score, i.nsfw_medium, i.user_status,
-                       0 AS nsfw_manual
-                FROM images i
-                WHERE i.corrupted = 0 AND i.embedding_idx >= 0
-                  AND i.nsfw_rating IN ('general', 'sensitive')
-                  AND NOT EXISTS (SELECT 1 FROM nsfw_manual_labels m WHERE m.image_id = i.id)
-                ORDER BY i.nsfw_score DESC, i.id DESC
-                LIMIT ?
-                """,
-                (lim,),
-            ).fetchall()
+            base_where = (
+                "i.corrupted = 0 AND i.embedding_idx >= 0 "
+                "AND i.nsfw_rating IN ('general', 'sensitive') "
+                "AND NOT EXISTS (SELECT 1 FROM nsfw_manual_labels m WHERE m.image_id = i.id)"
+            )
+            order_sql = "i.nsfw_score DESC, i.id DESC"
         else:
             # Active learning boundary samples: closest to 0.50 uncertainty
-            rows = conn.execute(
-                """
-                SELECT i.id, i.filename, i.width, i.height, i.file_size, i.primary_category,
-                       i.nsfw_rating, i.nsfw_score, i.nsfw_medium, i.user_status,
+            base_where = (
+                "i.corrupted = 0 AND i.embedding_idx >= 0 "
+                "AND NOT EXISTS (SELECT 1 FROM nsfw_manual_labels m WHERE m.image_id = i.id)"
+            )
+            order_sql = "ABS(i.nsfw_score - 0.50) ASC, i.id DESC"
+
+        total_in_queue = int(
+            conn.execute(f"SELECT COUNT(*) FROM images i WHERE {base_where}").fetchone()[0]
+        )
+        if total_in_queue == 0:
+            return {"items": [], "total_in_queue": 0, "wrapped": False, "offset": 0}
+
+        pool_limit = max(lim * 8, 280)
+
+        def _fetch_pool(use_excl: list[int], use_random_fallback: bool = False) -> list[dict[str, Any]]:
+            # Avoid SQLite max variable limit by chunking exclusion if huge (cap 900 in SQL + Python filter if >900)
+            sql_excl = use_excl[:900]
+            extra_excl = set(use_excl[900:]) if len(use_excl) > 900 else set()
+            w = base_where
+            params: list[Any] = []
+            if sql_excl:
+                ph = ",".join("?" * len(sql_excl))
+                w += f" AND i.id NOT IN ({ph})"
+                params.extend(sql_excl)
+            ord_clause = "RANDOM()" if use_random_fallback else order_sql
+            fetch_lim = pool_limit + len(extra_excl)
+            params.append(fetch_lim)
+            fetched = conn.execute(
+                f"""
+                SELECT i.id, i.filename, i.width, i.height, i.file_size, i.mtime, i.primary_category,
+                       i.nsfw_rating, i.nsfw_score, i.nsfw_medium, i.user_status, i.cluster_id,
                        0 AS nsfw_manual
                 FROM images i
-                WHERE i.corrupted = 0 AND i.embedding_idx >= 0
-                  AND NOT EXISTS (SELECT 1 FROM nsfw_manual_labels m WHERE m.image_id = i.id)
-                ORDER BY ABS(i.nsfw_score - 0.50) ASC, i.id DESC
+                WHERE {w}
+                ORDER BY {ord_clause}
                 LIMIT ?
                 """,
-                (lim,),
+                params,
             ).fetchall()
-    return [dict(r) for r in rows]
+            out = [dict(r) for r in fetched]
+            if extra_excl:
+                out = [r for r in out if int(r["id"]) not in extra_excl]
+            return out[:pool_limit]
+
+        pool = _fetch_pool(excl, use_random_fallback=False)
+        if not pool and excl:
+            # All items in the queue have been seen in this session -> wrap cleanly into a fresh randomized round
+            wrapped = True
+            pool = _fetch_pool([], use_random_fallback=True)
+            items = _pick_diverse_from_pool(pool, lim, shuffle=True)
+        else:
+            items = _pick_diverse_from_pool(pool, lim, shuffle=shuffle)
+
+        return {
+            "items": items,
+            "total_in_queue": total_in_queue,
+            "wrapped": wrapped,
+            "offset": 0,
+        }
 
 
 def _predict_probs_numpy(

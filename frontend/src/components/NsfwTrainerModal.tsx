@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Brain,
   CheckCircle2,
   Eye,
   EyeOff,
+  Maximize2,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -11,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch, thumbUrl } from "../api";
+import { LightboxModal } from "./LightboxModal";
 import { CATEGORY_LABELS, isNsfwRating, NSFW_RATING_LABELS } from "../types";
 
 interface Props {
@@ -40,13 +42,19 @@ export const NsfwTrainerModal: React.FC<Props> = ({
   privacyMode,
   onClose,
   onTrained,
-  onOpenImage,
 }) => {
   const [status, setStatus] = useState<any>(null);
   const [queueMode, setQueueMode] = useState<SampleQueueMode>("high_risk");
   const [samples, setSamples] = useState<any[]>([]);
+  const [totalInQueue, setTotalInQueue] = useState<number>(0);
+  const [batchNum, setBatchNum] = useState<number>(1);
+  const [queueHint, setQueueHint] = useState<string>("");
   const [loadingSamples, setLoadingSamples] = useState(false);
   const [localUnblur, setLocalUnblur] = useState(!privacyMode);
+  const [previewIdx, setPreviewIdx] = useState<number | null>(null);
+  const [previewOverrideId, setPreviewOverrideId] = useState<number | null>(null);
+  const seenIdsRef = useRef<number[]>([]);
+  const manualOffsetRef = useRef<number>(0);
 
   // Training hyperparameters
   const [regC, setRegC] = useState<number>(0.5);
@@ -80,21 +88,61 @@ export const NsfwTrainerModal: React.FC<Props> = ({
     }
   }, []);
 
-  const loadSamples = useCallback(async (mode: SampleQueueMode) => {
+  const loadSamples = useCallback(async (mode: SampleQueueMode, nextBatch = false) => {
     setLoadingSamples(true);
+    setQueueHint("");
+    if (!nextBatch) {
+      seenIdsRef.current = [];
+      manualOffsetRef.current = 0;
+      setBatchNum(1);
+    }
     try {
-      const res = await apiFetch(`/api/nsfw/trainer/samples?mode=${encodeURIComponent(mode)}&limit=36`);
-      setSamples(res.items || []);
+      const nextOffset = mode === "manual" && nextBatch ? manualOffsetRef.current + 36 : 0;
+      const res = await apiFetch("/api/nsfw/trainer/samples", {
+        method: "POST",
+        body: JSON.stringify({
+          mode,
+          limit: 36,
+          offset: nextOffset,
+          shuffle: nextBatch,
+          exclude_ids: mode !== "manual" && nextBatch ? seenIdsRef.current : [],
+        }),
+      });
+      const list = res.items || [];
+      setSamples(list);
+      setTotalInQueue(Number(res.total_in_queue ?? list.length));
+      setPreviewIdx(null);
+      setPreviewOverrideId(null);
+
+      const gotIds = list.map((it: any) => Number(it.id)).filter((n: number) => n > 0);
+      if (mode === "manual") {
+        manualOffsetRef.current = Number(res.offset ?? 0);
+      } else if (res.wrapped) {
+        seenIdsRef.current = gotIds;
+      } else {
+        seenIdsRef.current = Array.from(new Set([...seenIdsRef.current, ...gotIds])).slice(-4000);
+      }
+
+      if (res.wrapped) {
+        setBatchNum(1);
+        setQueueHint("本队列已全部浏览一遍，已自动开启新一轮随机抽样");
+      } else if (nextBatch) {
+        setBatchNum((b) => b + 1);
+      }
     } finally {
       setLoadingSamples(false);
     }
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setPreviewIdx(null);
+      setPreviewOverrideId(null);
+      return;
+    }
     setTrainError("");
     loadStatus();
-    loadSamples(queueMode);
+    loadSamples(queueMode, false);
   }, [open, queueMode, loadStatus, loadSamples]);
 
   if (!open) return null;
@@ -147,7 +195,7 @@ export const NsfwTrainerModal: React.FC<Props> = ({
     if (!window.confirm("确定清空所有人工 NSFW 训练标注吗？（不会删除图片，但下次训练需重新标注）")) return;
     await apiFetch("/api/nsfw/manual-labels", { method: "DELETE" });
     loadStatus();
-    loadSamples(queueMode);
+    loadSamples(queueMode, false);
   };
 
   const runTrainAndRescore = async () => {
@@ -170,7 +218,7 @@ export const NsfwTrainerModal: React.FC<Props> = ({
       });
       setTrainResult(res);
       await loadStatus();
-      await loadSamples(queueMode);
+      await loadSamples(queueMode, false);
       onTrained?.();
     } catch (e: any) {
       setTrainError(e.message);
@@ -184,6 +232,7 @@ export const NsfwTrainerModal: React.FC<Props> = ({
   const canTrain = !!status?.can_train;
 
   return (
+    <>
     <div
       className="fixed inset-0 z-40 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
       onClick={onClose}
@@ -416,13 +465,23 @@ export const NsfwTrainerModal: React.FC<Props> = ({
             ))}
           </div>
 
-          <button
-            type="button"
-            onClick={() => loadSamples(queueMode)}
-            className="flex items-center gap-1 rounded bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
-          >
-            <RefreshCw className={`h-3 w-3 ${loadingSamples ? "animate-spin" : ""}`} /> 换一批 / 刷新
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {totalInQueue > 0 && (
+              <span className="text-[11px] text-zinc-400">
+                本队列 <b className="text-zinc-200">{totalInQueue.toLocaleString()}</b> 张 · 第 {batchNum} 批
+              </span>
+            )}
+            {queueHint && <span className="text-[11px] text-amber-300">{queueHint}</span>}
+            <button
+              type="button"
+              disabled={loadingSamples}
+              onClick={() => loadSamples(queueMode, true)}
+              className="flex items-center gap-1 rounded bg-indigo-600/80 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+              title="自动排除当前已看过的图片，换出全新一批不同簇的图片"
+            >
+              <RefreshCw className={`h-3 w-3 ${loadingSamples ? "animate-spin" : ""}`} /> 换一批新图
+            </button>
+          </div>
         </div>
 
         {/* Sample Cards */}
@@ -433,9 +492,13 @@ export const NsfwTrainerModal: React.FC<Props> = ({
             <div className="py-12 text-center text-xs text-zinc-500">当前队列暂无图片，可切换上方标签或先在图库中标注</div>
           ) : (
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
-              {samples.map((it) => {
+              {samples.map((it, idx) => {
                 const blur = !localUnblur && isNsfwRating(it.nsfw_rating);
                 const rMeta = NSFW_RATING_LABELS[it.nsfw_rating] || NSFW_RATING_LABELS.general;
+                const openDetail = () => {
+                  setPreviewOverrideId(null);
+                  setPreviewIdx(idx);
+                };
                 return (
                   <div
                     key={it.id}
@@ -444,28 +507,41 @@ export const NsfwTrainerModal: React.FC<Props> = ({
                     }`}
                   >
                     <div
-                      onClick={() => onOpenImage?.(it.id)}
-                      className="relative h-36 cursor-pointer bg-zinc-950"
-                      title="点击放大查看详情"
+                      onClick={openDetail}
+                      className="group relative h-36 cursor-pointer bg-zinc-950"
+                      title="点击放大查看详情（支持 ← / → 翻图，1~4 键标注尺度）"
                     >
                       <img
                         src={thumbUrl(it.id)}
                         loading="lazy"
-                        className={`h-full w-full object-cover ${blur ? "blur-xl brightness-50" : ""}`}
+                        className={`h-full w-full object-cover transition duration-150 ${
+                          blur ? "blur-xl brightness-50" : "group-hover:scale-105"
+                        }`}
                       />
                       {blur && (
-                        <EyeOff className="absolute left-1/2 top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 text-rose-300" />
+                        <EyeOff className="pointer-events-none absolute left-1/2 top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 text-rose-300" />
                       )}
                       <span
-                        className={`absolute left-1.5 top-1.5 rounded border px-1.5 py-0.5 text-[9px] font-medium ${rMeta.color}`}
+                        className={`pointer-events-none absolute left-1.5 top-1.5 rounded border px-1.5 py-0.5 text-[9px] font-medium ${rMeta.color}`}
                       >
                         {rMeta.label}
                       </span>
-                      <span className="absolute right-1.5 top-1.5 rounded bg-black/75 px-1 py-0.5 font-mono text-[9px] text-zinc-300">
+                      <span className="pointer-events-none absolute right-1.5 top-1.5 rounded bg-black/75 px-1 py-0.5 font-mono text-[9px] text-zinc-300">
                         {(Number(it.nsfw_score || 0) * 100).toFixed(0)}%
                       </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openDetail();
+                        }}
+                        className="absolute bottom-1 right-1 flex items-center gap-0.5 rounded bg-black/75 px-1.5 py-0.5 text-[9px] text-zinc-200 hover:bg-indigo-600 hover:text-white"
+                        title="放大查看原图与详细信息"
+                      >
+                        <Maximize2 className="h-2.5 w-2.5" /> 详情
+                      </button>
                       {it.nsfw_manual ? (
-                        <span className="absolute bottom-1 left-1 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[9px] font-medium text-white">
+                        <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[9px] font-medium text-white">
                           ✓ 人工
                         </span>
                       ) : null}
@@ -514,5 +590,51 @@ export const NsfwTrainerModal: React.FC<Props> = ({
         </div>
       </div>
     </div>
+
+      {/* Built-in High-Z Lightbox so previewing works everywhere (PipelinePage / GalleryPage / even during training) */}
+      <LightboxModal
+        imageId={
+          previewOverrideId ?? (previewIdx !== null && samples[previewIdx] ? samples[previewIdx].id : null)
+        }
+        onClose={() => {
+          setPreviewIdx(null);
+          setPreviewOverrideId(null);
+        }}
+        onPrev={
+          previewOverrideId === null && previewIdx !== null && previewIdx > 0
+            ? () => setPreviewIdx(previewIdx - 1)
+            : undefined
+        }
+        onNext={
+          previewOverrideId === null && previewIdx !== null && previewIdx < samples.length - 1
+            ? () => setPreviewIdx(previewIdx + 1)
+            : undefined
+        }
+        onSelectImageId={(id) => {
+          const found = samples.findIndex((s) => s.id === id);
+          if (found >= 0) {
+            setPreviewOverrideId(null);
+            setPreviewIdx(found);
+          } else {
+            setPreviewOverrideId(id);
+          }
+        }}
+        onStatusChanged={(id, st) => {
+          setSamples((prev) => prev.map((it) => (it.id === id ? { ...it, user_status: st } : it)));
+          onTrained?.();
+        }}
+        onNsfwChanged={(id, rating) => {
+          setSamples((prev) =>
+            prev.map((it) => (it.id === id ? { ...it, nsfw_rating: rating, nsfw_manual: 1 } : it))
+          );
+          loadStatus();
+          onTrained?.();
+        }}
+        onCategoryChanged={(id, cat) => {
+          setSamples((prev) => prev.map((it) => (it.id === id ? { ...it, primary_category: cat } : it)));
+          onTrained?.();
+        }}
+      />
+    </>
   );
 };

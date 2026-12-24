@@ -579,6 +579,14 @@ class BatchCategoryFilterReq(BaseModel):
     ocr_query: str | None = None
 
 
+class NsfwSamplesReq(BaseModel):
+    mode: str = "uncertain"
+    limit: int = Field(default=36, ge=4, le=120)
+    offset: int = Field(default=0, ge=0)
+    shuffle: bool = False
+    exclude_ids: list[int] = Field(default_factory=list)
+
+
 class NsfwTrainReq(BaseModel):
     reg_c: float = 0.5
     sens_threshold: float = 0.45
@@ -970,26 +978,53 @@ def api_batch_status_filter(req: BatchFilterStatusReq) -> dict[str, Any]:
 @app.post("/api/images/batch-tag")
 def api_batch_tag(req: BatchTagReq) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
-    tname = req.tag_name.strip()
-    if not tname:
+    raw = req.tag_name.strip().lstrip("#").strip()
+    if not raw:
         raise HTTPException(status_code=400, detail="标签名不能为空")
-    if ":" not in tname:
-        tname = f"user:{tname}"
+
+    if req.action == "remove":
+        # Match by exact name, user:<raw>, or zh_name (never create phantom tags on remove!)
+        candidates = [raw]
+        if ":" not in raw:
+            candidates.append(f"user:{raw}")
+        with db.write() as conn:
+            ph_c = ",".join("?" * len(candidates))
+            trows = conn.execute(
+                f"SELECT id, name, zh_name FROM tags WHERE name IN ({ph_c}) OR zh_name = ?",
+                [*candidates, raw],
+            ).fetchall()
+            if not trows:
+                return {
+                    "ok": True,
+                    "action": "remove",
+                    "count": len(req.image_ids),
+                    "removed_links": 0,
+                    "matched_tags": [],
+                }
+            tids = [int(r["id"]) for r in trows]
+            matched_names = [str(r["zh_name"] or r["name"]) for r in trows]
+            tph = ",".join("?" * len(tids))
+            removed_links = 0
+            for i in range(0, len(req.image_ids), 500):
+                chunk = [int(x) for x in req.image_ids[i : i + 500]]
+                iph = ",".join("?" * len(chunk))
+                cur = conn.execute(
+                    f"DELETE FROM image_tags WHERE tag_id IN ({tph}) AND image_id IN ({iph})",
+                    [*tids, *chunk],
+                )
+                removed_links += cur.rowcount
+        return {
+            "ok": True,
+            "action": "remove",
+            "count": len(req.image_ids),
+            "removed_links": removed_links,
+            "matched_tags": matched_names,
+        }
+
+    tname = raw if ":" in raw else f"user:{raw}"
     zh = req.zh_name.strip() or tname.split(":", 1)[-1]
     tmap = db.ensure_tags([(tname, zh, "user")])
     tid = tmap[tname]
-
-    if req.action == "remove":
-        with db.write() as conn:
-            for i in range(0, len(req.image_ids), 500):
-                chunk = req.image_ids[i : i + 500]
-                ph = ",".join("?" * len(chunk))
-                conn.execute(
-                    f"DELETE FROM image_tags WHERE tag_id=? AND image_id IN ({ph})",
-                    [tid, *chunk],
-                )
-        return {"ok": True, "action": "remove", "count": len(req.image_ids)}
-
     db.upsert_image_tags([(iid, tid, 1.0, "user") for iid in req.image_ids])
     return {"ok": True, "action": "add", "count": len(req.image_ids), "tag_name": tname}
 
@@ -1032,9 +1067,30 @@ def api_nsfw_trainer_status() -> dict[str, Any]:
 def api_nsfw_trainer_samples(
     mode: str = Query(default="uncertain"),
     limit: int = Query(default=36, ge=4, le=120),
+    offset: int = Query(default=0, ge=0),
+    shuffle: bool = Query(default=False),
+    exclude_ids: str = Query(default=""),
 ) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
-    return {"mode": mode, "items": get_calibration_samples(db, mode=mode, limit=limit)}
+    excl = [int(x) for x in exclude_ids.split(",") if x.strip().isdigit()] if exclude_ids else []
+    res = get_calibration_samples(
+        db, mode=mode, limit=limit, exclude_ids=excl, offset=offset, shuffle=shuffle
+    )
+    return {"mode": mode, **res}
+
+
+@app.post("/api/nsfw/trainer/samples")
+def api_nsfw_trainer_samples_post(req: NsfwSamplesReq) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    res = get_calibration_samples(
+        db,
+        mode=req.mode,
+        limit=req.limit,
+        exclude_ids=req.exclude_ids,
+        offset=req.offset,
+        shuffle=req.shuffle,
+    )
+    return {"mode": req.mode, **res}
 
 
 @app.post("/api/nsfw/trainer/train")
