@@ -16,8 +16,8 @@ from PIL import Image, ImageOps
 
 from backend.pipeline.ntqq import detect_magic_ext, parse_ntqq_path_info
 
-# Guard against decompression bombs on malformed QQ images
-Image.MAX_IMAGE_PIXELS = 120_000_000
+# Allow ultra-high-resolution panoramas, long screenshots & 10K+ illustrations without DecompressionBombError
+Image.MAX_IMAGE_PIXELS = None
 
 
 @dataclass

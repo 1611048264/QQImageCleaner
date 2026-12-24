@@ -23,6 +23,23 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
+# Support ultra-high-resolution illustrations, panoramas & long screenshots (>120MP)
+Image.MAX_IMAGE_PIXELS = None
+
+_IMAGE_MIME_MAP: dict[str, str] = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".avif": "image/avif",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".heic": "image/heic",
+}
+_BROWSER_NATIVE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}
+
 from backend.api.jobs import JobManager
 from backend.config import (
     DATA_DIR,
@@ -49,6 +66,12 @@ from backend.pipeline.category_trainer import (
     get_category_calibration_samples,
     get_category_trainer_status,
     train_and_apply_category_classifier,
+)
+from backend.pipeline.compressor import (
+    CompressOptions,
+    preview_compress_sample,
+    run_compress_batch_pipeline,
+    undo_compress_batch,
 )
 from backend.pipeline.exporter import (
     export_kept_images,
@@ -628,6 +651,23 @@ class UndoReq(BaseModel):
     history_id: int | None = None
 
 
+class CompressReq(BaseModel):
+    backup_dir: str = ""
+    min_size_mb: float = Field(default=2.0, ge=0.05, le=200.0)
+    target_format: str = "webp"  # webp | jpeg | keep_format | webp_lossless
+    min_ssim: float = Field(default=0.985, ge=0.90, le=1.0)
+    min_psnr: float = Field(default=38.0, ge=25.0, le=60.0)
+    min_saving_ratio: float = Field(default=0.20, ge=0.05, le=0.90)
+    max_long_edge: int = Field(default=0, ge=0, le=16384)
+    protect_long_strips: bool = True
+    skip_ai_meta: bool = True
+    allow_lossless_fallback: bool = True
+    user_statuses: list[str] | None = None
+    categories: list[str] | None = None
+    min_dim: int = Field(default=0, ge=0, le=20000)
+    sample_limit: int = Field(default=20, ge=4, le=60)
+
+
 # =====================================================================
 # Auth & System Endpoints
 # =====================================================================
@@ -893,10 +933,10 @@ def get_image_thumb(image_id: int, lib: str = Query(default="")) -> Response:
 @app.get("/api/images/{image_id}/preview")
 def get_image_preview(
     image_id: int,
-    max_side: int = Query(default=1600, ge=256, le=3840),
+    max_side: int = Query(default=1600, ge=256, le=8192),
     lib: str = Query(default=""),
 ) -> Response:
-    """Bandwidth-friendly medium WebP preview for remote lightbox viewing."""
+    """Bandwidth-friendly WebP/JPEG preview for lightbox viewing (preserves readability of long screenshots)."""
     db, thumbs, _ = ctx.ensure_ready()
     detail = db.get_image_detail(image_id)
     if not detail:
@@ -911,7 +951,8 @@ def get_image_preview(
 
     # Serve animated GIFs directly so animation plays in lightbox
     if detail.get("is_animated") and detail.get("file_size", 0) <= 8 * 1024 * 1024:
-        mt = mimetypes.guess_type("x" + (detail.get("real_ext") or ".gif"))[0] or "image/gif"
+        ext_a = (detail.get("real_ext") or ".gif").lower()
+        mt = _IMAGE_MIME_MAP.get(ext_a) or mimetypes.guess_type("x" + ext_a)[0] or "image/gif"
         return Response(content=src.read_bytes(), media_type=mt, headers={"Cache-Control": "no-store"})
 
     try:
@@ -919,19 +960,47 @@ def get_image_preview(
         with Image.open(io.BytesIO(raw)) as im:
             im.seek(0)
             rgb = ImageOps.exif_transpose(im).convert("RGB")
-            if max(rgb.size) > max_side:
+            w, h = rgb.size
+            # For ultra-long vertical/horizontal strips (e.g. 1080x18000 phone chat screenshots),
+            # constrain the short side instead of crushing it into an unreadable 90px sliver!
+            ar = w / max(1, h)
+            if ar < 0.35 or ar > 2.85:
+                short_cap = min(max_side, 1400)
+                long_cap = 12000  # safely inside Chromium 16384px texture & WebP 16383px limits
+                short_side = min(w, h)
+                long_side = max(w, h)
+                scale = min(1.0, short_cap / max(1, short_side), long_cap / max(1, long_side))
+                if scale < 0.999:
+                    rgb = rgb.resize(
+                        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                        Image.Resampling.LANCZOS,
+                    )
+            elif max(w, h) > max_side:
                 rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+
             buf = io.BytesIO()
-            rgb.save(buf, format="WEBP", quality=86, method=4)
+            media_type = "image/webp"
+            # WebP hard limit is 16383px per side; fall back to JPEG if huge or WebP encode fails
+            if max(rgb.size) <= 16000:
+                try:
+                    rgb.save(buf, format="WEBP", quality=86, method=4)
+                except Exception:
+                    buf = io.BytesIO()
+                    rgb.save(buf, format="JPEG", quality=90, optimize=False)
+                    media_type = "image/jpeg"
+            else:
+                rgb.save(buf, format="JPEG", quality=90, optimize=False)
+                media_type = "image/jpeg"
+
             cur_uid = ctx.library_uid
             headers = (
-                {"Cache-Control": "private, max-age=3600", "ETag": f'"{cur_uid}-p-{image_id}"'}
+                {"Cache-Control": "private, max-age=3600", "ETag": f'"{cur_uid}-p-{image_id}-{max_side}"'}
                 if (lib and lib == cur_uid)
                 else {"Cache-Control": "no-store, no-cache, must-revalidate"}
             )
             return Response(
                 content=buf.getvalue(),
-                media_type="image/webp",
+                media_type=media_type,
                 headers=headers,
             )
     except Exception:
@@ -942,7 +1011,17 @@ def get_image_preview(
 
 
 @app.get("/api/images/{image_id}/original")
-def get_image_original(image_id: int) -> Response:
+def get_image_original(
+    image_id: int,
+    download: bool = Query(default=False),
+    compat: bool = Query(default=False),
+    lib: str = Query(default=""),
+) -> Response:
+    """
+    Serve the original image inline (for Lightbox 1:1 inspection & New Tab viewing),
+    or as attachment when `download=true`. Automatically transcodes non-browser formats
+    (.tif/.heic) or oversized >12K compat fallback requests into high-res browser-safe RGB JPEG.
+    """
     db, _, _ = ctx.ensure_ready()
     detail = db.get_image_detail(image_id)
     if not detail:
@@ -950,9 +1029,51 @@ def get_image_original(image_id: int) -> Response:
     src = Path(detail["path"])
     if not src.exists():
         raise HTTPException(status_code=404, detail="原图文件不存在")
-    ext = detail.get("real_ext") or src.suffix or ".jpg"
-    mt = mimetypes.guess_type("file" + ext)[0] or "application/octet-stream"
-    return FileResponse(src, media_type=mt, filename=src.stem + ext)
+    ext = (detail.get("real_ext") or src.suffix or ".jpg").lower()
+    if not ext.startswith("."):
+        ext = "." + ext
+    mt = _IMAGE_MIME_MAP.get(ext) or mimetypes.guess_type("file" + ext)[0] or "application/octet-stream"
+    out_name = src.stem + ext
+
+    if download:
+        return FileResponse(src, media_type=mt, filename=out_name, content_disposition_type="attachment")
+
+    # Non-browser native formats (TIFF/HEIC) or explicit high-res compat fallback (e.g. >16384px texture or CMYK)
+    if compat or ext not in _BROWSER_NATIVE_EXTS:
+        try:
+            raw = src.read_bytes()
+            with Image.open(io.BytesIO(raw)) as im:
+                im.seek(0)
+                rgb = ImageOps.exif_transpose(im).convert("RGB")
+                # Keep full high-res up to 12000px per side (safely inside Chromium's 16384px GPU texture cap)
+                max_compat_side = 12000
+                if max(rgb.size) > max_compat_side:
+                    rgb.thumbnail((max_compat_side, max_compat_side), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=93, subsampling=0)
+                cur_uid = ctx.library_uid
+                headers = (
+                    {"Cache-Control": "private, max-age=3600"}
+                    if (lib and lib == cur_uid)
+                    else {"Cache-Control": "no-store"}
+                )
+                return Response(content=buf.getvalue(), media_type="image/jpeg", headers=headers)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"高清兼容原图解码失败: {exc}") from exc
+
+    cur_uid = ctx.library_uid
+    headers = (
+        {"Cache-Control": "private, max-age=3600"}
+        if (lib and lib == cur_uid)
+        else {"Cache-Control": "no-store"}
+    )
+    return FileResponse(
+        src,
+        media_type=mt,
+        filename=out_name,
+        content_disposition_type="inline",
+        headers=headers,
+    )
 
 
 @app.post("/api/images/batch-status")
@@ -2053,9 +2174,83 @@ def api_quarantine(req: QuarantineReq) -> dict[str, Any]:
     return quarantine_trash_images(db, quarantine_dir=req.quarantine_dir, dry_run=req.dry_run)
 
 
+def _build_compress_options(req: CompressReq, cfg: Any) -> CompressOptions:
+    fmt = req.target_format if req.target_format in ("webp", "jpeg", "keep_format", "webp_lossless") else "webp"
+    valid_st = [s for s in (req.user_statuses or []) if s in ("unreviewed", "keep", "ignore", "trash")]
+    return CompressOptions(
+        min_size_bytes=max(10_240, int(round(req.min_size_mb * 1024 * 1024))),
+        target_format=fmt,
+        min_ssim=float(req.min_ssim),
+        min_psnr=float(req.min_psnr),
+        min_saving_ratio=float(req.min_saving_ratio),
+        max_long_edge=max(0, int(req.max_long_edge)),
+        protect_long_strips=bool(req.protect_long_strips),
+        skip_ai_meta=bool(req.skip_ai_meta),
+        allow_lossless_fallback=bool(req.allow_lossless_fallback),
+        user_statuses=valid_st or None,
+        categories=[c for c in (req.categories or []) if c] or None,
+        min_dim=max(0, int(req.min_dim)),
+        workers=max(2, min(10, int(getattr(cfg, "scan_workers", 6) or 6))),
+    )
+
+
+@app.post("/api/compress/preview")
+def api_compress_preview(req: CompressReq) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    cfg = load_config()
+    opts = _build_compress_options(req, cfg)
+    return preview_compress_sample(db, opts, sample_limit=req.sample_limit)
+
+
+@app.post("/api/compress/run")
+def api_compress_run(req: CompressReq) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    cfg = load_config()
+    bdir = (req.backup_dir or cfg.default_quarantine_dir or "").strip()
+    if not bdir:
+        raise HTTPException(status_code=400, detail="请先指定可撤销原图备份目录（可复用安全隔离区目录）")
+    update_config({"default_quarantine_dir": bdir})
+    opts = _build_compress_options(req, cfg)
+    try:
+        return ctx.jobs.start(
+            "compress",
+            lambda stop, pause, prog: run_compress_batch_pipeline(
+                db,
+                cfg,
+                opts,
+                backup_dir=bdir,
+                stop_event=stop,
+                pause_event=pause,
+                on_progress=prog,
+            ),
+            lane="cpu",
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.post("/api/export/undo")
 def api_undo_quarantine(req: UndoReq) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
+    is_compress = False
+    if req.history_id is not None:
+        with db.read() as conn:
+            row = conn.execute("SELECT mode FROM export_history WHERE id=?", (int(req.history_id),)).fetchone()
+            if row and row["mode"] == "compress":
+                is_compress = True
+    if not is_compress and req.manifest_path:
+        mp = Path(req.manifest_path)
+        if mp.parent.name.startswith("compress_batch_"):
+            is_compress = True
+        elif mp.exists():
+            try:
+                head_data = json.loads(mp.read_text(encoding="utf-8"))
+                if head_data.get("kind") == "compress":
+                    is_compress = True
+            except Exception:
+                pass
+    if is_compress:
+        return undo_compress_batch(db, req.manifest_path, history_id=req.history_id)
     return undo_quarantine_batch(db, req.manifest_path, history_id=req.history_id)
 
 

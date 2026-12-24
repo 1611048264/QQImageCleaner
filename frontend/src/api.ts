@@ -42,11 +42,16 @@ export function getActiveLibraryCacheKey(): string {
   return activeLibraryCacheKey;
 }
 
-function buildMediaUrl(path: string): string {
+function buildMediaUrl(path: string, extra?: Record<string, string>): string {
   const params = new URLSearchParams();
   if (activeLibraryCacheKey) params.set("lib", activeLibraryCacheKey);
   const t = getStoredToken();
   if (t) params.set("token", t);
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      if (v) params.set(k, v);
+    }
+  }
   const qs = params.toString();
   return qs ? `${path}?${qs}` : path;
 }
@@ -59,8 +64,11 @@ export function previewUrl(id: number): string {
   return buildMediaUrl(`/api/images/${id}/preview`);
 }
 
-export function originalUrl(id: number): string {
-  return buildMediaUrl(`/api/images/${id}/original`);
+export function originalUrl(id: number, opts?: { download?: boolean; compat?: boolean }): string {
+  const extra: Record<string, string> = {};
+  if (opts?.download) extra.download = "true";
+  if (opts?.compat) extra.compat = "true";
+  return buildMediaUrl(`/api/images/${id}/original`, extra);
 }
 
 export function sampleItemImgUrl(itemId: number): string {

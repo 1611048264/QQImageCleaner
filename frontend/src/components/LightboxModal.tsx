@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   X,
   ChevronLeft,
@@ -7,6 +7,10 @@ import {
   Trash2,
   RotateCcw,
   ExternalLink,
+  Download,
+  ZoomIn,
+  ZoomOut,
+  Maximize,
   Plus,
   Sparkles,
   Gauge,
@@ -59,6 +63,16 @@ export const LightboxModal: React.FC<Props> = ({
   const [detail, setDetail] = useState<ImageItem | null>(null);
   const [newTag, setNewTag] = useState("");
   const [showOriginal, setShowOriginal] = useState(false);
+  const [origCompat, setOrigCompat] = useState(false);
+  const [origLoaded, setOrigLoaded] = useState(false);
+  const [origNotice, setOrigNotice] = useState("");
+  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [viewMode, setViewMode] = useState<"fit" | "custom">("fit");
+  const [zoomScale, setZoomScale] = useState<number>(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [dragging, setDragging] = useState<boolean>(false);
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [featureProjects, setFeatureProjects] = useState<SampleProject[]>([]);
   const [activeFeatureProjId, setActiveFeatureProjId] = useState<number | "">("");
@@ -106,10 +120,115 @@ export const LightboxModal: React.FC<Props> = ({
   useEffect(() => {
     if (imageId != null) {
       setShowOriginal(false);
+      setOrigCompat(false);
+      setOrigLoaded(false);
+      setOrigNotice("");
+      setNaturalSize({ w: 0, h: 0 });
+      setViewMode("fit");
+      setZoomScale(1);
+      setPan({ x: 0, y: 0 });
       setFeatureStatusMsg("");
       load(imageId);
     }
   }, [imageId]);
+
+  const natW = naturalSize.w || detail?.width || 1000;
+  const natH = naturalSize.h || detail?.height || 1000;
+
+  const getFitScale = useCallback(() => {
+    const el = canvasRef.current;
+    const availW = Math.max(200, (el?.clientWidth || window.innerWidth - 460) - 48);
+    const availH = Math.max(200, (el?.clientHeight || window.innerHeight) - 104);
+    return Math.min(availW / Math.max(1, natW), availH / Math.max(1, natH), 1);
+  }, [natW, natH]);
+
+  const requestOriginal = useCallback(() => {
+    setShowOriginal((prev) => {
+      if (!prev) {
+        setOrigLoaded(false);
+        setOrigCompat(false);
+        setOrigNotice("");
+      }
+      return true;
+    });
+  }, []);
+
+  const resetToFit = useCallback(() => {
+    setViewMode("fit");
+    setPan({ x: 0, y: 0 });
+  }, []);
+
+  const zoomToActual = useCallback(() => {
+    const el = canvasRef.current;
+    const availH = Math.max(200, (el?.clientHeight || window.innerHeight) - 104);
+    requestOriginal();
+    setViewMode("custom");
+    setZoomScale(1.0);
+    if (natH > availH && natH > natW * 1.6) {
+      setPan({ x: 0, y: Math.max(0, natH / 2 - availH / 2 + 24) });
+    } else {
+      setPan({ x: 0, y: 0 });
+    }
+  }, [natW, natH, requestOriginal]);
+
+  const zoomFitWidthTop = useCallback(() => {
+    const el = canvasRef.current;
+    const availW = Math.max(200, (el?.clientWidth || window.innerWidth - 460) - 64);
+    const availH = Math.max(200, (el?.clientHeight || window.innerHeight) - 104);
+    const wScale = Math.min(2.5, availW / Math.max(1, natW));
+    const dispH = natH * wScale;
+    requestOriginal();
+    setViewMode("custom");
+    setZoomScale(wScale);
+    setPan({ x: 0, y: Math.max(0, dispH / 2 - availH / 2 + 24) });
+  }, [natW, natH, requestOriginal]);
+
+  const stepZoom = useCallback(
+    (factor: number) => {
+      const fitS = getFitScale();
+      const curS = viewMode === "fit" ? fitS : zoomScale;
+      const minS = Math.min(0.05, fitS * 0.4);
+      const nextS = Math.max(minS, Math.min(8.0, curS * factor));
+      const previewScale = Math.min(1.0, 1600 / Math.max(1, natW, natH));
+      if (nextS > previewScale * 1.05 && Math.max(natW, natH) > 1600) {
+        requestOriginal();
+      }
+      setViewMode("custom");
+      setZoomScale(nextS);
+    },
+    [getFitScale, viewMode, zoomScale, natW, natH, requestOriginal]
+  );
+
+  // Non-passive mouse-wheel zoom anchored around cursor
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el || imageId == null) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const cx = e.clientX - (rect.left + rect.width / 2);
+      const cy = e.clientY - (rect.top + rect.height / 2);
+      const fitS = getFitScale();
+      const curS = viewMode === "fit" ? fitS : zoomScale;
+      const curPan = viewMode === "fit" ? { x: 0, y: 0 } : pan;
+      const factor = e.deltaY < 0 ? 1.22 : 1 / 1.22;
+      const minS = Math.min(0.05, fitS * 0.4);
+      const nextS = Math.max(minS, Math.min(8.0, curS * factor));
+      const ratio = nextS / Math.max(1e-6, curS);
+      const previewScale = Math.min(1.0, 1600 / Math.max(1, natW, natH));
+      if (nextS > previewScale * 1.05 && Math.max(natW, natH) > 1600) {
+        requestOriginal();
+      }
+      setViewMode("custom");
+      setZoomScale(nextS);
+      setPan({
+        x: cx - (cx - curPan.x) * ratio,
+        y: cy - (cy - curPan.y) * ratio,
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [imageId, viewMode, zoomScale, pan, getFitScale, natW, natH, requestOriginal]);
 
   const setStatus = async (status: string, targetId?: number) => {
     if (!detail) return;
@@ -258,6 +377,15 @@ export const LightboxModal: React.FC<Props> = ({
       if (e.key === "Escape") onClose();
       else if (e.key === "ArrowLeft") onPrev?.();
       else if (e.key === "ArrowRight") onNext?.();
+      else if (e.key === "ArrowUp" && viewMode === "custom") {
+        e.preventDefault();
+        setPan((p) => ({ ...p, y: p.y + 180 }));
+      } else if (e.key === "ArrowDown" && viewMode === "custom") {
+        e.preventDefault();
+        setPan((p) => ({ ...p, y: p.y - 180 }));
+      } else if (e.key === "+" || e.key === "=") stepZoom(1.25);
+      else if (e.key === "-") stepZoom(1 / 1.25);
+      else if (e.key === "0") resetToFit();
       else if (e.key.toLowerCase() === "k") setStatus("keep");
       else if (e.key.toLowerCase() === "d") setStatus("trash");
       else if (e.key.toLowerCase() === "u") setStatus("unreviewed");
@@ -268,81 +396,289 @@ export const LightboxModal: React.FC<Props> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [imageId, detail, onClose, onPrev, onNext]);
+  }, [imageId, detail, viewMode, stepZoom, resetToFit, onClose, onPrev, onNext]);
 
   if (imageId == null) return null;
 
   const ratingInfo = NSFW_RATING_LABELS[detail?.nsfw_rating || "general"] || NSFW_RATING_LABELS.general;
   const statusInfo = STATUS_LABELS[detail?.user_status || "unreviewed"] || STATUS_LABELS.unreviewed;
+  const currentEffectiveScale = viewMode === "fit" ? getFitScale() : zoomScale;
+  const isTallImage = natH > natW * 1.5;
+  const origSrc = originalUrl(imageId, origCompat ? { compat: true } : undefined);
+
+  const handleCanvasMouseDown = (e: React.MouseEvent) => {
+    if (viewMode !== "custom" || e.button !== 0) return;
+    e.preventDefault();
+    setDragging(true);
+    dragRef.current = { startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y };
+  };
+
+  const handleCanvasMouseMove = (e: React.MouseEvent) => {
+    if (!dragRef.current) return;
+    setPan({
+      x: dragRef.current.origX + (e.clientX - dragRef.current.startX),
+      y: dragRef.current.origY + (e.clientY - dragRef.current.startY),
+    });
+  };
+
+  const handleCanvasMouseUp = () => {
+    if (dragRef.current) {
+      dragRef.current = null;
+      setDragging(false);
+    }
+  };
+
+  const handleOrigError = () => {
+    if (!origCompat) {
+      setOrigCompat(true);
+      setOrigLoaded(false);
+      setOrigNotice("浏览器无法直接解码该超大/特殊格式原图，已自动切换为 12K 高清兼容原图流（也可点「下载」本地查看）");
+    } else {
+      setOrigNotice("原图加载失败，当前保持预览图显示（可点「下载」查看本地原文件）");
+      setShowOriginal(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-[60] flex bg-black/90 backdrop-blur-md">
-      {/* Image Canvas */}
-      <div className="relative flex flex-1 items-center justify-center overflow-hidden p-6">
+      {/* Interactive Zoomable & Pannable Image Canvas */}
+      <div
+        ref={canvasRef}
+        onMouseDown={handleCanvasMouseDown}
+        onMouseMove={handleCanvasMouseMove}
+        onMouseUp={handleCanvasMouseUp}
+        onMouseLeave={handleCanvasMouseUp}
+        onDoubleClick={() => {
+          if (viewMode === "fit") {
+            if (isTallImage) zoomFitWidthTop();
+            else zoomToActual();
+          } else {
+            resetToFit();
+          }
+        }}
+        className={`relative flex flex-1 select-none items-center justify-center overflow-hidden p-6 ${
+          viewMode === "custom" ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
+        }`}
+      >
         <button
           onClick={onClose}
-          className="absolute left-4 top-4 z-10 rounded-full bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-700"
+          className="absolute left-4 top-4 z-20 rounded-full bg-zinc-900/85 p-2 text-zinc-200 hover:bg-zinc-700"
         >
           <X className="h-5 w-5" />
         </button>
 
+        {/* Top Loading / Mode Status Pill */}
+        <div className="pointer-events-none absolute left-1/2 top-4 z-20 flex -translate-x-1/2 flex-col items-center gap-1">
+          {showOriginal && !origLoaded && (
+            <div className="rounded-full border border-indigo-500/40 bg-zinc-950/90 px-3 py-1 text-[11px] text-indigo-200 shadow-lg">
+              正在加载无损原图 ({detail ? `${detail.width}×${detail.height} · ${formatBytes(detail.file_size)}` : "..."})...
+            </div>
+          )}
+          {origNotice && (
+            <div className="max-w-lg rounded-full border border-amber-500/40 bg-amber-950/90 px-3 py-1 text-center text-[11px] text-amber-200 shadow-lg">
+              {origNotice}
+            </div>
+          )}
+        </div>
+
         {onPrev && (
           <button
-            onClick={onPrev}
-            className="absolute left-4 top-1/2 -translate-y-1/2 rounded-full bg-zinc-900/80 p-3 text-zinc-200 hover:bg-zinc-700"
+            onClick={(e) => {
+              e.stopPropagation();
+              onPrev();
+            }}
+            className="absolute left-4 top-1/2 z-20 -translate-y-1/2 rounded-full bg-zinc-900/80 p-3 text-zinc-200 hover:bg-zinc-700"
           >
             <ChevronLeft className="h-6 w-6" />
           </button>
         )}
 
-        <img
-          src={showOriginal ? originalUrl(imageId) : previewUrl(imageId)}
-          alt={detail?.filename || ""}
-          className="max-h-full max-w-full rounded-lg object-contain shadow-2xl"
-        />
+        {/* Image Wrapper: Fit mode or Exact Scaled/Panned Custom mode */}
+        {viewMode === "fit" ? (
+          <div className="relative flex h-full w-full items-center justify-center">
+            {(!showOriginal || !origLoaded) && (
+              <img
+                src={previewUrl(imageId)}
+                alt={detail?.filename || ""}
+                draggable={false}
+                onLoad={(e) => {
+                  const im = e.currentTarget;
+                  if (!detail?.width && im.naturalWidth) {
+                    setNaturalSize({ w: im.naturalWidth, h: im.naturalHeight });
+                  }
+                }}
+                className="max-h-full max-w-full rounded-lg object-contain shadow-2xl"
+              />
+            )}
+            {showOriginal && (
+              <img
+                src={origSrc}
+                alt={detail?.filename || ""}
+                draggable={false}
+                onLoad={(e) => {
+                  const im = e.currentTarget;
+                  if (im.naturalWidth > 0) setNaturalSize({ w: im.naturalWidth, h: im.naturalHeight });
+                  setOrigLoaded(true);
+                }}
+                onError={handleOrigError}
+                className={`max-h-full max-w-full rounded-lg object-contain shadow-2xl ${
+                  origLoaded ? "" : "pointer-events-none absolute opacity-0"
+                }`}
+              />
+            )}
+          </div>
+        ) : (
+          <div
+            style={{
+              width: `${Math.max(1, Math.round(natW * zoomScale))}px`,
+              height: `${Math.max(1, Math.round(natH * zoomScale))}px`,
+              transform: `translate3d(${Math.round(pan.x)}px, ${Math.round(pan.y)}px, 0)`,
+              flexShrink: 0,
+            }}
+            className="relative"
+          >
+            {(!showOriginal || !origLoaded) && (
+              <img
+                src={previewUrl(imageId)}
+                alt={detail?.filename || ""}
+                draggable={false}
+                className="h-full w-full rounded object-contain shadow-2xl"
+              />
+            )}
+            {showOriginal && (
+              <img
+                src={origSrc}
+                alt={detail?.filename || ""}
+                draggable={false}
+                onLoad={(e) => {
+                  const im = e.currentTarget;
+                  if (im.naturalWidth > 0) setNaturalSize({ w: im.naturalWidth, h: im.naturalHeight });
+                  setOrigLoaded(true);
+                }}
+                onError={handleOrigError}
+                className={`absolute inset-0 h-full w-full rounded object-contain shadow-2xl ${
+                  origLoaded ? "opacity-100" : "opacity-0"
+                }`}
+              />
+            )}
+          </div>
+        )}
 
         {onNext && (
           <button
-            onClick={onNext}
-            className="absolute right-4 top-1/2 -translate-y-1/2 rounded-full bg-zinc-900/80 p-3 text-zinc-200 hover:bg-zinc-700"
+            onClick={(e) => {
+              e.stopPropagation();
+              onNext();
+            }}
+            className="absolute right-4 top-1/2 z-20 -translate-y-1/2 rounded-full bg-zinc-900/80 p-3 text-zinc-200 hover:bg-zinc-700"
           >
             <ChevronRight className="h-6 w-6" />
           </button>
         )}
 
-        <div className="absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900/90 px-4 py-2 text-xs shadow-xl">
+        {/* Bottom Action & High-Res Zoom Toolbar */}
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          className="absolute bottom-4 left-1/2 z-20 flex max-w-[95%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-zinc-800 bg-zinc-900/92 px-3 py-1.5 text-xs shadow-xl backdrop-blur-md"
+        >
           <button
             onClick={() => setStatus("keep")}
-            className="flex items-center gap-1 rounded-full bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-500"
+            className="flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-500"
           >
             <Check className="h-3.5 w-3.5" /> 保留 (K)
           </button>
           <button
             onClick={() => setStatus("trash")}
-            className="flex items-center gap-1 rounded-full bg-rose-600 px-3 py-1.5 font-medium text-white hover:bg-rose-500"
+            className="flex items-center gap-1 rounded-full bg-rose-600 px-2.5 py-1 font-medium text-white hover:bg-rose-500"
           >
             <Trash2 className="h-3.5 w-3.5" /> 待删 (D)
           </button>
           <button
             onClick={() => setStatus("unreviewed")}
-            className="flex items-center gap-1 rounded-full bg-zinc-700 px-3 py-1.5 text-zinc-200 hover:bg-zinc-600"
+            className="flex items-center gap-1 rounded-full bg-zinc-700 px-2.5 py-1 text-zinc-200 hover:bg-zinc-600"
           >
             <RotateCcw className="h-3.5 w-3.5" /> 重置 (U)
           </button>
-          <span className="mx-1 h-4 w-px bg-zinc-700" />
+
+          <span className="mx-0.5 h-4 w-px bg-zinc-700" />
+
+          {/* Zoom Controls */}
           <button
-            onClick={() => setShowOriginal((v) => !v)}
-            className="rounded-full bg-zinc-800 px-3 py-1.5 text-zinc-300 hover:bg-zinc-700"
+            onClick={() => stepZoom(1 / 1.25)}
+            title="缩小 (-)"
+            className="rounded-full bg-zinc-800 p-1.5 text-zinc-200 hover:bg-zinc-700"
           >
-            {showOriginal ? "切回省流预览" : "加载原始原图"}
+            <ZoomOut className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={zoomToActual}
+            title="切换 1:1 原始像素尺寸并加载无损原图（滚轮可自由缩放，拖拽平移）"
+            className={`rounded-full px-2 py-1 font-mono text-[11px] ${
+              viewMode === "custom" && Math.abs(zoomScale - 1) < 0.03
+                ? "bg-indigo-600 font-semibold text-white"
+                : "bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
+            }`}
+          >
+            {Math.round(currentEffectiveScale * 100)}% · 1:1
+          </button>
+          <button
+            onClick={() => stepZoom(1.25)}
+            title="放大 (+)"
+            className="rounded-full bg-zinc-800 p-1.5 text-zinc-200 hover:bg-zinc-700"
+          >
+            <ZoomIn className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={zoomFitWidthTop}
+            title="按窗口宽度铺满并从顶部开始查看（特别适合超长手机聊天截图）"
+            className="rounded-full bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700"
+          >
+            适宽{isTallImage ? "看长图" : ""}
+          </button>
+          <button
+            onClick={resetToFit}
+            title="恢复适应窗口 (0)"
+            className={`flex items-center gap-1 rounded-full px-2 py-1 ${
+              viewMode === "fit" ? "bg-zinc-700 text-white" : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+            }`}
+          >
+            <Maximize className="h-3 w-3" /> 适应
+          </button>
+
+          <span className="mx-0.5 h-4 w-px bg-zinc-700" />
+
+          <button
+            onClick={() => {
+              if (showOriginal) {
+                setShowOriginal(false);
+                setOrigLoaded(false);
+                setOrigNotice("");
+              } else {
+                requestOriginal();
+              }
+            }}
+            className={`rounded-full px-2.5 py-1 ${
+              showOriginal ? "bg-emerald-600/25 text-emerald-200 ring-1 ring-emerald-500/50" : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+            }`}
+          >
+            {showOriginal ? (origLoaded ? "✓ 无损原图" : "加载原图中...") : "加载原图"}
           </button>
           <a
             href={originalUrl(imageId)}
             target="_blank"
             rel="noreferrer"
-            className="flex items-center gap-1 rounded-full bg-zinc-800 px-3 py-1.5 text-zinc-300 hover:bg-zinc-700"
+            title="在新浏览器标签页直接内联查看原始图片"
+            className="flex items-center gap-1 rounded-full bg-zinc-800 px-2.5 py-1 text-zinc-300 hover:bg-zinc-700"
           >
-            <ExternalLink className="h-3.5 w-3.5" /> 新标签打开
+            <ExternalLink className="h-3.5 w-3.5" /> 新标签看原图
+          </a>
+          <a
+            href={originalUrl(imageId, { download: true })}
+            title="下载原始未压缩图片文件"
+            className="flex items-center gap-1 rounded-full bg-zinc-800 px-2 py-1 text-zinc-300 hover:bg-zinc-700"
+          >
+            <Download className="h-3.5 w-3.5" />
           </a>
         </div>
       </div>

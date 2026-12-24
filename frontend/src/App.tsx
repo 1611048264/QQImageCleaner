@@ -538,7 +538,7 @@ export const App: React.FC = () => {
         {tab === "pipeline" && (
           <PipelinePage key={`pip-${projectEpoch}`} job={job} privacyMode={privacyMode} onRefreshJob={pollJob} />
         )}
-        {tab === "export" && <ExportPage key={`exp-${projectEpoch}`} />}
+        {tab === "export" && <ExportPage key={`exp-${projectEpoch}`} job={job} onRefreshJob={pollJob} />}
           </>
         )}
       </main>

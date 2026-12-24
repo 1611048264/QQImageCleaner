@@ -1,0 +1,1182 @@
+"""
+Quality-Gated Batch Image Compressor with Full Metadata Preservation,
+Optional Resolution Capping (with Long-Strip Protection), and 100% Reversible Undo:
+  - Evaluates perceptual fidelity on every compressed candidate using multi-channel
+    whole-image SSIM, worst spatial-block SSIM (prevents blurred text/faces), and PSNR.
+  - Preserves EXIF, ICC color profile, XMP metadata, and exact file mtime/atime/ctime.
+  - Automatically skips animated images, Android Motion Photos (embedded MP4),
+    16-bit/HDR gain-map images, and optionally AI-prompt PNGs.
+  - Moves originals into a timestamped `compress_batch_*` backup folder with an
+    incremental `undo_manifest.json` so any batch (10 or 100,000 images) can be
+    cleanly restored in one click with zero residue.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import json
+import os
+import random
+import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import blake3
+import cv2
+import numpy as np
+from PIL import Image, ImageOps, PngImagePlugin
+
+from backend.config import AppConfig
+from backend.pipeline.exporter import _prune_empty_dirs, _unique_dest
+from backend.storage.database import Database
+
+Image.MAX_IMAGE_PIXELS = None
+
+ProgressCallback = Callable[[dict[str, Any]], None]
+
+_AI_META_KEYS = {"parameters", "prompt", "workflow", "Comment", "Software"}
+_HDR_MODES = {"I", "I;16", "I;16B", "I;16L", "I;16N", "F"}
+
+
+@dataclass
+class CompressOptions:
+    min_size_bytes: int = 2 * 1024 * 1024  # 2 MB default
+    target_format: str = "webp"  # webp | jpeg | keep_format | webp_lossless
+    min_ssim: float = 0.985  # max 1.5% perceptual loss
+    min_psnr: float = 38.0
+    min_saving_ratio: float = 0.20  # must save >= 20%
+    max_long_edge: int = 0  # 0 = keep original resolution
+    protect_long_strips: bool = True  # protect tall/wide screenshots when downscaling
+    skip_ai_meta: bool = True
+    allow_lossless_fallback: bool = True
+    user_statuses: list[str] | None = None  # None -> ['unreviewed', 'keep', 'ignore'] (all non-trash)
+    categories: list[str] | None = None
+    min_dim: int = 0  # optional minimum max(w, h) filter
+    workers: int = 6
+
+
+def _restore_file_timestamps(path: Path, st: os.stat_result) -> None:
+    """Restore exact atime/mtime (and Windows creation time) from original stat_result."""
+    try:
+        os.utime(path, (st.st_atime, st.st_mtime))
+    except OSError:
+        pass
+    if os.name == "nt":
+        try:
+            # Restore Windows NTFS CreationTime via Win32 SetFileTime
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            GENERIC_WRITE = 0x40000000
+            FILE_SHARE_READ = 0x00000001
+            FILE_SHARE_WRITE = 0x00000002
+            OPEN_EXISTING = 3
+            FILE_ATTRIBUTE_NORMAL = 0x80
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+            def _to_filetime(unix_sec: float) -> ctypes.c_uint64:
+                # Windows FILETIME: 100-ns intervals since 1601-01-01
+                return ctypes.c_uint64(int((unix_sec + 11644473600.0) * 10_000_000))
+
+            class _FILETIME(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+            def _split_ft(sec: float) -> _FILETIME:
+                v = _to_filetime(sec).value
+                return _FILETIME(v & 0xFFFFFFFF, (v >> 32) & 0xFFFFFFFF)
+
+            handle = kernel32.CreateFileW(
+                str(path),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            if handle != INVALID_HANDLE_VALUE:
+                try:
+                    c_ft = _split_ft(st.st_ctime)
+                    a_ft = _split_ft(st.st_atime)
+                    m_ft = _split_ft(st.st_mtime)
+                    kernel32.SetFileTime(handle, ctypes.byref(c_ft), ctypes.byref(a_ft), ctypes.byref(m_ft))
+                finally:
+                    kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
+def _has_embedded_motion_or_hdr(raw: bytes) -> str | None:
+    """Detect Android Motion Photos (embedded MP4) or HDR Gain Map metadata so they are never stripped."""
+    # Check for MP4 box signatures appended after JPEG/WebP payload or XMP MotionPhoto markers
+    if len(raw) > 4096:
+        head = raw[:65536]
+        if b"MotionPhoto" in head or b"MicroVideoOffset" in head or b"GCamera:MotionPhoto" in head:
+            return "motion_photo"
+        if b"hdrgm:Version" in head or b"GainMapMax" in head or b"urn:com:apple:photo:2020:aux:hdrgainmap" in head:
+            return "hdr_gainmap"
+        # Some Android OEMs append raw MP4 after JPEG EOI (ffd9) without standard XMP prefix
+        tail_probe = raw[max(0, len(raw) - 524288) :]
+        if b"ftypmp42" in tail_probe or b"ftypisom" in tail_probe or b"ftypmp41" in tail_probe:
+            # Verify it's not an AVIF/HEIC container starting at byte 4
+            if raw[4:8] != b"ftyp":
+                return "motion_photo"
+    return None
+
+
+def _has_real_alpha(im: Image.Image) -> bool:
+    if im.mode in ("RGBA", "LA", "PA"):
+        alpha = im.getchannel("A")
+        mn, _ = alpha.getextrema()
+        return int(mn) < 255
+    if im.mode == "P" and "transparency" in im.info:
+        rgba = im.convert("RGBA")
+        mn, _ = rgba.getchannel("A").getextrema()
+        return int(mn) < 255
+    return False
+
+
+def _has_ai_png_meta(im: Image.Image, db_has_ai_meta: int) -> bool:
+    if db_has_ai_meta:
+        return True
+    info = im.info or {}
+    for k in ("parameters", "prompt", "workflow"):
+        if k in info:
+            return True
+    sw = str(info.get("Software") or "").lower()
+    if any(x in sw for x in ("novelai", "comfyui", "automatic1111", "stable diffusion")):
+        return True
+    return False
+
+
+def _extract_metadata(im: Image.Image, *, transposed: bool) -> dict[str, bytes]:
+    """Extract raw EXIF, ICC profile, and XMP bytes for lossless metadata passthrough."""
+    meta: dict[str, bytes] = {}
+    raw_exif = im.info.get("exif")
+    if isinstance(raw_exif, (bytes, bytearray)) and len(raw_exif) > 0:
+        if transposed:
+            try:
+                ex = im.getexif()
+                if ex and 274 in ex and ex[274] != 1:
+                    ex[274] = 1
+                    meta["exif"] = ex.tobytes()
+                else:
+                    meta["exif"] = bytes(raw_exif)
+            except Exception:
+                meta["exif"] = bytes(raw_exif)
+        else:
+            meta["exif"] = bytes(raw_exif)
+
+    icc = im.info.get("icc_profile")
+    if isinstance(icc, (bytes, bytearray)) and len(icc) > 0:
+        meta["icc_profile"] = bytes(icc)
+
+    xmp = im.info.get("xmp") or im.info.get("XML:com.adobe.xmp")
+    if isinstance(xmp, str):
+        xmp = xmp.encode("utf-8", errors="ignore")
+    if isinstance(xmp, (bytes, bytearray)) and len(xmp) > 0:
+        meta["xmp"] = bytes(xmp)
+
+    return meta
+
+
+def _eval_perceptual_quality(ref_arr: np.ndarray, cand_arr: np.ndarray) -> tuple[float, float, float]:
+    """
+    Compute (mean_ssim, min_block_ssim, psnr_db) between reference and compressed-decoded RGB/RGBA arrays.
+    Uses ITU/FFmpeg-aligned YCbCr perceptual SSIM (0.75*Y + 0.125*Cr + 0.125*Cb, plus 0.20*Alpha when RGBA)
+    so lossy WebP 4:2:0 chroma subsampling is scored faithfully to human vision while still guarding chroma
+    bleed and sharp edges via RGB PSNR + 8x8 spatial worst-block SSIM.
+    """
+    if ref_arr.shape != cand_arr.shape:
+        cand_arr = cv2.resize(cand_arr, (ref_arr.shape[1], ref_arr.shape[0]), interpolation=cv2.INTER_AREA)
+
+    h, w = ref_arr.shape[:2]
+    # Keep per-image SSIM memory bounded on gigantic 8K-16K panoramas (> 16M pixels)
+    if h * w > 16_000_000:
+        scale = float(np.sqrt(16_000_000.0 / float(h * w)))
+        nw = max(64, int(w * scale))
+        nh = max(64, int(h * scale))
+        a_u8 = cv2.resize(ref_arr, (nw, nh), interpolation=cv2.INTER_AREA)
+        b_u8 = cv2.resize(cand_arr, (nw, nh), interpolation=cv2.INTER_AREA)
+    else:
+        a_u8 = ref_arr
+        b_u8 = cand_arr
+
+    a_rgb_f = a_u8.astype(np.float32)
+    b_rgb_f = b_u8.astype(np.float32)
+    diff = a_rgb_f - b_rgb_f
+    mse = float(np.mean(diff * diff))
+    psnr = 99.9 if mse < 1e-6 else float(min(99.9, 10.0 * np.log10((255.0 * 255.0) / mse)))
+
+    has_alpha = a_u8.ndim == 3 and a_u8.shape[2] == 4
+    if a_u8.ndim == 3 and a_u8.shape[2] >= 3:
+        a_ycrcb = cv2.cvtColor(a_u8[:, :, :3], cv2.COLOR_RGB2YCrCb).astype(np.float32)
+        b_ycrcb = cv2.cvtColor(b_u8[:, :, :3], cv2.COLOR_RGB2YCrCb).astype(np.float32)
+        if has_alpha:
+            a = np.concatenate([a_ycrcb, a_rgb_f[:, :, 3:4]], axis=2)
+            b = np.concatenate([b_ycrcb, b_rgb_f[:, :, 3:4]], axis=2)
+        else:
+            a = a_ycrcb
+            b = b_ycrcb
+    else:
+        a = a_rgb_f
+        b = b_rgb_f
+
+    c1 = (0.01 * 255.0) ** 2
+    c2 = (0.03 * 255.0) ** 2
+    ksize = (11, 11)
+    sigma = 1.5
+
+    mu1 = cv2.GaussianBlur(a, ksize, sigma)
+    mu2 = cv2.GaussianBlur(b, ksize, sigma)
+    mu1_sq = mu1 * mu1
+    mu2_sq = mu2 * mu2
+    mu1_mu2 = mu1 * mu2
+
+    sigma1_sq = np.maximum(0.0, cv2.GaussianBlur(a * a, ksize, sigma) - mu1_sq)
+    sigma2_sq = np.maximum(0.0, cv2.GaussianBlur(b * b, ksize, sigma) - mu2_sq)
+    sigma12 = cv2.GaussianBlur(a * b, ksize, sigma) - mu1_mu2
+
+    num = (2.0 * mu1_mu2 + c1) * (2.0 * sigma12 + c2)
+    den = (mu1_sq + mu2_sq + c1) * (sigma1_sq + sigma2_sq + c2)
+    ssim_map = num / np.maximum(den, 1e-8)
+
+    # Collapse channel axis -> perceptual (H, W)
+    if ssim_map.ndim == 3 and ssim_map.shape[2] == 4:
+        ssim_2d = (
+            0.60 * ssim_map[:, :, 0]
+            + 0.10 * ssim_map[:, :, 1]
+            + 0.10 * ssim_map[:, :, 2]
+            + 0.20 * ssim_map[:, :, 3]
+        )
+    elif ssim_map.ndim == 3 and ssim_map.shape[2] == 3:
+        ssim_2d = 0.75 * ssim_map[:, :, 0] + 0.125 * ssim_map[:, :, 1] + 0.125 * ssim_map[:, :, 2]
+    elif ssim_map.ndim == 3:
+        ssim_2d = ssim_map.mean(axis=2)
+    else:
+        ssim_2d = ssim_map
+
+    mean_ssim = float(np.clip(ssim_2d.mean(), 0.0, 1.0))
+
+    # Spatial worst-block SSIM (8x8 grid) to catch localized text/face smearing
+    sh, sw = ssim_2d.shape
+    gh = min(8, max(1, sh // 64))
+    gw = min(8, max(1, sw // 64))
+    if gh > 1 or gw > 1:
+        trim_h = (sh // gh) * gh
+        trim_w = (sw // gw) * gw
+        blocks = ssim_2d[:trim_h, :trim_w].reshape(gh, trim_h // gh, gw, trim_w // gw).mean(axis=(1, 3))
+        min_block_ssim = float(np.clip(np.min(blocks), 0.0, 1.0))
+    else:
+        min_block_ssim = mean_ssim
+
+    return round(mean_ssim, 5), round(min_block_ssim, 5), round(psnr, 2)
+
+
+def _encode_candidate(
+    img: Image.Image,
+    fmt: str,
+    quality: int,
+    meta: dict[str, bytes],
+    *,
+    lossless: bool = False,
+    subsampling: int = 0,
+) -> bytes:
+    buf = io.BytesIO()
+    save_kwargs: dict[str, Any] = {}
+    if "exif" in meta:
+        save_kwargs["exif"] = meta["exif"]
+    if "icc_profile" in meta:
+        save_kwargs["icc_profile"] = meta["icc_profile"]
+
+    if fmt == "webp":
+        if "xmp" in meta:
+            save_kwargs["xmp"] = meta["xmp"]
+        if lossless:
+            # In libwebp lossless mode, quality controls compression effort (not visual fidelity);
+            # quality=75 + method=4 is 100% bit-exact lossless and ~60x faster than quality=100 + method=6.
+            img.save(buf, format="WEBP", lossless=True, quality=75, method=4, **save_kwargs)
+        else:
+            img.save(buf, format="WEBP", quality=quality, method=4, **save_kwargs)
+    elif fmt == "jpeg":
+        rgb = img.convert("RGB") if img.mode != "RGB" else img
+        if "xmp" in meta:
+            save_kwargs["xmp"] = meta["xmp"]
+        try:
+            rgb.save(
+                buf,
+                format="JPEG",
+                quality=quality,
+                subsampling=subsampling,
+                optimize=True,
+                progressive=True,
+                **save_kwargs,
+            )
+        except TypeError:
+            # Older Pillow JPEG save may not accept `xmp` directly
+            save_kwargs.pop("xmp", None)
+            buf = io.BytesIO()
+            rgb.save(
+                buf,
+                format="JPEG",
+                quality=quality,
+                subsampling=subsampling,
+                optimize=True,
+                progressive=True,
+                **save_kwargs,
+            )
+    elif fmt == "png":
+        if "xmp" in meta:
+            pinfo = PngImagePlugin.PngInfo()
+            try:
+                pinfo.add_itxt("XML:com.adobe.xmp", meta["xmp"].decode("utf-8", errors="ignore"))
+                save_kwargs["pnginfo"] = pinfo
+            except Exception:
+                pass
+        img.save(buf, format="PNG", optimize=True, compress_level=6, **save_kwargs)
+    else:
+        raise ValueError(f"Unsupported format: {fmt}")
+    return buf.getvalue()
+
+
+def _compute_target_size(
+    w: int, h: int, max_long_edge: int, protect_long_strips: bool
+) -> tuple[int, int, bool]:
+    if max_long_edge <= 0 or w <= 0 or h <= 0:
+        return w, h, False
+    ar = w / max(1, h)
+    if protect_long_strips and (ar < 0.40 or ar > 2.50):
+        # Protect long screenshots / panoramas: only constrain short side!
+        short_s = min(w, h)
+        if short_s <= max_long_edge:
+            return w, h, False
+        scale = max_long_edge / float(short_s)
+        return max(1, int(round(w * scale))), max(1, int(round(h * scale))), True
+
+    long_s = max(w, h)
+    if long_s <= max_long_edge:
+        return w, h, False
+    scale = max_long_edge / float(long_s)
+    return max(1, int(round(w * scale))), max(1, int(round(h * scale))), True
+
+
+def evaluate_and_compress_one(
+    row: dict[str, Any],
+    opts: CompressOptions,
+) -> dict[str, Any]:
+    """
+    Evaluate a single image in memory against safety guards + quality gates.
+    Returns status='ok' with `encoded_bytes` ready to write, or status='skipped' with reason.
+    """
+    img_id = int(row["id"])
+    path_str = str(row["path"])
+    src = Path(path_str)
+    orig_w = int(row.get("width") or 0)
+    orig_h = int(row.get("height") or 0)
+    base_info: dict[str, Any] = {
+        "id": img_id,
+        "filename": str(row.get("filename") or src.name),
+        "path": path_str,
+        "width": orig_w,
+        "height": orig_h,
+        "new_width": orig_w,
+        "new_height": orig_h,
+        "orig_bytes": int(row.get("file_size") or 0),
+        "new_bytes": int(row.get("file_size") or 0),
+        "saving_ratio": 0.0,
+        "ssim": 1.0,
+        "min_block_ssim": 1.0,
+        "psnr": 99.9,
+        "used_format": "",
+        "used_ext": str(row.get("real_ext") or src.suffix or ".jpg"),
+        "used_quality": "",
+        "downscaled": False,
+        "status": "skipped",
+        "reason": "",
+    }
+
+    if not src.exists():
+        base_info["reason"] = "missing_file"
+        return base_info
+
+    try:
+        st = src.stat()
+        orig_bytes = int(st.st_size)
+        base_info["orig_bytes"] = orig_bytes
+        if orig_bytes < opts.min_size_bytes:
+            base_info["reason"] = "below_min_size"
+            return base_info
+
+        if int(row.get("is_animated") or 0) == 1:
+            base_info["reason"] = "animated"
+            return base_info
+
+        raw = src.read_bytes()
+        special_flag = _has_embedded_motion_or_hdr(raw)
+        if special_flag:
+            base_info["reason"] = special_flag
+            return base_info
+
+        with Image.open(io.BytesIO(raw)) as im:
+            if getattr(im, "n_frames", 1) > 1:
+                base_info["reason"] = "animated"
+                return base_info
+
+            if im.mode in _HDR_MODES:
+                base_info["reason"] = "hdr_16bit"
+                return base_info
+
+            if opts.skip_ai_meta and _has_ai_png_meta(im, int(row.get("has_ai_meta") or 0)):
+                base_info["reason"] = "ai_meta_protected"
+                return base_info
+
+            has_alpha = _has_real_alpha(im)
+            w_raw, h_raw = im.size
+            # Check display orientation if we might resize
+            ex_orient = 1
+            try:
+                ex_orient = int(im.getexif().get(274, 1))
+            except Exception:
+                ex_orient = 1
+            disp_w, disp_h = (h_raw, w_raw) if ex_orient in (5, 6, 7, 8) else (w_raw, h_raw)
+            tgt_w, tgt_h, will_downscale = _compute_target_size(
+                disp_w, disp_h, opts.max_long_edge, opts.protect_long_strips
+            )
+
+            # Determine effective target codec
+            orig_ext = (str(row.get("real_ext") or src.suffix or ".jpg")).lower()
+            if not orig_ext.startswith("."):
+                orig_ext = "." + orig_ext
+
+            eff_fmt = opts.target_format
+            if eff_fmt == "keep_format":
+                if orig_ext in (".jpg", ".jpeg"):
+                    eff_fmt = "jpeg"
+                elif orig_ext == ".webp":
+                    eff_fmt = "webp"
+                elif orig_ext == ".png":
+                    eff_fmt = "png"
+                else:
+                    eff_fmt = "webp"
+            elif eff_fmt == "jpeg" and has_alpha:
+                base_info["reason"] = "alpha_channel_jpeg"
+                return base_info
+
+            # WebP has a hard 16383px edge limit
+            if eff_fmt in ("webp", "webp_lossless") and max(tgt_w, tgt_h) > 16383:
+                if has_alpha:
+                    base_info["reason"] = "exceeds_webp_max_dim"
+                    return base_info
+                eff_fmt = "jpeg"
+
+            transposed = False
+            if will_downscale:
+                work_im = ImageOps.exif_transpose(im)
+                transposed = True
+                work_im = work_im.convert("RGBA" if has_alpha else "RGB")
+                work_im = work_im.resize((tgt_w, tgt_h), Image.Resampling.LANCZOS)
+            else:
+                work_im = im.convert("RGBA" if has_alpha else "RGB")
+
+            meta = _extract_metadata(im, transposed=transposed)
+            ref_eval = np.asarray(work_im, dtype=np.uint8)
+            out_w, out_h = work_im.size
+            base_info["new_width"] = disp_w if not will_downscale else out_w
+            base_info["new_height"] = disp_h if not will_downscale else out_h
+            base_info["downscaled"] = will_downscale
+
+            cat = str(row.get("primary_category") or "")
+            # Use 4:4:4 chroma for sharp lines/text/anime/screenshots, 4:2:0 or 4:4:4 for photos
+            jpeg_subsamp = 0 if cat in ("anime_art", "screenshot_chat", "screenshot_doc", "meme", "ad_promo") else 0
+
+            min_block_gate = max(0.88, opts.min_ssim - 0.025)
+            max_allowed_bytes = int(orig_bytes * (1.0 - max(0.01, opts.min_saving_ratio)))
+
+            best_bytes: bytes | None = None
+            best_metrics: tuple[float, float, float] = (0.0, 0.0, 0.0)
+            best_q_label = ""
+            best_ext = ".webp" if eff_fmt in ("webp", "webp_lossless") else (".png" if eff_fmt == "png" else ".jpg")
+            reject_reason = "saving_too_small"
+
+            def _try_candidate(enc_fmt: str, q: int, lossless: bool, label: str, ext_out: str) -> bool:
+                nonlocal best_bytes, best_metrics, best_q_label, best_ext, reject_reason
+                enc = _encode_candidate(work_im, enc_fmt, q, meta, lossless=lossless, subsampling=jpeg_subsamp)
+                if len(enc) > max_allowed_bytes:
+                    reject_reason = "saving_too_small"
+                    return False
+                if lossless or enc_fmt == "png":
+                    best_bytes = enc
+                    best_metrics = (1.0, 1.0, 99.9)
+                    best_q_label = label
+                    best_ext = ext_out
+                    return True
+                with Image.open(io.BytesIO(enc)) as dec:
+                    cand_eval = np.asarray(dec.convert(work_im.mode), dtype=np.uint8)
+                ms, mbs, psnr = _eval_perceptual_quality(ref_eval, cand_eval)
+                if ms >= opts.min_ssim and mbs >= min_block_gate and psnr >= opts.min_psnr:
+                    best_bytes = enc
+                    best_metrics = (ms, mbs, psnr)
+                    best_q_label = label
+                    best_ext = ext_out
+                    return True
+                reject_reason = "quality_below_gate"
+                best_metrics = (ms, mbs, psnr)
+                return False
+
+            if eff_fmt == "webp_lossless":
+                _try_candidate("webp", 100, True, "WebP无损", ".webp")
+            elif eff_fmt == "png":
+                _try_candidate("png", 100, True, "PNG无损优化", ".png")
+            elif eff_fmt == "webp":
+                passed = False
+                for q in (86, 91, 95, 98):
+                    if _try_candidate("webp", q, False, f"WebP Q{q}", ".webp"):
+                        passed = True
+                        break
+                if not passed and opts.allow_lossless_fallback:
+                    _try_candidate("webp", 100, True, "WebP无损兜底", ".webp")
+            elif eff_fmt == "jpeg":
+                for q in (88, 92, 95, 97):
+                    if _try_candidate("jpeg", q, False, f"JPEG Q{q}", ".jpg"):
+                        break
+
+            if best_bytes is None:
+                base_info["reason"] = reject_reason
+                base_info["ssim"] = best_metrics[0]
+                base_info["min_block_ssim"] = best_metrics[1]
+                base_info["psnr"] = best_metrics[2]
+                return base_info
+
+            new_sz = len(best_bytes)
+            base_info.update(
+                {
+                    "status": "ok",
+                    "reason": "",
+                    "new_bytes": new_sz,
+                    "saving_ratio": round((orig_bytes - new_sz) / max(1, orig_bytes), 4),
+                    "ssim": best_metrics[0],
+                    "min_block_ssim": best_metrics[1],
+                    "psnr": best_metrics[2],
+                    "used_format": eff_fmt,
+                    "used_ext": best_ext,
+                    "used_quality": best_q_label,
+                    "encoded_bytes": best_bytes,
+                    "orig_stat": st,
+                }
+            )
+            return base_info
+    except Exception as exc:
+        base_info["reason"] = f"error:{str(exc)[:80]}"
+        return base_info
+
+
+def _query_candidates(db: Database, opts: CompressOptions) -> list[dict[str, Any]]:
+    where = ["corrupted = 0", "is_animated = 0", "file_size >= ?"]
+    params: list[Any] = [int(opts.min_size_bytes)]
+
+    statuses = opts.user_statuses if opts.user_statuses else ["unreviewed", "keep", "ignore"]
+    ph_st = ",".join("?" * len(statuses))
+    where.append(f"user_status IN ({ph_st})")
+    params.extend(statuses)
+
+    if opts.categories:
+        ph_c = ",".join("?" * len(opts.categories))
+        where.append(f"primary_category IN ({ph_c})")
+        params.extend(opts.categories)
+
+    if opts.min_dim > 0:
+        where.append("MAX(width, height) >= ?")
+        params.append(int(opts.min_dim))
+
+    if opts.skip_ai_meta:
+        where.append("has_ai_meta = 0")
+
+    with db.read() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT id, path, filename, file_size, width, height, aspect_ratio,
+                   real_ext, is_animated, has_ai_meta, primary_category,
+                   blake3_hash, info_score, bloat_ratio, waste_score
+            FROM images
+            WHERE {' AND '.join(where)}
+            ORDER BY file_size DESC, id ASC
+            """,
+            params,
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def preview_compress_sample(
+    db: Database,
+    opts: CompressOptions,
+    *,
+    sample_limit: int = 20,
+) -> dict[str, Any]:
+    """
+    Fast dry-run preview on a representative sample (top largest + random spread)
+    without modifying any file on disk. Estimates total reclaimable space & quality metrics.
+    """
+    t0 = time.time()
+    candidates = _query_candidates(db, opts)
+    total_candidates = len(candidates)
+    total_candidate_bytes = sum(int(r["file_size"]) for r in candidates)
+
+    if total_candidates == 0:
+        return {
+            "total_candidates": 0,
+            "total_candidate_bytes": 0,
+            "sampled": 0,
+            "passed_count": 0,
+            "skipped_count": 0,
+            "skipped_reasons": {},
+            "avg_ssim": 1.0,
+            "min_ssim_seen": 1.0,
+            "avg_psnr": 99.9,
+            "sample_orig_bytes": 0,
+            "sample_new_bytes": 0,
+            "estimated_saving_ratio": 0.0,
+            "estimated_total_saved_bytes": 0,
+            "items": [],
+            "elapsed_sec": 0.0,
+        }
+
+    lim = max(4, min(60, int(sample_limit)))
+    if total_candidates <= lim:
+        picked = candidates
+    else:
+        # Take top 1/3 largest + 2/3 stratified random spread so estimation is realistic
+        top_n = max(2, lim // 3)
+        head = candidates[:top_n]
+        tail = candidates[top_n:]
+        picked = head + random.sample(tail, min(lim - top_n, len(tail)))
+
+    workers = max(1, min(8, opts.workers, len(picked)))
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(evaluate_and_compress_one, r, opts) for r in picked]
+        for f in as_completed(futs):
+            res = f.result()
+            res.pop("encoded_bytes", None)
+            res.pop("orig_stat", None)
+            results.append(res)
+
+    results.sort(key=lambda x: (-int(x["orig_bytes"]), int(x["id"])))
+
+    passed = [r for r in results if r["status"] == "ok"]
+    skipped = [r for r in results if r["status"] != "ok"]
+    skip_reasons: dict[str, int] = {}
+    for r in skipped:
+        k = r["reason"] or "unknown"
+        skip_reasons[k] = skip_reasons.get(k, 0) + 1
+
+    sample_orig = sum(int(r["orig_bytes"]) for r in results)
+    sample_new = sum(int(r["new_bytes"]) if r["status"] == "ok" else int(r["orig_bytes"]) for r in results)
+    est_ratio = (sample_orig - sample_new) / max(1, sample_orig)
+    est_total_saved = int(round(total_candidate_bytes * est_ratio))
+
+    avg_ssim = round(float(np.mean([r["ssim"] for r in passed])), 4) if passed else 1.0
+    min_ssim_seen = round(float(min(r["ssim"] for r in passed)), 4) if passed else 1.0
+    avg_psnr = round(float(np.mean([r["psnr"] for r in passed])), 2) if passed else 99.9
+
+    return {
+        "total_candidates": total_candidates,
+        "total_candidate_bytes": total_candidate_bytes,
+        "sampled": len(results),
+        "passed_count": len(passed),
+        "skipped_count": len(skipped),
+        "skipped_reasons": skip_reasons,
+        "avg_ssim": avg_ssim,
+        "min_ssim_seen": min_ssim_seen,
+        "avg_psnr": avg_psnr,
+        "sample_orig_bytes": sample_orig,
+        "sample_new_bytes": sample_new,
+        "estimated_saving_ratio": round(est_ratio, 4),
+        "estimated_total_saved_bytes": max(0, est_total_saved),
+        "items": results,
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
+
+
+def _recompute_bloat_and_waste(file_size: int, w: int, h: int, info_score: float) -> tuple[float, float]:
+    pixels = max(1, w * h)
+    expected_bytes = max(12_000.0, pixels * 0.45)
+    bloat = round(min(20.0, file_size / expected_bytes), 2)
+    size_mb = file_size / (1024.0 * 1024.0)
+    waste = round(min(100.0, size_mb * (1.0 + max(0.0, 70.0 - info_score) / 35.0)), 2)
+    return bloat, waste
+
+
+def run_compress_batch_pipeline(
+    db: Database,
+    cfg: AppConfig,
+    opts: CompressOptions,
+    *,
+    backup_dir: str,
+    stop_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """
+    Unattended multi-threaded batch compression with perceptual quality gate,
+    full metadata preservation, incremental crash-safe undo_manifest.json,
+    and 100% reversible backup of every original file.
+    """
+    t0 = time.time()
+    broot = Path(backup_dir).resolve()
+    ts_label = time.strftime("%Y%m%d_%H%M%S")
+    batch_dir = broot / f"compress_batch_{ts_label}"
+
+    candidates = _query_candidates(db, opts)
+    total = len(candidates)
+    if total == 0:
+        msg = "当前条件下没有需要瘦身的大图"
+        if on_progress:
+            on_progress({"stage": "compress", "message": msg, "done": 0, "total": 0})
+        return {
+            "total": 0,
+            "replaced": 0,
+            "skipped": 0,
+            "saved_bytes": 0,
+            "orig_bytes": 0,
+            "new_bytes": 0,
+            "avg_ssim": 1.0,
+            "avg_psnr": 99.9,
+            "manifest_path": "",
+            "elapsed_sec": 0.0,
+            "message": msg,
+        }
+
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = batch_dir / "undo_manifest.json"
+
+    manifest_items: list[dict[str, Any]] = []
+    skipped_reasons: dict[str, int] = {}
+    replaced = 0
+    skipped = 0
+    done = 0
+    orig_bytes_sum = 0
+    new_bytes_sum = 0
+    ssim_sum = 0.0
+    psnr_sum = 0.0
+    fts_ids: list[int] = []
+
+    def _flush_manifest() -> None:
+        if not manifest_items:
+            return
+        tmp = manifest_path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "kind": "compress",
+                    "created_at": t0,
+                    "options": {
+                        "target_format": opts.target_format,
+                        "min_ssim": opts.min_ssim,
+                        "min_psnr": opts.min_psnr,
+                        "min_saving_ratio": opts.min_saving_ratio,
+                        "max_long_edge": opts.max_long_edge,
+                    },
+                    "items": manifest_items,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp, manifest_path)
+
+    workers = max(1, min(12, opts.workers or cfg.scan_workers or 6))
+    chunk_size = max(16, workers * 4)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, total, chunk_size):
+            if stop_event and stop_event.is_set():
+                break
+            while pause_event and pause_event.is_set():
+                if stop_event and stop_event.is_set():
+                    break
+                time.sleep(0.25)
+
+            sub = candidates[start : start + chunk_size]
+            futs = {pool.submit(evaluate_and_compress_one, r, opts): r for r in sub}
+            db_updates: list[tuple[Any, ...]] = []
+            chunk_fts: list[int] = []
+
+            for fut in as_completed(futs):
+                if stop_event and stop_event.is_set():
+                    break
+                row = futs[fut]
+                res = fut.result()
+                done += 1
+
+                if res["status"] != "ok" or not res.get("encoded_bytes"):
+                    skipped += 1
+                    rk = res.get("reason") or "skipped"
+                    skipped_reasons[rk] = skipped_reasons.get(rk, 0) + 1
+                    continue
+
+                src = Path(row["path"])
+                if not src.exists():
+                    skipped += 1
+                    skipped_reasons["missing_file"] = skipped_reasons.get("missing_file", 0) + 1
+                    continue
+
+                enc_bytes: bytes = res["encoded_bytes"]
+                orig_stat: os.stat_result = res["orig_stat"]
+                used_ext: str = res["used_ext"]
+
+                # Compute backup destination inside compress_batch_*
+                rel = Path(*src.parts[1:]) if len(src.parts) > 1 else Path(src.name)
+                backup_dest = _unique_dest(batch_dir / rel)
+                backup_dest.parent.mkdir(parents=True, exist_ok=True)
+
+                # Compute new path (same folder, same stem + new ext; never clobber an unrelated file or DB path)
+                desired_new = src.with_suffix(used_ext)
+                if desired_new.resolve() == src.resolve():
+                    new_path = src
+                else:
+                    new_path = _unique_dest(desired_new)
+                    with db.read() as conn:
+                        n_try = 1
+                        while conn.execute(
+                            "SELECT 1 FROM images WHERE path=? AND id!=? LIMIT 1",
+                            (str(new_path), int(row["id"])),
+                        ).fetchone():
+                            new_path = _unique_dest(
+                                desired_new.with_name(f"{desired_new.stem}_{n_try}{desired_new.suffix}")
+                            )
+                            n_try += 1
+
+                # Safe transactional swap:
+                # 1. Write compressed file to temp sibling first (ensures disk space & write succeed before touching original!)
+                tmp_out = new_path.with_name(f".{new_path.name}.qqv_tmp_{os.getpid()}_{row['id']}")
+                try:
+                    tmp_out.write_bytes(enc_bytes)
+                    _restore_file_timestamps(tmp_out, orig_stat)
+                    # 2. Move original safely into backup folder
+                    shutil.move(str(src), str(backup_dest))
+                    # 3. Atomically rename compressed temp file into final target path
+                    try:
+                        os.replace(tmp_out, new_path)
+                        _restore_file_timestamps(new_path, orig_stat)
+                    except Exception:
+                        # Rollback original back to src if final rename fails!
+                        if backup_dest.exists() and not src.exists():
+                            shutil.move(str(backup_dest), str(src))
+                        tmp_out.unlink(missing_ok=True)
+                        raise
+                except Exception as exc:
+                    tmp_out.unlink(missing_ok=True)
+                    skipped += 1
+                    skipped_reasons[f"io_error:{str(exc)[:40]}"] = skipped_reasons.get(f"io_error:{str(exc)[:40]}", 0) + 1
+                    continue
+
+                new_sz = len(enc_bytes)
+                orig_sz = int(res["orig_bytes"])
+                new_w = int(res["new_width"])
+                new_h = int(res["new_height"])
+                new_ar = round(new_w / max(1, new_h), 4)
+                new_hash = blake3.blake3(enc_bytes).hexdigest()
+                new_bloat, new_waste = _recompute_bloat_and_waste(
+                    new_sz, new_w, new_h, float(row.get("info_score") or 50.0)
+                )
+
+                orig_snap = {
+                    "path": str(src),
+                    "filename": str(row["filename"]),
+                    "real_ext": str(row["real_ext"]),
+                    "file_size": orig_sz,
+                    "width": int(row["width"]),
+                    "height": int(row["height"]),
+                    "aspect_ratio": float(row.get("aspect_ratio") or 1.0),
+                    "blake3_hash": str(row.get("blake3_hash") or ""),
+                    "bloat_ratio": float(row.get("bloat_ratio") or 1.0),
+                    "waste_score": float(row.get("waste_score") or 0.0),
+                }
+                manifest_items.append(
+                    {
+                        "id": int(row["id"]),
+                        "orig_path": str(src),
+                        "new_path": str(new_path),
+                        "backup_path": str(backup_dest),
+                        "orig_db": orig_snap,
+                        "orig_bytes": orig_sz,
+                        "new_bytes": new_sz,
+                        "ssim": res["ssim"],
+                        "min_block_ssim": res["min_block_ssim"],
+                        "psnr": res["psnr"],
+                        "used_quality": res["used_quality"],
+                    }
+                )
+                db_updates.append(
+                    (
+                        str(new_path),
+                        new_path.name,
+                        used_ext,
+                        new_sz,
+                        new_w,
+                        new_h,
+                        new_ar,
+                        new_hash,
+                        new_bloat,
+                        new_waste,
+                        int(row["id"]),
+                    )
+                )
+                if new_path.name != row["filename"]:
+                    chunk_fts.append(int(row["id"]))
+
+                replaced += 1
+                orig_bytes_sum += orig_sz
+                new_bytes_sum += new_sz
+                ssim_sum += float(res["ssim"])
+                psnr_sum += float(res["psnr"])
+
+            if db_updates:
+                with db.write() as conn:
+                    conn.executemany(
+                        """
+                        UPDATE images
+                        SET path=?, filename=?, real_ext=?, file_size=?,
+                            width=?, height=?, aspect_ratio=?,
+                            blake3_hash=?, bloat_ratio=?, waste_score=?
+                        WHERE id=?
+                        """,
+                        db_updates,
+                    )
+                if chunk_fts:
+                    db.sync_fts_batch(chunk_fts)
+                    fts_ids.extend(chunk_fts)
+                _flush_manifest()
+
+            if on_progress:
+                saved_mb = (orig_bytes_sum - new_bytes_sum) / (1024.0 * 1024.0)
+                spd = done / max(0.05, time.time() - t0)
+                avg_s = (ssim_sum / replaced) if replaced > 0 else 1.0
+                on_progress(
+                    {
+                        "stage": "compress",
+                        "message": f"画质门禁瘦身中 ({done:,}/{total:,})：已替换 {replaced:,} · 跳过 {skipped:,} · 已省 {saved_mb:.1f} MB · 均SSIM {avg_s:.4f}",
+                        "done": done,
+                        "total": total,
+                        "speed": round(spd, 1),
+                    }
+                )
+
+    saved_bytes = max(0, orig_bytes_sum - new_bytes_sum)
+    avg_ssim = round(ssim_sum / replaced, 4) if replaced > 0 else 1.0
+    avg_psnr = round(psnr_sum / replaced, 2) if replaced > 0 else 99.9
+    elapsed = round(time.time() - t0, 2)
+
+    if replaced > 0:
+        _flush_manifest()
+        with db.write() as conn:
+            conn.execute(
+                """
+                INSERT INTO export_history(mode, target_dir, item_count, total_bytes, manifest_path, created_at)
+                VALUES ('compress', ?, ?, ?, ?, ?)
+                """,
+                (str(batch_dir), replaced, saved_bytes, str(manifest_path), time.time()),
+            )
+    else:
+        _prune_empty_dirs(batch_dir)
+        manifest_path_str = ""
+
+    if replaced > 0:
+        manifest_path_str = str(manifest_path)
+
+    msg = (
+        f"批量瘦身完成 ({elapsed}s)：替换 {replaced:,} 张 / 跳过 {skipped:,} 张，共释放 {saved_bytes / (1024 * 1024):.1f} MB（均 SSIM {avg_ssim:.4f} / PSNR {avg_psnr:.1f} dB）"
+        if replaced > 0
+        else f"批量瘦身完成 ({elapsed}s)：评估 {done:,} 张，均未达标或收益不足，全部保留原图未改动"
+    )
+    if on_progress:
+        on_progress({"stage": "compress", "message": msg, "done": done, "total": total})
+
+    return {
+        "total": total,
+        "processed": done,
+        "replaced": replaced,
+        "skipped": skipped,
+        "skipped_reasons": skipped_reasons,
+        "orig_bytes": orig_bytes_sum,
+        "new_bytes": new_bytes_sum,
+        "saved_bytes": saved_bytes,
+        "avg_ssim": avg_ssim,
+        "avg_psnr": avg_psnr,
+        "manifest_path": manifest_path_str,
+        "elapsed_sec": elapsed,
+        "message": msg,
+    }
+
+
+def undo_compress_batch(
+    db: Database,
+    manifest_path: str,
+    *,
+    history_id: int | None = None,
+) -> dict[str, Any]:
+    """
+    Restore every compressed image in a `compress_batch_*` back to its exact original file
+    and restore original SQLite metadata, deleting the compressed replacements, empty backup dir,
+    and export_history entry.
+    """
+    mpath = Path(manifest_path) if manifest_path else None
+    if mpath is None or not mpath.exists():
+        leftover_dirs: list[Path] = []
+        if mpath is not None and mpath.parent.name.startswith("compress_batch_"):
+            leftover_dirs.append(mpath.parent)
+        with db.write() as conn:
+            if history_id is not None:
+                row = conn.execute("SELECT target_dir, mode FROM export_history WHERE id=?", (int(history_id),)).fetchone()
+                if row and row["mode"] == "compress" and row["target_dir"]:
+                    td = Path(row["target_dir"])
+                    if td.name.startswith("compress_batch_"):
+                        leftover_dirs.append(td)
+                conn.execute("DELETE FROM export_history WHERE id=?", (int(history_id),))
+            elif manifest_path:
+                conn.execute(
+                    "DELETE FROM export_history WHERE mode='compress' AND manifest_path=?",
+                    (manifest_path,),
+                )
+        dir_removed = True
+        for ld in leftover_dirs:
+            dir_removed = _prune_empty_dirs(ld) and dir_removed
+        return {
+            "kind": "compress",
+            "restored": 0,
+            "db_restored": 0,
+            "failed": 0,
+            "removed_from_history": True,
+            "dir_removed": dir_removed,
+            "already_empty": True,
+        }
+
+    data = json.loads(mpath.read_text(encoding="utf-8"))
+    items = data.get("items", [])
+    restored = 0
+    db_restored = 0
+    failed = 0
+    remaining_items: list[dict[str, Any]] = []
+    db_updates: list[tuple[Any, ...]] = []
+    fts_ids: list[int] = []
+
+    for item in items:
+        orig_p = Path(item["orig_path"])
+        new_p = Path(item["new_path"])
+        bak_p = Path(item["backup_path"])
+
+        if not bak_p.exists():
+            # Already restored previously
+            continue
+
+        try:
+            orig_p.parent.mkdir(parents=True, exist_ok=True)
+            same_path = False
+            try:
+                same_path = new_p.resolve() == orig_p.resolve()
+            except OSError:
+                same_path = str(new_p).lower() == str(orig_p).lower()
+
+            if same_path:
+                # Move compressed file aside first so original is never lost if move fails
+                tmp_aside = new_p.with_name(f".{new_p.name}.qqv_undo_tmp")
+                moved_aside = False
+                if new_p.exists():
+                    shutil.move(str(new_p), str(tmp_aside))
+                    moved_aside = True
+                try:
+                    shutil.move(str(bak_p), str(orig_p))
+                except Exception:
+                    if moved_aside and tmp_aside.exists() and not new_p.exists():
+                        shutil.move(str(tmp_aside), str(new_p))
+                    raise
+                if moved_aside:
+                    tmp_aside.unlink(missing_ok=True)
+            else:
+                shutil.move(str(bak_p), str(orig_p))
+                if new_p.exists():
+                    new_p.unlink(missing_ok=True)
+
+            restored += 1
+            snap = item.get("orig_db")
+            if isinstance(snap, dict):
+                db_updates.append(
+                    (
+                        str(snap["path"]),
+                        str(snap["filename"]),
+                        str(snap["real_ext"]),
+                        int(snap["file_size"]),
+                        int(snap["width"]),
+                        int(snap["height"]),
+                        float(snap["aspect_ratio"]),
+                        str(snap["blake3_hash"]),
+                        float(snap["bloat_ratio"]),
+                        float(snap["waste_score"]),
+                        int(item["id"]),
+                    )
+                )
+                fts_ids.append(int(item["id"]))
+        except Exception:
+            failed += 1
+            remaining_items.append(item)
+
+    if db_updates:
+        with db.write() as conn:
+            cur = conn.executemany(
+                """
+                UPDATE images
+                SET path=?, filename=?, real_ext=?, file_size=?,
+                    width=?, height=?, aspect_ratio=?,
+                    blake3_hash=?, bloat_ratio=?, waste_score=?
+                WHERE id=?
+                """,
+                db_updates,
+            )
+            db_restored = len(db_updates) if cur.rowcount < 0 else cur.rowcount
+        if fts_ids:
+            db.sync_fts_batch(fts_ids)
+
+    removed_from_history = False
+    dir_removed = False
+    if failed == 0:
+        try:
+            mpath.unlink(missing_ok=True)
+            dir_removed = _prune_empty_dirs(mpath.parent)
+        except OSError:
+            pass
+        with db.write() as conn:
+            if history_id is not None:
+                conn.execute("DELETE FROM export_history WHERE id=?", (int(history_id),))
+            else:
+                conn.execute(
+                    "DELETE FROM export_history WHERE mode='compress' AND manifest_path=?",
+                    (manifest_path,),
+                )
+        removed_from_history = True
+    else:
+        mpath.write_text(
+            json.dumps({**data, "items": remaining_items}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        with db.write() as conn:
+            if history_id is not None:
+                conn.execute("UPDATE export_history SET item_count=? WHERE id=?", (len(remaining_items), int(history_id)))
+            else:
+                conn.execute(
+                    "UPDATE export_history SET item_count=? WHERE mode='compress' AND manifest_path=?",
+                    (len(remaining_items), manifest_path),
+                )
+
+    return {
+        "kind": "compress",
+        "restored": restored,
+        "db_restored": db_restored,
+        "failed": failed,
+        "removed_from_history": removed_from_history,
+        "dir_removed": dir_removed,
+        "already_empty": restored == 0 and failed == 0,
+    }

@@ -1,16 +1,48 @@
-import React, { useEffect, useState } from "react";
-import { Archive, ShieldAlert, Trash2, RotateCcw, FolderOpen, CheckCircle2, X } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import {
+  Archive,
+  ShieldAlert,
+  Trash2,
+  RotateCcw,
+  FolderOpen,
+  CheckCircle2,
+  X,
+  Gauge,
+  Play,
+  Pause,
+  Square,
+  Sparkles,
+} from "lucide-react";
 import { apiFetch } from "../api";
 import { DirPickerModal } from "../components/DirPickerModal";
-import { formatBytes, formatMtime } from "../types";
+import { CATEGORY_LABELS, EDITABLE_CATEGORIES, formatBytes, formatMtime, JobState, LaneState } from "../types";
 
 const HISTORY_MODE_LABELS: Record<string, string> = {
   quarantine: "安全隔离批次",
+  compress: "画质门禁瘦身备份",
   export_hardlink: "硬链接归档导出",
   export_copy: "完整复制导出",
 };
 
-export const ExportPage: React.FC = () => {
+const SKIP_REASON_LABELS: Record<string, string> = {
+  quality_below_gate: "画质未达门禁(已保原图)",
+  saving_too_small: "省空间不足门槛(已跳过)",
+  animated: "动图跳过",
+  motion_photo: "实况/动态照片跳过",
+  hdr_gainmap: "HDR 增益图跳过",
+  hdr_16bit: "16-bit HDR 跳过",
+  ai_meta_protected: "含AI生成信息跳过",
+  alpha_channel_jpeg: "含透明通道跳过JPEG",
+  exceeds_webp_max_dim: "超WebP单边上限",
+  missing_file: "原文件缺失",
+};
+
+interface Props {
+  job?: JobState;
+  onRefreshJob?: () => void;
+}
+
+export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
   const [sfwDir, setSfwDir] = useState(() => localStorage.getItem("qqvault_sfw_dir") || "");
   const [nsfwDir, setNsfwDir] = useState(() => localStorage.getItem("qqvault_nsfw_dir") || "");
   const [transferMode, setTransferMode] = useState<"hardlink" | "copy">("hardlink");
@@ -25,6 +57,29 @@ export const ExportPage: React.FC = () => {
   const [history, setHistory] = useState<any[]>([]);
   const [pickerTarget, setPickerTarget] = useState<"sfw" | "nsfw" | "quarantine" | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Quality-Gated Batch Compression Options
+  const [compMinSizeMb, setCompMinSizeMb] = useState<number>(2);
+  const [compFormat, setCompFormat] = useState<"webp" | "jpeg" | "keep_format" | "webp_lossless">("webp");
+  const [compMinSsim, setCompMinSsim] = useState<number>(0.985);
+  const [compMinPsnr, setCompMinPsnr] = useState<number>(38);
+  const [compMinSaving, setCompMinSaving] = useState<number>(0.2);
+  const [compScope, setCompScope] = useState<"non_trash" | "keep" | "unreviewed">("non_trash");
+  const [compCategories, setCompCategories] = useState<string[]>([]);
+  const [compMaxEdgePreset, setCompMaxEdgePreset] = useState<string>("0");
+  const [compCustomEdge, setCompCustomEdge] = useState<number>(3000);
+  const [compProtectLong, setCompProtectLong] = useState<boolean>(true);
+  const [compSkipAiMeta, setCompSkipAiMeta] = useState<boolean>(true);
+  const [compLosslessFallback, setCompLosslessFallback] = useState<boolean>(true);
+  const [compPreviewBusy, setCompPreviewBusy] = useState<boolean>(false);
+  const [compPreview, setCompPreview] = useState<any>(null);
+  const [showPreviewRows, setShowPreviewRows] = useState<boolean>(false);
+  const prevCompStatusRef = useRef<string>("idle");
+
+  const cpuLane: LaneState | undefined = job?.lanes?.cpu;
+  const compressRunning =
+    cpuLane?.kind === "compress" && (cpuLane.status === "running" || cpuLane.status === "paused");
+  const cpuBusy = cpuLane?.status === "running" || cpuLane?.status === "paused";
 
   const persistDirConfig = async (patch: {
     default_sfw_export_dir?: string;
@@ -130,8 +185,90 @@ export const ExportPage: React.FC = () => {
     }
   };
 
+  useEffect(() => {
+    const st = cpuLane?.kind === "compress" ? cpuLane.status : "idle";
+    if (
+      (prevCompStatusRef.current === "running" || prevCompStatusRef.current === "paused") &&
+      (st === "done" || st === "cancelled")
+    ) {
+      loadHistory();
+    }
+    prevCompStatusRef.current = st;
+  }, [cpuLane?.kind, cpuLane?.status]);
+
+  const buildCompressPayload = () => {
+    const maxLongEdge =
+      compMaxEdgePreset === "custom" ? Math.max(0, Number(compCustomEdge) || 0) : Number(compMaxEdgePreset) || 0;
+    const statuses =
+      compScope === "keep"
+        ? ["keep"]
+        : compScope === "unreviewed"
+        ? ["unreviewed"]
+        : ["unreviewed", "keep", "ignore"];
+    return {
+      backup_dir: quarantineDir.trim(),
+      min_size_mb: compMinSizeMb,
+      target_format: compFormat,
+      min_ssim: compMinSsim,
+      min_psnr: compMinPsnr,
+      min_saving_ratio: compMinSaving,
+      max_long_edge: maxLongEdge,
+      protect_long_strips: compProtectLong,
+      skip_ai_meta: compSkipAiMeta,
+      allow_lossless_fallback: compLosslessFallback,
+      user_statuses: statuses,
+      categories: compCategories.length > 0 ? compCategories : null,
+      sample_limit: 24,
+    };
+  };
+
+  const runCompressPreview = async () => {
+    setCompPreviewBusy(true);
+    try {
+      const res = await apiFetch("/api/compress/preview", {
+        method: "POST",
+        body: JSON.stringify(buildCompressPayload()),
+      });
+      setCompPreview(res);
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setCompPreviewBusy(false);
+    }
+  };
+
+  const startCompressBatch = async () => {
+    if (!quarantineDir.trim()) {
+      alert("请先在上方「安全隔离区目录」选择一个用于存放可撤销原图备份的目录");
+      return;
+    }
+    const maxEdge =
+      compMaxEdgePreset === "custom" ? Math.max(0, Number(compCustomEdge) || 0) : Number(compMaxEdgePreset) || 0;
+    const dimHint = maxEdge > 0 ? `，并将超大普通图长边降至 ≤ ${maxEdge}px` : "，保持原分辨率";
+    if (
+      !window.confirm(
+        `确认启动后台全自动大图瘦身吗？\n\n条件：体积 ≥ ${compMinSizeMb} MB · 格式 ${compFormat} · 最低 SSIM ${compMinSsim}${dimHint}\n\n所有被替换的原图都会先安全移入备份目录（${quarantineDir}），支持 100% 一键撤销恢复！`
+      )
+    ) {
+      return;
+    }
+    try {
+      await apiFetch("/api/compress/run", {
+        method: "POST",
+        body: JSON.stringify(buildCompressPayload()),
+      });
+      onRefreshJob?.();
+    } catch (e: any) {
+      alert(e.message);
+    }
+  };
+
   const undoBatch = async (item: any) => {
-    if (!window.confirm("确定要把这一批次移入隔离区的图片全部恢复回原始路径吗？")) return;
+    const isComp = item.mode === "compress";
+    const promptTxt = isComp
+      ? "确定要撤销这一批次的画质瘦身，删除压缩新图并将所有原始大图 100% 还原回原路径吗？"
+      : "确定要把这一批次移入隔离区的图片全部恢复回原始路径吗？";
+    if (!window.confirm(promptTxt)) return;
     setBusy(true);
     try {
       const res = await apiFetch("/api/export/undo", {
@@ -140,7 +277,9 @@ export const ExportPage: React.FC = () => {
       });
       await loadHistory();
       if (res.already_empty) {
-        alert("该批次隔离文件此前已全部恢复或不存在，已从列表中移除。");
+        alert("该批次备份文件此前已全部恢复或不存在，已从列表中移除。");
+      } else if (isComp) {
+        alert(`已恢复 ${res.restored} 张原始大图回原位（失败 ${res.failed}），数据库体积/尺寸记录已还原，空备份目录已清理。`);
       } else {
         const dbHint = res.db_restored > 0 ? `，同步恢复图库记录 ${res.db_restored} 条（状态已重置为未审）` : "";
         alert(`已恢复 ${res.restored} 个文件（失败 ${res.failed}）${dbHint}`);
@@ -320,6 +459,383 @@ export const ExportPage: React.FC = () => {
         )}
       </div>
 
+      {/* Quality-Gated Reversible Batch Compression */}
+      <div className="space-y-4 rounded-xl border border-sky-500/30 bg-zinc-900/70 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2 text-base font-semibold text-sky-300">
+              <Gauge className="h-5 w-5" /> 通道三：画质门禁大图批量瘦身（保留全元数据 · 可选降分辨率 · 100% 可撤销）
+            </div>
+            <p className="mt-0.5 text-[11px] text-zinc-400">
+              后台多核全自动试压并逐张验收 SSIM / 局部块 SSIM / PSNR，完整保留 EXIF、ICC 色彩、XMP 与原始修改时间；不达标自动升档或跳过，替换前的原图自动备份至隔离区目录，支持整批一键恢复
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 text-xs md:grid-cols-2 lg:grid-cols-4">
+          <label className="space-y-1">
+            <span className="text-zinc-400">仅处理大于此体积的图片</span>
+            <select
+              value={compMinSizeMb}
+              onChange={(e) => setCompMinSizeMb(Number(e.target.value))}
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+            >
+              <option value={0.5}>≥ 512 KB（全量深扫）</option>
+              <option value={1}>≥ 1 MB（较全面）</option>
+              <option value={2}>≥ 2 MB（推荐 · 抓虚胖大图）</option>
+              <option value={5}>≥ 5 MB（仅超大文件）</option>
+              <option value={10}>≥ 10 MB（仅巨型原图）</option>
+            </select>
+          </label>
+
+          <label className="space-y-1">
+            <span className="text-zinc-400">压缩目标格式</span>
+            <select
+              value={compFormat}
+              onChange={(e) => setCompFormat(e.target.value as any)}
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+            >
+              <option value="webp">WebP 智能高画质（推荐 · 省最多且保透明）</option>
+              <option value="jpeg">高质量 4:4:4 JPEG（最通用 · 透明图自动跳过）</option>
+              <option value="keep_format">保持原格式优化（不改后缀）</option>
+              <option value="webp_lossless">WebP 100% 数学无损（0 画质损失）</option>
+            </select>
+          </label>
+
+          <label className="space-y-1">
+            <span className="text-zinc-400">画质损失硬门禁（不达标不替换）</span>
+            <select
+              disabled={compFormat === "webp_lossless"}
+              value={compMinSsim}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setCompMinSsim(v);
+                setCompMinPsnr(v >= 0.99 ? 41 : v >= 0.985 ? 38 : 35);
+              }}
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 disabled:opacity-40"
+            >
+              <option value={0.99}>极严：损失 ≤ 1% (SSIM≥0.99 · PSNR≥41)</option>
+              <option value={0.985}>视觉无损：损失 ≤ 1.5% (SSIM≥0.985 · 推荐)</option>
+              <option value={0.975}>高省空间：损失 ≤ 2.5% (SSIM≥0.975 · PSNR≥35)</option>
+              <option value={0.96}>强压档：损失 ≤ 4% (SSIM≥0.96)</option>
+            </select>
+          </label>
+
+          <label className="space-y-1">
+            <span className="text-zinc-400">最小省空间门槛（省太少则跳过）</span>
+            <select
+              value={compMinSaving}
+              onChange={(e) => setCompMinSaving(Number(e.target.value))}
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+            >
+              <option value={0.1}>至少缩小 ≥ 10%</option>
+              <option value={0.2}>至少缩小 ≥ 20%（推荐）</option>
+              <option value={0.3}>至少缩小 ≥ 30%（只压很虚胖的图）</option>
+              <option value={0.45}>至少缩小 ≥ 45%</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 text-xs md:grid-cols-3">
+          <label className="space-y-1">
+            <span className="text-zinc-400">可选降分辨率上限（默认保持原像素）</span>
+            <div className="flex gap-1.5">
+              <select
+                value={compMaxEdgePreset}
+                onChange={(e) => setCompMaxEdgePreset(e.target.value)}
+                className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+              >
+                <option value="0">不降分辨率（保留原始宽高）</option>
+                <option value="3840">限 4K（长边 ≤ 3840px）</option>
+                <option value="2560">限 2K（长边 ≤ 2560px）</option>
+                <option value="1920">限 1080P（长边 ≤ 1920px）</option>
+                <option value="custom">自定义最大边像素...</option>
+              </select>
+              {compMaxEdgePreset === "custom" && (
+                <input
+                  type="number"
+                  min={640}
+                  max={12000}
+                  value={compCustomEdge}
+                  onChange={(e) => setCompCustomEdge(Number(e.target.value))}
+                  className="w-24 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-zinc-100"
+                  placeholder="px"
+                />
+              )}
+            </div>
+          </label>
+
+          <label className="space-y-1">
+            <span className="text-zinc-400">作用范围（审核状态）</span>
+            <select
+              value={compScope}
+              onChange={(e) => setCompScope(e.target.value as any)}
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+            >
+              <option value="non_trash">全部非待删图片（未审 + 保留 + 忽略）</option>
+              <option value="keep">仅压缩已标记「保留」的图</option>
+              <option value="unreviewed">仅压缩「未审」图片</option>
+            </select>
+          </label>
+
+          <div className="flex flex-col justify-end gap-1.5 text-[11px] text-zinc-300">
+            <label className="flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={compProtectLong}
+                onChange={(e) => setCompProtectLong(e.target.checked)}
+                className="accent-sky-500"
+              />
+              <span>超长图保护（长截图降分辨率时仅限短边不压糊）</span>
+            </label>
+            <div className="flex flex-wrap gap-3">
+              <label className="flex cursor-pointer items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={compSkipAiMeta}
+                  onChange={(e) => setCompSkipAiMeta(e.target.checked)}
+                  className="accent-sky-500"
+                />
+                <span>保护含 AI 生成信息 PNG</span>
+              </label>
+              {compFormat === "webp" && (
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={compLosslessFallback}
+                    onChange={(e) => setCompLosslessFallback(e.target.checked)}
+                    className="accent-sky-500"
+                  />
+                  <span>有损不达标试 WebP 无损兜底</span>
+                </label>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Optional Category Filter Chips */}
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="text-zinc-400">限定大类（不选 = 全部大类）:</span>
+          {EDITABLE_CATEGORIES.map((ck) => {
+            const active = compCategories.includes(ck);
+            return (
+              <button
+                key={ck}
+                type="button"
+                onClick={() =>
+                  setCompCategories((prev) =>
+                    prev.includes(ck) ? prev.filter((x) => x !== ck) : [...prev, ck]
+                  )
+                }
+                className={`rounded px-2 py-0.5 transition ${
+                  active ? "bg-sky-600 font-medium text-white" : "bg-zinc-950 text-zinc-400 hover:bg-zinc-800"
+                }`}
+              >
+                {CATEGORY_LABELS[ck]}
+              </button>
+            );
+          })}
+          {compCategories.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setCompCategories([])}
+              className="text-[10px] text-sky-400 hover:text-sky-300"
+            >
+              清空
+            </button>
+          )}
+        </div>
+
+        {/* Action Buttons */}
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            disabled={compPreviewBusy || cpuBusy}
+            onClick={runCompressPreview}
+            className="flex items-center gap-1.5 rounded-lg bg-zinc-800 px-4 py-2 font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+            {compPreviewBusy ? "正在抽样试压并评估 SSIM..." : "随机抽样预演（先看画质与预估省多少 GB）"}
+          </button>
+          <button
+            type="button"
+            disabled={cpuBusy}
+            onClick={startCompressBatch}
+            className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-5 py-2 font-semibold text-white hover:bg-sky-500 disabled:opacity-40"
+          >
+            <Play className="h-3.5 w-3.5" />
+            {compressRunning ? "后台批量瘦身运行中..." : "后台一键全自动批量瘦身（可撤销）"}
+          </button>
+          {quarantineDir && (
+            <span className="text-[11px] text-zinc-500">原图备份目录：{quarantineDir}</span>
+          )}
+        </div>
+
+        {/* Live Background Compression Progress */}
+        {cpuLane?.kind === "compress" && (cpuLane.status === "running" || cpuLane.status === "paused" || cpuLane.status === "done" || cpuLane.status === "cancelled" || cpuLane.status === "error") && (
+          <div className="space-y-2 rounded-lg border border-sky-500/35 bg-sky-950/20 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-sky-200">{cpuLane.progress?.message || cpuLane.status}</span>
+              <div className="flex items-center gap-1.5">
+                {cpuLane.status === "running" && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await apiFetch("/api/jobs/pause?lane=cpu", { method: "POST" });
+                      onRefreshJob?.();
+                    }}
+                    className="flex items-center gap-1 rounded bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                  >
+                    <Pause className="h-3 w-3" /> 暂停
+                  </button>
+                )}
+                {cpuLane.status === "paused" && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await apiFetch("/api/jobs/resume?lane=cpu", { method: "POST" });
+                      onRefreshJob?.();
+                    }}
+                    className="flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 text-[11px] text-white hover:bg-emerald-500"
+                  >
+                    <Play className="h-3 w-3" /> 继续
+                  </button>
+                )}
+                {(cpuLane.status === "running" || cpuLane.status === "paused") && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await apiFetch("/api/jobs/cancel?lane=cpu", { method: "POST" });
+                      onRefreshJob?.();
+                    }}
+                    className="flex items-center gap-1 rounded bg-rose-600/85 px-2 py-1 text-[11px] text-white hover:bg-rose-500"
+                  >
+                    <Square className="h-3 w-3" /> 停止（已完成部分保留可撤销）
+                  </button>
+                )}
+              </div>
+            </div>
+            {(cpuLane.progress?.total || 0) > 0 && (
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                <div
+                  className="h-full rounded-full bg-sky-500 transition-all"
+                  style={{
+                    width: `${Math.min(100, Math.round(((cpuLane.progress?.done || 0) / Math.max(1, cpuLane.progress?.total || 1)) * 100))}%`,
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Dry-Run Sample Estimation Summary */}
+        {compPreview && (
+          <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-3 text-zinc-300">
+                <span>
+                  候选大图 <b className="text-white">{compPreview.total_candidates.toLocaleString()}</b> 张 (
+                  {formatBytes(compPreview.total_candidate_bytes)})
+                </span>
+                <span>
+                  抽测 <b className="text-sky-300">{compPreview.sampled}</b> 张 → 通过门禁{" "}
+                  <b className="text-emerald-300">{compPreview.passed_count}</b> / 跳过{" "}
+                  <b className="text-zinc-400">{compPreview.skipped_count}</b>
+                </span>
+                <span>
+                  预计总释放{" "}
+                  <b className="text-emerald-300">
+                    {formatBytes(compPreview.estimated_total_saved_bytes)} (
+                    {(compPreview.estimated_saving_ratio * 100).toFixed(1)}%)
+                  </b>
+                </span>
+                {compPreview.passed_count > 0 && (
+                  <span className="font-mono text-[11px] text-sky-300">
+                    实测均 SSIM {compPreview.avg_ssim} (最低 {compPreview.min_ssim_seen}) · PSNR {compPreview.avg_psnr} dB
+                  </span>
+                )}
+              </div>
+              {Array.isArray(compPreview.items) && compPreview.items.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowPreviewRows((v) => !v)}
+                  className="text-[11px] text-sky-400 hover:text-sky-300"
+                >
+                  {showPreviewRows ? "收起抽测明细" : `查看 ${compPreview.items.length} 张抽测明细`}
+                </button>
+              )}
+            </div>
+
+            {compPreview.skipped_reasons && Object.keys(compPreview.skipped_reasons).length > 0 && (
+              <div className="flex flex-wrap gap-1.5 text-[10px]">
+                {Object.entries(compPreview.skipped_reasons).map(([k, cnt]) => (
+                  <span key={k} className="rounded bg-zinc-900 px-1.5 py-0.5 text-zinc-400">
+                    {SKIP_REASON_LABELS[k] || k}: {String(cnt)}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {showPreviewRows && Array.isArray(compPreview.items) && (
+              <div className="max-h-56 overflow-y-auto rounded border border-zinc-800/80">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="sticky top-0 bg-zinc-900 text-zinc-400">
+                    <tr>
+                      <th className="px-2 py-1">文件名</th>
+                      <th className="px-2 py-1">分辨率</th>
+                      <th className="px-2 py-1">体积变化</th>
+                      <th className="px-2 py-1">画质 SSIM / PSNR</th>
+                      <th className="px-2 py-1">结论</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800/70">
+                    {compPreview.items.map((it: any) => (
+                      <tr key={it.id} className="hover:bg-zinc-900/50">
+                        <td className="max-w-44 truncate px-2 py-1 text-zinc-200" title={it.path}>
+                          {it.filename}
+                        </td>
+                        <td className="px-2 py-1 font-mono text-zinc-400">
+                          {it.width}×{it.height}
+                          {it.downscaled ? ` → ${it.new_width}×${it.new_height}` : ""}
+                        </td>
+                        <td className="px-2 py-1 font-mono">
+                          {it.status === "ok" ? (
+                            <span className="text-emerald-300">
+                              {formatBytes(it.orig_bytes)} → {formatBytes(it.new_bytes)} (-
+                              {(it.saving_ratio * 100).toFixed(0)}%)
+                            </span>
+                          ) : (
+                            <span className="text-zinc-500">{formatBytes(it.orig_bytes)}</span>
+                          )}
+                        </td>
+                        <td className="px-2 py-1 font-mono text-zinc-300">
+                          {it.status === "ok"
+                            ? `${it.ssim} (块${it.min_block_ssim}) / ${it.psnr}dB`
+                            : it.ssim > 0 && it.ssim < 1
+                            ? `${it.ssim} / ${it.psnr}dB`
+                            : "-"}
+                        </td>
+                        <td className="px-2 py-1">
+                          {it.status === "ok" ? (
+                            <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                              ✓ {it.used_quality}
+                            </span>
+                          ) : (
+                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                              {SKIP_REASON_LABELS[it.reason] || it.reason}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* History & Undo */}
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
         <h2 className="mb-3 text-sm font-semibold text-zinc-200">历史导出与隔离记录</h2>
@@ -337,13 +853,13 @@ export const ExportPage: React.FC = () => {
                   <div className="text-[11px] text-zinc-500">{h.target_dir}</div>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  {h.mode === "quarantine" && h.manifest_path && (
+                  {(h.mode === "quarantine" || h.mode === "compress") && h.manifest_path && (
                     <button
                       disabled={busy}
                       onClick={() => undoBatch(h)}
                       className="flex items-center gap-1 rounded bg-amber-600/80 px-2.5 py-1 text-white hover:bg-amber-500 disabled:opacity-40"
                     >
-                      <RotateCcw className="h-3.5 w-3.5" /> 撤销恢复原位
+                      <RotateCcw className="h-3.5 w-3.5" /> {h.mode === "compress" ? "撤销恢复原图" : "撤销恢复原位"}
                     </button>
                   )}
                   <button
