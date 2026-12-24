@@ -56,6 +56,7 @@ class CompressOptions:
     allow_lossless_fallback: bool = True
     user_statuses: list[str] | None = None  # None -> ['unreviewed', 'keep', 'ignore'] (all non-trash)
     categories: list[str] | None = None
+    image_ids: list[int] | None = None  # Explicit target pool (manual selection or resolved gallery filter)
     min_dim: int = 0  # optional minimum max(w, h) filter
     workers: int = 6
 
@@ -366,6 +367,8 @@ def _compute_target_size(
 def evaluate_and_compress_one(
     row: dict[str, Any],
     opts: CompressOptions,
+    *,
+    return_best_even_if_rejected: bool = False,
 ) -> dict[str, Any]:
     """
     Evaluate a single image in memory against safety guards + quality gates.
@@ -406,7 +409,7 @@ def evaluate_and_compress_one(
         st = src.stat()
         orig_bytes = int(st.st_size)
         base_info["orig_bytes"] = orig_bytes
-        if orig_bytes < opts.min_size_bytes:
+        if opts.min_size_bytes > 0 and orig_bytes < opts.min_size_bytes:
             base_info["reason"] = "below_min_size"
             return base_info
 
@@ -500,12 +503,20 @@ def evaluate_and_compress_one(
             best_q_label = ""
             best_ext = ".webp" if eff_fmt in ("webp", "webp_lossless") else (".png" if eff_fmt == "png" else ".jpg")
             reject_reason = "saving_too_small"
+            fallback_cand: tuple[bytes, tuple[float, float, float], str, str] | None = None
 
             def _try_candidate(enc_fmt: str, q: int, lossless: bool, label: str, ext_out: str) -> bool:
-                nonlocal best_bytes, best_metrics, best_q_label, best_ext, reject_reason
+                nonlocal best_bytes, best_metrics, best_q_label, best_ext, reject_reason, fallback_cand
                 enc = _encode_candidate(work_im, enc_fmt, q, meta, lossless=lossless, subsampling=jpeg_subsamp)
                 if len(enc) > max_allowed_bytes:
                     reject_reason = "saving_too_small"
+                    if return_best_even_if_rejected and fallback_cand is None:
+                        if lossless or enc_fmt == "png":
+                            fallback_cand = (enc, (1.0, 1.0, 99.9), label, ext_out)
+                        else:
+                            with Image.open(io.BytesIO(enc)) as dec_f:
+                                cand_f = np.asarray(dec_f.convert(work_im.mode), dtype=np.uint8)
+                            fallback_cand = (enc, _eval_perceptual_quality(ref_eval, cand_f), label, ext_out)
                     return False
                 if lossless or enc_fmt == "png":
                     best_bytes = enc
@@ -524,6 +535,8 @@ def evaluate_and_compress_one(
                     return True
                 reject_reason = "quality_below_gate"
                 best_metrics = (ms, mbs, psnr)
+                if return_best_even_if_rejected:
+                    fallback_cand = (enc, (ms, mbs, psnr), label, ext_out)
                 return False
 
             if eff_fmt == "webp_lossless":
@@ -548,6 +561,21 @@ def evaluate_and_compress_one(
                 base_info["ssim"] = best_metrics[0]
                 base_info["min_block_ssim"] = best_metrics[1]
                 base_info["psnr"] = best_metrics[2]
+                if return_best_even_if_rejected and fallback_cand is not None:
+                    fb_bytes, fb_metrics, fb_label, fb_ext = fallback_cand
+                    base_info.update(
+                        {
+                            "new_bytes": len(fb_bytes),
+                            "saving_ratio": round((orig_bytes - len(fb_bytes)) / max(1, orig_bytes), 4),
+                            "ssim": fb_metrics[0],
+                            "min_block_ssim": fb_metrics[1],
+                            "psnr": fb_metrics[2],
+                            "used_format": eff_fmt,
+                            "used_ext": fb_ext,
+                            "used_quality": f"{fb_label}（未过门禁）",
+                            "encoded_bytes": fb_bytes,
+                        }
+                    )
                 return base_info
 
             new_sz = len(best_bytes)
@@ -574,8 +602,46 @@ def evaluate_and_compress_one(
 
 
 def _query_candidates(db: Database, opts: CompressOptions) -> list[dict[str, Any]]:
-    where = ["corrupted = 0", "is_animated = 0", "file_size >= ?"]
-    params: list[Any] = [int(opts.min_size_bytes)]
+    # Targeted mode: explicit image_ids from manual selection or resolved Gallery filter
+    if opts.image_ids is not None:
+        unique_ids = sorted({int(i) for i in opts.image_ids if int(i) > 0})
+        if not unique_ids:
+            return []
+        collected: list[dict[str, Any]] = []
+        extra_where = ["corrupted = 0", "is_animated = 0"]
+        extra_params: list[Any] = []
+        if opts.min_size_bytes > 0:
+            extra_where.append("file_size >= ?")
+            extra_params.append(int(opts.min_size_bytes))
+        if opts.min_dim > 0:
+            extra_where.append("MAX(width, height) >= ?")
+            extra_params.append(int(opts.min_dim))
+        if opts.skip_ai_meta:
+            extra_where.append("has_ai_meta = 0")
+        extra_sql = " AND ".join(extra_where)
+        with db.read() as conn:
+            for start in range(0, len(unique_ids), 900):
+                chunk = unique_ids[start : start + 900]
+                ph = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"""
+                    SELECT id, path, filename, file_size, width, height, aspect_ratio,
+                           real_ext, is_animated, has_ai_meta, primary_category,
+                           blake3_hash, info_score, bloat_ratio, waste_score
+                    FROM images
+                    WHERE id IN ({ph}) AND {extra_sql}
+                    """,
+                    [*chunk, *extra_params],
+                ).fetchall()
+                collected.extend(dict(r) for r in rows)
+        collected.sort(key=lambda r: (-int(r["file_size"]), int(r["id"])))
+        return collected
+
+    where = ["corrupted = 0", "is_animated = 0"]
+    params: list[Any] = []
+    if opts.min_size_bytes > 0:
+        where.append("file_size >= ?")
+        params.append(int(opts.min_size_bytes))
 
     statuses = opts.user_statuses if opts.user_statuses else ["unreviewed", "keep", "ignore"]
     ph_st = ",".join("?" * len(statuses))

@@ -74,3 +74,8 @@ export function originalUrl(id: number, opts?: { download?: boolean; compat?: bo
 export function sampleItemImgUrl(itemId: number): string {
   return buildMediaUrl(`/api/samples/items/${itemId}/image`);
 }
+
+export function authMediaUrl(path: string): string {
+  if (!path) return "";
+  return buildMediaUrl(path);
+}

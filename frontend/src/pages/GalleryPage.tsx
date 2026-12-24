@@ -18,6 +18,7 @@ import {
   ThumbsUp,
   ThumbsDown,
   Unlink,
+  Gauge,
 } from "lucide-react";
 import { apiFetch, thumbUrl } from "../api";
 import { CategoryTrainerModal } from "../components/CategoryTrainerModal";
@@ -25,6 +26,7 @@ import { LightboxModal } from "../components/LightboxModal";
 import { NsfwTrainerModal } from "../components/NsfwTrainerModal";
 import {
   CATEGORY_LABELS,
+  CompressTarget,
   EDITABLE_CATEGORIES,
   formatBytes,
   formatMtime,
@@ -44,6 +46,7 @@ interface Props {
   onConsumeInitialFilters?: () => void;
   backToClustersLabel?: string | null;
   onBackToClusters?: () => void;
+  onSendToCompress?: (target: CompressTarget) => void;
 }
 
 const GALLERY_PAGE_SIZE_KEY = "qqvault_gallery_page_size";
@@ -55,6 +58,7 @@ export const GalleryPage: React.FC<Props> = ({
   onConsumeInitialFilters,
   backToClustersLabel,
   onBackToClusters,
+  onSendToCompress,
 }) => {
   // Filters (initialize directly from initialFilters so the first query already uses deep-link filters)
   const [userStatus, setUserStatus] = useState<string>(() => initialFilters?.user_status || "all");
@@ -248,6 +252,53 @@ export const GalleryPage: React.FC<Props> = ({
     minSizeKb, minInfo, maxInfo, minAes, minDup, minWidth, maxWidth, minHeight, maxHeight,
     minAspect, maxAspect, orientation, mtimeFromDate, mtimeToDate, preset, dupMode, clusterId, dupGroupId, ocrQuery,
   ]);
+
+  const sendSelectedToCompress = () => {
+    if (!onSendToCompress || selected.size === 0) return;
+    const ids = Array.from(selected);
+    const selBytes = items.reduce((acc, it) => (selected.has(it.id) ? acc + (it.file_size || 0) : acc), 0);
+    onSendToCompress({
+      mode: "ids",
+      ids,
+      count: ids.length,
+      totalBytes: selBytes,
+      summary: `图库手动勾选的 ${ids.length} 张指定图片`,
+    });
+  };
+
+  const sendFilterToCompress = () => {
+    if (!onSendToCompress || total <= 0) return;
+    if (semanticQuery.trim()) {
+      const ids = items.map((x) => x.id);
+      const sumB = items.reduce((acc, it) => acc + (it.file_size || 0), 0);
+      onSendToCompress({
+        mode: "ids",
+        ids,
+        count: ids.length,
+        totalBytes: sumB,
+        summary: `语义检索「${semanticQuery.trim()}」当前命中 ${ids.length} 张`,
+      });
+      return;
+    }
+    const parts: string[] = [];
+    if (clusterId != null) parts.push(`相似簇 #${clusterId}`);
+    if (dupGroupId != null) parts.push(`重复组 #${dupGroupId}`);
+    if (userStatus !== "all") parts.push(`状态:${STATUS_LABELS[userStatus]?.label || userStatus}`);
+    if (categories.length) parts.push(`大类:${categories.map((c) => CATEGORY_LABELS[c] || c).join("/")}`);
+    if (includeTags.length) parts.push(`含Tag:${includeTags.slice(0, 3).join(",")}`);
+    if (minSizeKb !== "") parts.push(`≥${minSizeKb}KB`);
+    if (minWidth !== "" || maxWidth !== "" || minHeight !== "" || maxHeight !== "") parts.push("自定义尺寸");
+    if (mtimeFromDate || mtimeToDate) parts.push(`时间:${mtimeFromDate || ".."}~${mtimeToDate || ".."}`);
+    if (ocrQuery.trim()) parts.push(`OCR:${ocrQuery.trim()}`);
+    if (preset) parts.push(`预设:${preset}`);
+    onSendToCompress({
+      mode: "filter",
+      filter: buildActiveFilterPayload(),
+      count: total,
+      totalBytes,
+      summary: parts.length > 0 ? `图库筛选（${parts.join(" · ")}）` : "图库当前全部命中图片",
+    });
+  };
 
   const fetchImages = useCallback(async () => {
     fetchAbortRef.current?.abort();
@@ -1156,6 +1207,16 @@ export const GalleryPage: React.FC<Props> = ({
               >
                 {bulkFilterBusy ? "正在全量归类..." : `全量归类当前 ${total.toLocaleString()} 张`}
               </button>
+              {onSendToCompress && (
+                <button
+                  type="button"
+                  onClick={sendFilterToCompress}
+                  title="把当前多维筛选命中的所有图片（含翻页外）送往画质门禁批量瘦身"
+                  className="flex w-full items-center justify-center gap-1 rounded border border-sky-500/40 bg-sky-600/20 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-600/35"
+                >
+                  <Gauge className="h-3 w-3" /> 送去画质瘦身（当前 {total.toLocaleString()} 张）
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1301,6 +1362,15 @@ export const GalleryPage: React.FC<Props> = ({
             >
               全选本页
             </button>
+            {onSendToCompress && total > 0 && selected.size === 0 && (
+              <button
+                onClick={sendFilterToCompress}
+                title="把当前多维筛选命中的全部图片送往「画质门禁批量瘦身」（先预览，可一键撤销）"
+                className="flex items-center gap-1 rounded border border-sky-500/40 bg-sky-600/20 px-2 py-1 font-medium text-sky-200 hover:bg-sky-600/35"
+              >
+                <Gauge className="h-3.5 w-3.5" /> 瘦身当前筛选 ({total.toLocaleString()})
+              </button>
+            )}
             {clusterId !== null && (
               <>
                 <button
@@ -1366,6 +1436,15 @@ export const GalleryPage: React.FC<Props> = ({
                 >
                   <RotateCcw className="h-3.5 w-3.5" /> 重置
                 </button>
+                {onSendToCompress && (
+                  <button
+                    onClick={sendSelectedToCompress}
+                    title={`将手动勾选的 ${selected.size} 张图送往「画质门禁批量瘦身」（支持预演、降分辨率与一键撤销）`}
+                    className="flex items-center gap-1 rounded bg-sky-600 px-2.5 py-1 font-medium text-white hover:bg-sky-500"
+                  >
+                    <Gauge className="h-3.5 w-3.5" /> 画质瘦身 ({selected.size})
+                  </button>
+                )}
                 <div className="flex items-center gap-1 rounded-lg border border-indigo-500/30 bg-indigo-950/20 px-1.5 py-0.5">
                   <span className="text-[10px] text-indigo-300">改大类:</span>
                   <select

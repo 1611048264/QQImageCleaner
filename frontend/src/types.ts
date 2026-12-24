@@ -207,6 +207,15 @@ export function formatMtimeShort(mtime?: number | null): string {
 }
 
 /** Format a modification-time span for cluster / duplicate group cards. */
+export interface CompressTarget {
+  mode: "ids" | "filter";
+  ids?: number[];
+  filter?: Record<string, any>;
+  count: number;
+  totalBytes?: number;
+  summary: string;
+}
+
 export function formatMtimeRange(minMtime?: number | null, maxMtime?: number | null): string {
   const sMax = formatMtimeShort(maxMtime);
   const sMin = formatMtimeShort(minMtime);

@@ -13,6 +13,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,7 @@ from backend.pipeline.category_trainer import (
 )
 from backend.pipeline.compressor import (
     CompressOptions,
+    evaluate_and_compress_one,
     preview_compress_sample,
     run_compress_batch_pipeline,
     undo_compress_batch,
@@ -653,7 +655,7 @@ class UndoReq(BaseModel):
 
 class CompressReq(BaseModel):
     backup_dir: str = ""
-    min_size_mb: float = Field(default=2.0, ge=0.05, le=200.0)
+    min_size_mb: float = Field(default=2.0, ge=0.0, le=200.0)
     target_format: str = "webp"  # webp | jpeg | keep_format | webp_lossless
     min_ssim: float = Field(default=0.985, ge=0.90, le=1.0)
     min_psnr: float = Field(default=38.0, ge=25.0, le=60.0)
@@ -664,8 +666,37 @@ class CompressReq(BaseModel):
     allow_lossless_fallback: bool = True
     user_statuses: list[str] | None = None
     categories: list[str] | None = None
+    image_ids: list[int] | None = None
+    gallery_filter: dict[str, Any] | None = None
     min_dim: int = Field(default=0, ge=0, le=20000)
     sample_limit: int = Field(default=20, ge=4, le=60)
+
+
+class CompressCompareReq(BaseModel):
+    image_id: int
+    target_format: str = "webp"  # webp | jpeg | keep_format | webp_lossless
+    min_ssim: float = Field(default=0.985, ge=0.90, le=1.0)
+    min_psnr: float = Field(default=38.0, ge=25.0, le=60.0)
+    min_saving_ratio: float = Field(default=0.20, ge=0.05, le=0.90)
+    max_long_edge: int = Field(default=0, ge=0, le=16384)
+    protect_long_strips: bool = True
+    skip_ai_meta: bool = True
+    allow_lossless_fallback: bool = True
+
+
+_COMPARE_BLOB_LOCK = threading.Lock()
+_COMPARE_BLOB_CACHE: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+_COMPARE_BLOB_MAX = 10
+
+
+def _put_compare_blob(data: bytes, media_type: str) -> str:
+    tok = uuid.uuid4().hex
+    with _COMPARE_BLOB_LOCK:
+        _COMPARE_BLOB_CACHE[tok] = (data, media_type)
+        _COMPARE_BLOB_CACHE.move_to_end(tok)
+        while len(_COMPARE_BLOB_CACHE) > _COMPARE_BLOB_MAX:
+            _COMPARE_BLOB_CACHE.popitem(last=False)
+    return tok
 
 
 # =====================================================================
@@ -2174,11 +2205,54 @@ def api_quarantine(req: QuarantineReq) -> dict[str, Any]:
     return quarantine_trash_images(db, quarantine_dir=req.quarantine_dir, dry_run=req.dry_run)
 
 
-def _build_compress_options(req: CompressReq, cfg: Any) -> CompressOptions:
+def _resolve_compress_target_ids(db: Database, req: CompressReq) -> list[int] | None:
+    if req.image_ids is not None:
+        return [int(i) for i in req.image_ids if int(i) > 0]
+    if isinstance(req.gallery_filter, dict) and len(req.gallery_filter) > 0:
+        gf = req.gallery_filter
+        return db.query_matching_image_ids(
+            user_status=gf.get("user_status"),
+            categories=gf.get("categories"),
+            nsfw_ratings=gf.get("nsfw_ratings"),
+            nsfw_mediums=gf.get("nsfw_mediums"),
+            include_tags=gf.get("include_tags"),
+            include_tags_mode=str(gf.get("include_tags_mode") or "AND"),
+            exclude_tags=gf.get("exclude_tags"),
+            min_size=gf.get("min_size"),
+            max_size=gf.get("max_size"),
+            min_info=gf.get("min_info"),
+            max_info=gf.get("max_info"),
+            min_aesthetic=gf.get("min_aesthetic"),
+            min_dim=gf.get("min_dim"),
+            max_dim=gf.get("max_dim"),
+            min_width=gf.get("min_width"),
+            max_width=gf.get("max_width"),
+            min_height=gf.get("min_height"),
+            max_height=gf.get("max_height"),
+            min_aspect=gf.get("min_aspect"),
+            max_aspect=gf.get("max_aspect"),
+            orientation=gf.get("orientation"),
+            mtime_from=gf.get("mtime_from"),
+            mtime_to=gf.get("mtime_to"),
+            min_dup_count=gf.get("min_dup_count"),
+            cluster_id=gf.get("cluster_id"),
+            dup_group_id=gf.get("dup_group_id"),
+            primary_only=bool(gf.get("primary_only", False)),
+            only_duplicates=bool(gf.get("only_duplicates", False)),
+            only_extra_duplicates=bool(gf.get("only_extra_duplicates", False)),
+            preset=gf.get("preset"),
+            ocr_query=gf.get("ocr_query"),
+        )
+    return None
+
+
+def _build_compress_options(db: Database, req: CompressReq, cfg: Any) -> CompressOptions:
     fmt = req.target_format if req.target_format in ("webp", "jpeg", "keep_format", "webp_lossless") else "webp"
     valid_st = [s for s in (req.user_statuses or []) if s in ("unreviewed", "keep", "ignore", "trash")]
+    target_ids = _resolve_compress_target_ids(db, req)
+    min_bytes = 0 if req.min_size_mb <= 0 else max(10_240, int(round(req.min_size_mb * 1024 * 1024)))
     return CompressOptions(
-        min_size_bytes=max(10_240, int(round(req.min_size_mb * 1024 * 1024))),
+        min_size_bytes=min_bytes,
         target_format=fmt,
         min_ssim=float(req.min_ssim),
         min_psnr=float(req.min_psnr),
@@ -2189,6 +2263,7 @@ def _build_compress_options(req: CompressReq, cfg: Any) -> CompressOptions:
         allow_lossless_fallback=bool(req.allow_lossless_fallback),
         user_statuses=valid_st or None,
         categories=[c for c in (req.categories or []) if c] or None,
+        image_ids=target_ids,
         min_dim=max(0, int(req.min_dim)),
         workers=max(2, min(10, int(getattr(cfg, "scan_workers", 6) or 6))),
     )
@@ -2198,8 +2273,72 @@ def _build_compress_options(req: CompressReq, cfg: Any) -> CompressOptions:
 def api_compress_preview(req: CompressReq) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
     cfg = load_config()
-    opts = _build_compress_options(req, cfg)
+    opts = _build_compress_options(db, req, cfg)
     return preview_compress_sample(db, opts, sample_limit=req.sample_limit)
+
+
+@app.post("/api/compress/compare")
+def api_compress_compare(req: CompressCompareReq) -> dict[str, Any]:
+    """Encode a single image in memory and return metrics + temporary blob URL for visual before/after comparison."""
+    db, _, _ = ctx.ensure_ready()
+    with db.read() as conn:
+        row = conn.execute(
+            """
+            SELECT id, path, filename, file_size, width, height, aspect_ratio,
+                   real_ext, is_animated, has_ai_meta, primary_category,
+                   blake3_hash, info_score, bloat_ratio, waste_score
+            FROM images WHERE id=? AND corrupted=0
+            """,
+            (int(req.image_id),),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="图片不存在或已失效")
+
+    fmt = req.target_format if req.target_format in ("webp", "jpeg", "keep_format", "webp_lossless") else "webp"
+    opts = CompressOptions(
+        min_size_bytes=0,
+        target_format=fmt,
+        min_ssim=float(req.min_ssim),
+        min_psnr=float(req.min_psnr),
+        min_saving_ratio=float(req.min_saving_ratio),
+        max_long_edge=max(0, int(req.max_long_edge)),
+        protect_long_strips=bool(req.protect_long_strips),
+        skip_ai_meta=bool(req.skip_ai_meta),
+        allow_lossless_fallback=bool(req.allow_lossless_fallback),
+        workers=1,
+    )
+    res = evaluate_and_compress_one(dict(row), opts, return_best_even_if_rejected=True)
+    enc_bytes: bytes | None = res.pop("encoded_bytes", None)
+    res.pop("orig_stat", None)
+
+    blob_url = ""
+    if enc_bytes:
+        ext = str(res.get("used_ext") or ".webp").lower()
+        mime = _IMAGE_MIME_MAP.get(ext, "image/webp")
+        tok = _put_compare_blob(enc_bytes, mime)
+        blob_url = f"/api/compress/compare-blob/{tok}"
+
+    return {
+        **res,
+        "has_preview_blob": bool(blob_url),
+        "compressed_url": blob_url,
+    }
+
+
+@app.get("/api/compress/compare-blob/{token}")
+def api_compress_compare_blob(token: str) -> Response:
+    with _COMPARE_BLOB_LOCK:
+        entry = _COMPARE_BLOB_CACHE.get(token)
+        if entry is not None:
+            _COMPARE_BLOB_CACHE.move_to_end(token)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="对比预览已过期，请重新试压")
+    data, media_type = entry
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 @app.post("/api/compress/run")
@@ -2210,7 +2349,7 @@ def api_compress_run(req: CompressReq) -> dict[str, Any]:
     if not bdir:
         raise HTTPException(status_code=400, detail="请先指定可撤销原图备份目录（可复用安全隔离区目录）")
     update_config({"default_quarantine_dir": bdir})
-    opts = _build_compress_options(req, cfg)
+    opts = _build_compress_options(db, req, cfg)
     try:
         return ctx.jobs.start(
             "compress",

@@ -24,7 +24,7 @@ import { ClustersPage } from "./pages/ClustersPage";
 import { SampleLabPage } from "./pages/SampleLabPage";
 import { PipelinePage } from "./pages/PipelinePage";
 import { ExportPage } from "./pages/ExportPage";
-import { JobState } from "./types";
+import { CompressTarget, JobState } from "./types";
 
 const IDLE_JOB: JobState = {
   job_id: null,
@@ -46,6 +46,7 @@ export const App: React.FC = () => {
   const [loginErr, setLoginErr] = useState<string>("");
   const [job, setJob] = useState<JobState>(IDLE_JOB);
   const [galleryInitFilters, setGalleryInitFilters] = useState<Record<string, any> | null>(null);
+  const [compressTarget, setCompressTarget] = useState<CompressTarget | null>(null);
 
   // Project / Library Switcher
   const [activeProject, setActiveProject] = useState<string>("default");
@@ -82,6 +83,7 @@ export const App: React.FC = () => {
     }
     setGalleryInitFilters(null);
     setGalleryBackToClusters(null);
+    setCompressTarget(null);
     setProjectEpoch((n) => n + 1);
   };
 
@@ -501,6 +503,10 @@ export const App: React.FC = () => {
             onConsumeInitialFilters={() => setGalleryInitFilters(null)}
             backToClustersLabel={galleryBackToClusters}
             onBackToClusters={() => navigateTab("clusters")}
+            onSendToCompress={(target) => {
+              setCompressTarget(target);
+              setTab("export");
+            }}
           />
         )}
         {clustersMounted && (
@@ -538,7 +544,21 @@ export const App: React.FC = () => {
         {tab === "pipeline" && (
           <PipelinePage key={`pip-${projectEpoch}`} job={job} privacyMode={privacyMode} onRefreshJob={pollJob} />
         )}
-        {tab === "export" && <ExportPage key={`exp-${projectEpoch}`} job={job} onRefreshJob={pollJob} />}
+        {tab === "export" && (
+          <ExportPage
+            key={`exp-${projectEpoch}`}
+            job={job}
+            onRefreshJob={pollJob}
+            compressTarget={compressTarget}
+            onClearCompressTarget={() => setCompressTarget(null)}
+            onBackToGallery={() => {
+              if (compressTarget?.mode === "filter" && compressTarget.filter) {
+                setGalleryInitFilters(compressTarget.filter);
+              }
+              setTab("gallery");
+            }}
+          />
+        )}
           </>
         )}
       </main>

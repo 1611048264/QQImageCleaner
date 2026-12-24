@@ -12,10 +12,22 @@ import {
   Pause,
   Square,
   Sparkles,
+  Crosshair,
+  ArrowLeft,
+  Eye,
 } from "lucide-react";
 import { apiFetch } from "../api";
+import { CompressCompareModal, CompareParams, CompareSampleRef } from "../components/CompressCompareModal";
 import { DirPickerModal } from "../components/DirPickerModal";
-import { CATEGORY_LABELS, EDITABLE_CATEGORIES, formatBytes, formatMtime, JobState, LaneState } from "../types";
+import {
+  CATEGORY_LABELS,
+  CompressTarget,
+  EDITABLE_CATEGORIES,
+  formatBytes,
+  formatMtime,
+  JobState,
+  LaneState,
+} from "../types";
 
 const HISTORY_MODE_LABELS: Record<string, string> = {
   quarantine: "安全隔离批次",
@@ -40,9 +52,18 @@ const SKIP_REASON_LABELS: Record<string, string> = {
 interface Props {
   job?: JobState;
   onRefreshJob?: () => void;
+  compressTarget?: CompressTarget | null;
+  onClearCompressTarget?: () => void;
+  onBackToGallery?: () => void;
 }
 
-export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
+export const ExportPage: React.FC<Props> = ({
+  job,
+  onRefreshJob,
+  compressTarget,
+  onClearCompressTarget,
+  onBackToGallery,
+}) => {
   const [sfwDir, setSfwDir] = useState(() => localStorage.getItem("qqvault_sfw_dir") || "");
   const [nsfwDir, setNsfwDir] = useState(() => localStorage.getItem("qqvault_nsfw_dir") || "");
   const [transferMode, setTransferMode] = useState<"hardlink" | "copy">("hardlink");
@@ -74,7 +95,22 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
   const [compPreviewBusy, setCompPreviewBusy] = useState<boolean>(false);
   const [compPreview, setCompPreview] = useState<any>(null);
   const [showPreviewRows, setShowPreviewRows] = useState<boolean>(false);
+  const [compareOpen, setCompareOpen] = useState<boolean>(false);
+  const [compareItems, setCompareItems] = useState<CompareSampleRef[]>([]);
+  const [compareIdx, setCompareIdx] = useState<number>(0);
   const prevCompStatusRef = useRef<string>("idle");
+  const compressSectionRef = useRef<HTMLDivElement>(null);
+
+  // When arriving with a targeted selection or filter from Gallery, remove size floor & scroll right to Channel 3
+  useEffect(() => {
+    if (!compressTarget) return;
+    setCompMinSizeMb(0);
+    setCompPreview(null);
+    const t = setTimeout(() => {
+      compressSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
+    return () => clearTimeout(t);
+  }, [compressTarget]);
 
   const cpuLane: LaneState | undefined = job?.lanes?.cpu;
   const compressRunning =
@@ -199,13 +235,7 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
   const buildCompressPayload = () => {
     const maxLongEdge =
       compMaxEdgePreset === "custom" ? Math.max(0, Number(compCustomEdge) || 0) : Number(compMaxEdgePreset) || 0;
-    const statuses =
-      compScope === "keep"
-        ? ["keep"]
-        : compScope === "unreviewed"
-        ? ["unreviewed"]
-        : ["unreviewed", "keep", "ignore"];
-    return {
+    const basePayload: Record<string, any> = {
       backup_dir: quarantineDir.trim(),
       min_size_mb: compMinSizeMb,
       target_format: compFormat,
@@ -216,10 +246,59 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
       protect_long_strips: compProtectLong,
       skip_ai_meta: compSkipAiMeta,
       allow_lossless_fallback: compLosslessFallback,
-      user_statuses: statuses,
-      categories: compCategories.length > 0 ? compCategories : null,
       sample_limit: 24,
     };
+    if (compressTarget?.mode === "ids" && compressTarget.ids && compressTarget.ids.length > 0) {
+      basePayload.image_ids = compressTarget.ids;
+    } else if (compressTarget?.mode === "filter" && compressTarget.filter) {
+      basePayload.gallery_filter = compressTarget.filter;
+    } else {
+      const statuses =
+        compScope === "keep"
+          ? ["keep"]
+          : compScope === "unreviewed"
+          ? ["unreviewed"]
+          : ["unreviewed", "keep", "ignore"];
+      basePayload.user_statuses = statuses;
+      basePayload.categories = compCategories.length > 0 ? compCategories : null;
+    }
+    return basePayload;
+  };
+
+  const currentCompareParams = (): CompareParams => ({
+    target_format: compFormat,
+    min_ssim: compMinSsim,
+    min_psnr: compMinPsnr,
+    min_saving_ratio: compMinSaving,
+    max_long_edge:
+      compMaxEdgePreset === "custom" ? Math.max(0, Number(compCustomEdge) || 0) : Number(compMaxEdgePreset) || 0,
+    protect_long_strips: compProtectLong,
+    skip_ai_meta: compSkipAiMeta,
+    allow_lossless_fallback: compLosslessFallback,
+  });
+
+  const openCompareModal = (list: CompareSampleRef[], startIndex = 0) => {
+    if (!list.length) return;
+    setCompareItems(list);
+    setCompareIdx(Math.max(0, Math.min(startIndex, list.length - 1)));
+    setCompareOpen(true);
+  };
+
+  const applyParamsFromCompare = (p: CompareParams) => {
+    setCompFormat(p.target_format);
+    setCompMinSsim(p.min_ssim);
+    setCompMinPsnr(p.min_psnr);
+    setCompMinSaving(p.min_saving_ratio);
+    if (p.max_long_edge === 0 || p.max_long_edge === 3840 || p.max_long_edge === 2560 || p.max_long_edge === 1920) {
+      setCompMaxEdgePreset(String(p.max_long_edge));
+    } else {
+      setCompMaxEdgePreset("custom");
+      setCompCustomEdge(p.max_long_edge);
+    }
+    setCompProtectLong(p.protect_long_strips);
+    setCompSkipAiMeta(p.skip_ai_meta);
+    setCompLosslessFallback(p.allow_lossless_fallback);
+    setCompPreview(null);
   };
 
   const runCompressPreview = async () => {
@@ -245,9 +324,13 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
     const maxEdge =
       compMaxEdgePreset === "custom" ? Math.max(0, Number(compCustomEdge) || 0) : Number(compMaxEdgePreset) || 0;
     const dimHint = maxEdge > 0 ? `，并将超大普通图长边降至 ≤ ${maxEdge}px` : "，保持原分辨率";
+    const scopeHint = compressTarget
+      ? `锁定范围：${compressTarget.summary}（约 ${compressTarget.count.toLocaleString()} 张）\n`
+      : "";
+    const sizeHint = compMinSizeMb <= 0 ? "不限体积" : `体积 ≥ ${compMinSizeMb} MB`;
     if (
       !window.confirm(
-        `确认启动后台全自动大图瘦身吗？\n\n条件：体积 ≥ ${compMinSizeMb} MB · 格式 ${compFormat} · 最低 SSIM ${compMinSsim}${dimHint}\n\n所有被替换的原图都会先安全移入备份目录（${quarantineDir}），支持 100% 一键撤销恢复！`
+        `确认启动后台全自动大图瘦身吗？\n\n${scopeHint}条件：${sizeHint} · 格式 ${compFormat} · 最低 SSIM ${compMinSsim}${dimHint}\n\n所有被替换的原图都会先安全移入备份目录（${quarantineDir}），支持 100% 一键撤销恢复！`
       )
     ) {
       return;
@@ -460,7 +543,10 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
       </div>
 
       {/* Quality-Gated Reversible Batch Compression */}
-      <div className="space-y-4 rounded-xl border border-sky-500/30 bg-zinc-900/70 p-5">
+      <div
+        ref={compressSectionRef}
+        className="space-y-4 rounded-xl border border-sky-500/30 bg-zinc-900/70 p-5"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="flex items-center gap-2 text-base font-semibold text-sky-300">
@@ -470,7 +556,71 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
               后台多核全自动试压并逐张验收 SSIM / 局部块 SSIM / PSNR，完整保留 EXIF、ICC 色彩、XMP 与原始修改时间；不达标自动升档或跳过，替换前的原图自动备份至隔离区目录，支持整批一键恢复
             </p>
           </div>
+          {!compressTarget && onBackToGallery && (
+            <button
+              type="button"
+              onClick={onBackToGallery}
+              className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-600/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-600/30"
+            >
+              <Crosshair className="h-3.5 w-3.5" /> 去图库手动挑图 / 按筛选精准瘦身
+            </button>
+          )}
         </div>
+
+        {/* Locked Targeted Scope Banner (Manual Selection or Gallery Filter) */}
+        {compressTarget && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/50 bg-sky-950/35 px-3.5 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-sky-100">
+              <Crosshair className="h-4 w-4 shrink-0 text-sky-400" />
+              <span className="font-semibold">
+                {compressTarget.mode === "ids" ? "已锁定手动选图范围：" : "已锁定图库筛选范围："}
+              </span>
+              <span className="text-sky-200">{compressTarget.summary}</span>
+              <span className="rounded bg-sky-500/25 px-2 py-0.5 font-mono text-[11px] text-sky-200">
+                {compressTarget.count.toLocaleString()} 张
+                {compressTarget.totalBytes ? ` · ${formatBytes(compressTarget.totalBytes)}` : ""}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {compressTarget.mode === "ids" && compressTarget.ids && compressTarget.ids.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    openCompareModal(
+                      compressTarget.ids!.slice(0, 60).map((id) => ({ id })),
+                      0
+                    )
+                  }
+                  className="flex items-center gap-1 rounded bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
+                >
+                  <Eye className="h-3 w-3" /> 直接对比画质
+                </button>
+              )}
+              {onBackToGallery && (
+                <button
+                  type="button"
+                  onClick={onBackToGallery}
+                  className="flex items-center gap-1 rounded bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                >
+                  <ArrowLeft className="h-3 w-3" /> 返回图库重选
+                </button>
+              )}
+              {onClearCompressTarget && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearCompressTarget();
+                    setCompMinSizeMb(2);
+                    setCompPreview(null);
+                  }}
+                  className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                >
+                  <X className="h-3 w-3" /> 清除锁定（切回按全库条件）
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 gap-3 text-xs md:grid-cols-2 lg:grid-cols-4">
           <label className="space-y-1">
@@ -480,6 +630,7 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
               onChange={(e) => setCompMinSizeMb(Number(e.target.value))}
               className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
             >
+              <option value={0}>不限体积（处理范围内全部图片）</option>
               <option value={0.5}>≥ 512 KB（全量深扫）</option>
               <option value={1}>≥ 1 MB（较全面）</option>
               <option value={2}>≥ 2 MB（推荐 · 抓虚胖大图）</option>
@@ -565,18 +716,27 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
             </div>
           </label>
 
-          <label className="space-y-1">
-            <span className="text-zinc-400">作用范围（审核状态）</span>
-            <select
-              value={compScope}
-              onChange={(e) => setCompScope(e.target.value as any)}
-              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
-            >
-              <option value="non_trash">全部非待删图片（未审 + 保留 + 忽略）</option>
-              <option value="keep">仅压缩已标记「保留」的图</option>
-              <option value="unreviewed">仅压缩「未审」图片</option>
-            </select>
-          </label>
+          {compressTarget ? (
+            <div className="flex flex-col justify-center rounded-lg border border-sky-500/25 bg-zinc-950/70 px-3 py-2 text-[11px] text-sky-200">
+              <div className="font-medium">当前作用范围：按上方图库锁定名单执行</div>
+              <div className="mt-0.5 text-[10px] text-zinc-400">
+                不会波及其他未选图片；如需改为全库规则，点上方「清除锁定」即可
+              </div>
+            </div>
+          ) : (
+            <label className="space-y-1">
+              <span className="text-zinc-400">作用范围（审核状态）</span>
+              <select
+                value={compScope}
+                onChange={(e) => setCompScope(e.target.value as any)}
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+              >
+                <option value="non_trash">全部非待删图片（未审 + 保留 + 忽略）</option>
+                <option value="keep">仅压缩已标记「保留」的图</option>
+                <option value="unreviewed">仅压缩「未审」图片</option>
+              </select>
+            </label>
+          )}
 
           <div className="flex flex-col justify-end gap-1.5 text-[11px] text-zinc-300">
             <label className="flex cursor-pointer items-center gap-1.5">
@@ -613,7 +773,8 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
           </div>
         </div>
 
-        {/* Optional Category Filter Chips */}
+        {/* Optional Category Filter Chips (only in full-library rule mode) */}
+        {!compressTarget && (
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
           <span className="text-zinc-400">限定大类（不选 = 全部大类）:</span>
           {EDITABLE_CATEGORIES.map((ck) => {
@@ -645,6 +806,7 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
             </button>
           )}
         </div>
+        )}
 
         {/* Action Buttons */}
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -756,13 +918,29 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
                 )}
               </div>
               {Array.isArray(compPreview.items) && compPreview.items.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowPreviewRows((v) => !v)}
-                  className="text-[11px] text-sky-400 hover:text-sky-300"
-                >
-                  {showPreviewRows ? "收起抽测明细" : `查看 ${compPreview.items.length} 张抽测明细`}
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const list: CompareSampleRef[] = compPreview.items.map((it: any) => ({
+                        id: it.id,
+                        filename: it.filename,
+                      }));
+                      const firstOk = compPreview.items.findIndex((it: any) => it.status === "ok");
+                      openCompareModal(list, firstOk >= 0 ? firstOk : 0);
+                    }}
+                    className="flex items-center gap-1 rounded bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
+                  >
+                    <Eye className="h-3.5 w-3.5" /> 压缩前后画质对比
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowPreviewRows((v) => !v)}
+                    className="text-[11px] text-sky-400 hover:text-sky-300"
+                  >
+                    {showPreviewRows ? "收起抽测明细" : `查看 ${compPreview.items.length} 张抽测明细`}
+                  </button>
+                </div>
               )}
             </div>
 
@@ -786,10 +964,11 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
                       <th className="px-2 py-1">体积变化</th>
                       <th className="px-2 py-1">画质 SSIM / PSNR</th>
                       <th className="px-2 py-1">结论</th>
+                      <th className="px-2 py-1 text-right">视觉对比</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/70">
-                    {compPreview.items.map((it: any) => (
+                    {compPreview.items.map((it: any, rowIdx: number) => (
                       <tr key={it.id} className="hover:bg-zinc-900/50">
                         <td className="max-w-44 truncate px-2 py-1 text-zinc-200" title={it.path}>
                           {it.filename}
@@ -825,6 +1004,20 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
                               {SKIP_REASON_LABELS[it.reason] || it.reason}
                             </span>
                           )}
+                        </td>
+                        <td className="px-2 py-1 text-right">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openCompareModal(
+                                compPreview.items.map((x: any) => ({ id: x.id, filename: x.filename })),
+                                rowIdx
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded bg-sky-600/25 px-2 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-600 hover:text-white"
+                          >
+                            <Eye className="h-3 w-3" /> 对比
+                          </button>
                         </td>
                       </tr>
                     ))}
@@ -876,6 +1069,16 @@ export const ExportPage: React.FC<Props> = ({ job, onRefreshJob }) => {
           </div>
         )}
       </div>
+
+      <CompressCompareModal
+        open={compareOpen}
+        items={compareItems}
+        initialIndex={compareIdx}
+        initialParams={currentCompareParams()}
+        skipReasonLabels={SKIP_REASON_LABELS}
+        onClose={() => setCompareOpen(false)}
+        onApplyParams={applyParamsFromCompare}
+      />
 
       <DirPickerModal
         open={pickerTarget !== null}
