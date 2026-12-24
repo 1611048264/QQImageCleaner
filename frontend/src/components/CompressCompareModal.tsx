@@ -26,6 +26,7 @@ export interface CompareParams {
   skip_ai_meta: boolean;
   allow_lossless_fallback: boolean;
   compress_animated_gif?: boolean;
+  speed_preset?: "fast" | "balanced";
 }
 
 export interface CompareSampleRef {
@@ -146,6 +147,7 @@ export const CompressCompareModal: React.FC<Props> = ({
           skip_ai_meta: p.skip_ai_meta,
           allow_lossless_fallback: p.allow_lossless_fallback,
           compress_animated_gif: Boolean(p.compress_animated_gif),
+          speed_preset: p.speed_preset || "fast",
         }),
       });
       if (seq !== reqSeqRef.current) return;

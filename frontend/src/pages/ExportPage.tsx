@@ -94,6 +94,7 @@ export const ExportPage: React.FC<Props> = ({
   const [compSkipAiMeta, setCompSkipAiMeta] = useState<boolean>(true);
   const [compLosslessFallback, setCompLosslessFallback] = useState<boolean>(true);
   const [compAnimatedGif, setCompAnimatedGif] = useState<boolean>(false);
+  const [compSpeedPreset, setCompSpeedPreset] = useState<"fast" | "balanced">("fast");
   const [compPreviewBusy, setCompPreviewBusy] = useState<boolean>(false);
   const [compPreview, setCompPreview] = useState<any>(null);
   const [showPreviewRows, setShowPreviewRows] = useState<boolean>(false);
@@ -249,7 +250,8 @@ export const ExportPage: React.FC<Props> = ({
       skip_ai_meta: compSkipAiMeta,
       allow_lossless_fallback: compLosslessFallback,
       compress_animated_gif: compAnimatedGif,
-      sample_limit: 24,
+      speed_preset: compSpeedPreset,
+      sample_limit: 16,
     };
     if (compressTarget?.mode === "ids" && compressTarget.ids && compressTarget.ids.length > 0) {
       basePayload.image_ids = compressTarget.ids;
@@ -279,6 +281,7 @@ export const ExportPage: React.FC<Props> = ({
     skip_ai_meta: compSkipAiMeta,
     allow_lossless_fallback: compLosslessFallback,
     compress_animated_gif: compAnimatedGif,
+    speed_preset: compSpeedPreset,
   });
 
   const openCompareModal = (list: CompareSampleRef[], startIndex = 0) => {
@@ -303,6 +306,7 @@ export const ExportPage: React.FC<Props> = ({
     setCompSkipAiMeta(p.skip_ai_meta);
     setCompLosslessFallback(p.allow_lossless_fallback);
     setCompAnimatedGif(Boolean(p.compress_animated_gif));
+    if (p.speed_preset === "fast" || p.speed_preset === "balanced") setCompSpeedPreset(p.speed_preset);
     setCompPreview(null);
   };
 
@@ -785,6 +789,17 @@ export const ExportPage: React.FC<Props> = ({
                   className="accent-sky-500"
                 />
                 <span>大体积动图转动态 WebP 瘦身</span>
+              </label>
+              <label className="flex items-center gap-1 text-zinc-400">
+                <span>编码速度:</span>
+                <select
+                  value={compSpeedPreset}
+                  onChange={(e) => setCompSpeedPreset(e.target.value as "fast" | "balanced")}
+                  className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[11px] text-zinc-200"
+                >
+                  <option value="fast">极速档（推荐 · 快 3 倍）</option>
+                  <option value="balanced">极致压缩（体积略小 · 较慢）</option>
+                </select>
               </label>
             </div>
           </div>

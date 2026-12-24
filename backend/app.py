@@ -665,6 +665,7 @@ class CompressReq(BaseModel):
     skip_ai_meta: bool = True
     allow_lossless_fallback: bool = True
     compress_animated_gif: bool = False
+    speed_preset: str = "fast"  # fast | balanced
     user_statuses: list[str] | None = None
     categories: list[str] | None = None
     image_ids: list[int] | None = None
@@ -684,6 +685,7 @@ class CompressCompareReq(BaseModel):
     skip_ai_meta: bool = True
     allow_lossless_fallback: bool = True
     compress_animated_gif: bool = False
+    speed_preset: str = "fast"  # fast | balanced
 
 
 _COMPARE_BLOB_LOCK = threading.Lock()
@@ -2264,6 +2266,8 @@ def _build_compress_options(db: Database, req: CompressReq, cfg: Any) -> Compres
     valid_st = [s for s in (req.user_statuses or []) if s in ("unreviewed", "keep", "ignore", "trash")]
     target_ids = _resolve_compress_target_ids(db, req)
     min_bytes = 0 if req.min_size_mb <= 0 else max(10_240, int(round(req.min_size_mb * 1024 * 1024)))
+    auto_cpu = max(4, min(16, (os.cpu_count() or 8) - 2))
+    spd = "balanced" if req.speed_preset == "balanced" else "fast"
     return CompressOptions(
         min_size_bytes=min_bytes,
         target_format=fmt,
@@ -2275,11 +2279,12 @@ def _build_compress_options(db: Database, req: CompressReq, cfg: Any) -> Compres
         skip_ai_meta=bool(req.skip_ai_meta),
         allow_lossless_fallback=bool(req.allow_lossless_fallback),
         compress_animated_gif=bool(req.compress_animated_gif),
+        speed_preset=spd,
         user_statuses=valid_st or None,
         categories=[c for c in (req.categories or []) if c] or None,
         image_ids=target_ids,
         min_dim=max(0, int(req.min_dim)),
-        workers=max(2, min(10, int(getattr(cfg, "scan_workers", 6) or 6))),
+        workers=max(4, min(16, max(int(getattr(cfg, "scan_workers", 6) or 6), auto_cpu))),
     )
 
 
@@ -2320,6 +2325,7 @@ def api_compress_compare(req: CompressCompareReq) -> dict[str, Any]:
         skip_ai_meta=bool(req.skip_ai_meta),
         allow_lossless_fallback=bool(req.allow_lossless_fallback),
         compress_animated_gif=bool(req.compress_animated_gif),
+        speed_preset="balanced" if req.speed_preset == "balanced" else "fast",
         workers=1,
     )
     res = evaluate_and_compress_one(dict(row), opts, return_best_even_if_rejected=True)
