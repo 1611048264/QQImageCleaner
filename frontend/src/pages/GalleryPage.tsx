@@ -28,6 +28,8 @@ import {
   CATEGORY_LABELS,
   CompressTarget,
   EDITABLE_CATEGORIES,
+  FORMAT_FILTER_OPTIONS,
+  FORMAT_LABELS,
   formatBytes,
   formatMtime,
   formatMtimeShort,
@@ -101,7 +103,14 @@ export const GalleryPage: React.FC<Props> = ({
   const [bulkFilterBusy, setBulkFilterBusy] = useState<boolean>(false);
   const [preset, setPreset] = useState<string>(() => initialFilters?.preset || "");
   const [dupMode, setDupMode] = useState<"all" | "only_dup" | "extra_dup" | "primary">("all");
-  const [compressMode, setCompressMode] = useState<"all" | "compressed" | "uncompressed">("all");
+  const [compressMode, setCompressMode] = useState<"all" | "compressed" | "uncompressed">(
+    () => (initialFilters?.compress_mode === "compressed" || initialFilters?.compress_mode === "uncompressed" ? initialFilters.compress_mode : "all")
+  );
+  const [formats, setFormats] = useState<string[]>(() => initialFilters?.formats || []);
+  const [extMismatch, setExtMismatch] = useState<boolean>(() => Boolean(initialFilters?.ext_mismatch));
+  const [animMode, setAnimMode] = useState<"all" | "static" | "animated">(
+    () => (initialFilters?.is_animated === true ? "animated" : initialFilters?.is_animated === false ? "static" : "all")
+  );
   const [clusterId, setClusterId] = useState<number | null>(() => initialFilters?.cluster_id ?? null);
   const [dupGroupId, setDupGroupId] = useState<number | null>(() => initialFilters?.dup_group_id ?? null);
   const [semanticQuery, setSemanticQuery] = useState<string>("");
@@ -203,6 +212,16 @@ export const GalleryPage: React.FC<Props> = ({
     setNsfwMediums(initialFilters.nsfw_mediums || []);
     setIncludeTags(initialFilters.include_tags || []);
     setExcludeTags(initialFilters.exclude_tags || []);
+    setFormats(initialFilters.formats || []);
+    setExtMismatch(Boolean(initialFilters.ext_mismatch));
+    setAnimMode(
+      initialFilters.is_animated === true ? "animated" : initialFilters.is_animated === false ? "static" : "all"
+    );
+    setCompressMode(
+      initialFilters.compress_mode === "compressed" || initialFilters.compress_mode === "uncompressed"
+        ? initialFilters.compress_mode
+        : "all"
+    );
     setClusterId(initialFilters.cluster_id ?? null);
     setDupGroupId(initialFilters.dup_group_id ?? null);
     setSortBy(initialFilters.sort_by || "id");
@@ -245,6 +264,10 @@ export const GalleryPage: React.FC<Props> = ({
     else if (dupMode === "extra_dup") payload.only_extra_duplicates = true;
     else if (dupMode === "primary") payload.primary_only = true;
     if (compressMode !== "all") payload.compress_mode = compressMode;
+    if (formats.length) payload.formats = formats;
+    if (extMismatch) payload.ext_mismatch = true;
+    if (animMode === "animated") payload.is_animated = true;
+    else if (animMode === "static") payload.is_animated = false;
     if (clusterId != null) payload.cluster_id = clusterId;
     if (dupGroupId != null) payload.dup_group_id = dupGroupId;
     if (ocrQuery.trim()) payload.ocr_query = ocrQuery.trim();
@@ -252,7 +275,8 @@ export const GalleryPage: React.FC<Props> = ({
   }, [
     userStatus, categories, nsfwRatings, nsfwMediums, includeTags, excludeTags, includeMode,
     minSizeKb, minInfo, maxInfo, minAes, minDup, minWidth, maxWidth, minHeight, maxHeight,
-    minAspect, maxAspect, orientation, mtimeFromDate, mtimeToDate, preset, dupMode, compressMode, clusterId, dupGroupId, ocrQuery,
+    minAspect, maxAspect, orientation, mtimeFromDate, mtimeToDate, preset, dupMode, compressMode,
+    formats, extMismatch, animMode, clusterId, dupGroupId, ocrQuery,
   ]);
 
   const sendSelectedToCompress = () => {
@@ -292,6 +316,10 @@ export const GalleryPage: React.FC<Props> = ({
     if (minWidth !== "" || maxWidth !== "" || minHeight !== "" || maxHeight !== "") parts.push("自定义尺寸");
     if (mtimeFromDate || mtimeToDate) parts.push(`时间:${mtimeFromDate || ".."}~${mtimeToDate || ".."}`);
     if (ocrQuery.trim()) parts.push(`OCR:${ocrQuery.trim()}`);
+    if (formats.length) parts.push(`格式:${formats.map((f) => FORMAT_LABELS[f] || f.toUpperCase()).join("/")}`);
+    if (extMismatch) parts.push("伪装/不符后缀");
+    if (animMode === "animated") parts.push("仅动图");
+    else if (animMode === "static") parts.push("仅静图");
     if (compressMode === "compressed") parts.push("仅已压缩");
     else if (compressMode === "uncompressed") parts.push("仅未压缩");
     if (preset) parts.push(`预设:${preset}`);
@@ -689,6 +717,9 @@ export const GalleryPage: React.FC<Props> = ({
     setPreset("");
     setDupMode("all");
     setCompressMode("all");
+    setFormats([]);
+    setExtMismatch(false);
+    setAnimMode("all");
     setClusterId(null);
     setDupGroupId(null);
     setSemanticQuery("");
@@ -847,6 +878,106 @@ export const GalleryPage: React.FC<Props> = ({
                 }`}
               >
                 {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Image Real Format & Animation Filter */}
+        <div className="mt-3 border-b border-zinc-800 pb-3">
+          <div className="mb-1.5 flex items-center justify-between gap-1">
+            <span className="font-medium text-zinc-400">图片真实格式（按文件头）</span>
+            {(formats.length > 0 || extMismatch || animMode !== "all") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFormats([]);
+                  setExtMismatch(false);
+                  setAnimMode("all");
+                  setPage(1);
+                }}
+                className="text-[10px] text-zinc-400 hover:text-white"
+              >
+                清除
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-4 gap-1">
+            {FORMAT_FILTER_OPTIONS.map((fk) => {
+              const active = formats.includes(fk);
+              return (
+                <button
+                  key={fk}
+                  type="button"
+                  onClick={() => toggleArr(formats, setFormats, fk)}
+                  className={`rounded py-1 text-center font-mono text-[10px] ${
+                    active ? "bg-violet-600 font-semibold text-white" : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800"
+                  }`}
+                >
+                  {FORMAT_LABELS[fk] || fk.toUpperCase()}
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-1.5 flex flex-wrap gap-1">
+            {(() => {
+              const losslessActive =
+                formats.length === 3 &&
+                formats.includes("png") &&
+                formats.includes("bmp") &&
+                formats.includes("tiff");
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFormats(losslessActive ? [] : ["png", "bmp", "tiff"]);
+                    setPage(1);
+                  }}
+                  title="一键筛选 PNG / BMP / TIFF 原生无损大图（最适合批量瘦身）"
+                  className={`rounded px-2 py-0.5 text-[10px] ${
+                    losslessActive
+                      ? "bg-violet-600 font-medium text-white"
+                      : "bg-zinc-900 text-violet-300 hover:bg-zinc-800"
+                  }`}
+                >
+                  原生无损 (PNG/BMP/TIFF)
+                </button>
+              );
+            })()}
+            <button
+              type="button"
+              onClick={() => {
+                setExtMismatch((v) => !v);
+                setPage(1);
+              }}
+              title="筛选文件名后缀与文件头真实格式不一致的图片（例如 .jpg 伪装的 GIF/PNG，或保留原后缀压成的 WebP）"
+              className={`rounded px-2 py-0.5 text-[10px] ${
+                extMismatch ? "bg-rose-600 font-medium text-white" : "bg-zinc-900 text-rose-300 hover:bg-zinc-800"
+              }`}
+            >
+              后缀与内容不符
+            </button>
+          </div>
+          <div className="mt-1.5 grid grid-cols-3 gap-1">
+            {(
+              [
+                ["all", "动静不限"],
+                ["static", "仅静图"],
+                ["animated", "仅动图"],
+              ] as const
+            ).map(([ak, albl]) => (
+              <button
+                key={ak}
+                type="button"
+                onClick={() => {
+                  setAnimMode(ak);
+                  setPage(1);
+                }}
+                className={`rounded py-1 text-center text-[10px] ${
+                  animMode === ak ? "bg-sky-600 font-medium text-white" : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800"
+                }`}
+              >
+                {albl}
               </button>
             ))}
           </div>
@@ -1625,6 +1756,7 @@ export const GalleryPage: React.FC<Props> = ({
               <option value="file_size">文件体积（当前）</option>
               <option value="orig_file_size">压缩前体积（原始大小）</option>
               <option value="saved_bytes">压缩节省体积（省最多优先）</option>
+              <option value="real_ext">按真实图片格式分组</option>
               <option value="width">宽度 X (像素)</option>
               <option value="height">高度 Y (像素)</option>
               <option value="aspect_ratio">长宽比 (X/Y)</option>
@@ -1833,9 +1965,42 @@ export const GalleryPage: React.FC<Props> = ({
                               <span className="truncate font-medium">
                                 {CATEGORY_LABELS[img.primary_category] || img.primary_category}
                               </span>
-                              <span className="shrink-0 font-mono text-[9px] text-zinc-400">
-                                {img.width}×{img.height}
-                              </span>
+                              <div className="flex shrink-0 items-center gap-1">
+                                {img.real_ext && (() => {
+                                  const extClean = img.real_ext.replace(/^\./, "").toUpperCase();
+                                  const extShort = extClean === "JPEG" ? "JPG" : extClean === "TIFF" ? "TIF" : extClean;
+                                  const dotI = img.filename.lastIndexOf(".");
+                                  const fnExt = dotI >= 0 ? img.filename.slice(dotI + 1).toUpperCase() : "";
+                                  const fnNorm = fnExt === "JPEG" ? "JPG" : fnExt === "TIFF" ? "TIF" : fnExt;
+                                  const isMis = Boolean(fnNorm && extShort && fnNorm !== extShort);
+                                  const fmtCls =
+                                    extShort === "PNG" || extShort === "BMP" || extShort === "TIF"
+                                      ? "bg-violet-500/20 text-violet-300"
+                                      : extShort === "WEBP"
+                                      ? "bg-emerald-500/20 text-emerald-300"
+                                      : extShort === "GIF"
+                                      ? "bg-amber-500/20 text-amber-300"
+                                      : "bg-zinc-800 text-zinc-400";
+                                  return (
+                                    <span
+                                      className={`rounded px-1 py-px font-mono text-[8px] font-semibold ${
+                                        isMis ? "bg-rose-500/25 text-rose-200" : fmtCls
+                                      }`}
+                                      title={
+                                        isMis
+                                          ? `真实格式 ${img.real_ext}（文件名后缀为 .${fnExt.toLowerCase()}）`
+                                          : `真实格式 ${img.real_ext}${img.is_animated ? " (动图)" : ""}`
+                                      }
+                                    >
+                                      {extShort}
+                                      {isMis ? "*" : ""}
+                                    </span>
+                                  );
+                                })()}
+                                <span className="font-mono text-[9px] text-zinc-400">
+                                  {img.width}×{img.height}
+                                </span>
+                              </div>
                             </div>
                             <div className="flex items-center justify-between gap-1 text-[9px] text-zinc-500">
                               <span className="shrink-0 font-mono" title={`修改时间: ${formatMtime(img.mtime)}`}>

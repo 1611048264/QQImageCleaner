@@ -20,6 +20,29 @@ STAGE_RAM = 1 << 4
 STAGE_OCR = 1 << 5
 STAGE_CLUSTERED = 1 << 6
 
+_FORMAT_GROUP_SQL = """(CASE
+    WHEN lower(i.real_ext) IN ('.jpg', '.jpeg', 'jpg', 'jpeg') THEN 'jpg'
+    WHEN lower(i.real_ext) IN ('.png', 'png') THEN 'png'
+    WHEN lower(i.real_ext) IN ('.webp', 'webp') THEN 'webp'
+    WHEN lower(i.real_ext) IN ('.gif', 'gif') THEN 'gif'
+    WHEN lower(i.real_ext) IN ('.bmp', 'bmp') THEN 'bmp'
+    WHEN lower(i.real_ext) IN ('.tif', '.tiff', 'tif', 'tiff') THEN 'tiff'
+    WHEN lower(i.real_ext) IN ('.avif', 'avif') THEN 'avif'
+    WHEN lower(i.real_ext) IN ('.heic', '.heif', 'heic', 'heif') THEN 'heic'
+    ELSE 'other'
+END)"""
+
+_EXT_MISMATCH_SQL = """(i.real_ext != '' AND (
+    (lower(i.real_ext) IN ('.jpg', '.jpeg') AND lower(i.filename) NOT LIKE '%.jpg' AND lower(i.filename) NOT LIKE '%.jpeg')
+    OR (lower(i.real_ext) = '.png' AND lower(i.filename) NOT LIKE '%.png')
+    OR (lower(i.real_ext) = '.webp' AND lower(i.filename) NOT LIKE '%.webp')
+    OR (lower(i.real_ext) = '.gif' AND lower(i.filename) NOT LIKE '%.gif')
+    OR (lower(i.real_ext) = '.bmp' AND lower(i.filename) NOT LIKE '%.bmp')
+    OR (lower(i.real_ext) IN ('.tif', '.tiff') AND lower(i.filename) NOT LIKE '%.tif' AND lower(i.filename) NOT LIKE '%.tiff')
+    OR (lower(i.real_ext) = '.avif' AND lower(i.filename) NOT LIKE '%.avif')
+    OR (lower(i.real_ext) IN ('.heic', '.heif') AND lower(i.filename) NOT LIKE '%.heic' AND lower(i.filename) NOT LIKE '%.heif')
+))"""
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS scan_roots (
@@ -265,6 +288,7 @@ class Database:
                     conn.execute(f"ALTER TABLE images ADD COLUMN {col_name} {col_def}")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_images_compressed ON images(compressed)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_images_orig_size ON images(orig_file_size DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_images_real_ext ON images(real_ext)")
             # Auto-heal static high-res camera MPO JPEGs / TIFFs previously mis-flagged as animated due to n_frames > 1
             conn.execute(
                 """
@@ -414,6 +438,8 @@ class Database:
         only_extra_duplicates: bool = False,
         only_corrupted: bool = False,
         is_animated: bool | None = None,
+        formats: list[str] | None = None,
+        ext_mismatch: bool = False,
         compress_mode: str | None = None,  # all | compressed | uncompressed
         ocr_query: str | None = None,
         preset: str | None = None,
@@ -571,6 +597,16 @@ class Database:
         if is_animated is not None:
             where.append("i.is_animated = ?")
             params.append(1 if is_animated else 0)
+        if formats:
+            clean_fmts = [f.strip().lower().lstrip(".") for f in formats if f and f.strip()]
+            norm_map = {"jpeg": "jpg", "tif": "tiff", "heif": "heic"}
+            clean_fmts = list(dict.fromkeys(norm_map.get(f, f) for f in clean_fmts))
+            if clean_fmts:
+                ph = ",".join("?" * len(clean_fmts))
+                where.append(f"{_FORMAT_GROUP_SQL} IN ({ph})")
+                params.extend(clean_fmts)
+        if ext_mismatch:
+            where.append(_EXT_MISMATCH_SQL)
         if compress_mode == "compressed":
             where.append("i.compressed = 1")
         elif compress_mode == "uncompressed":
@@ -648,6 +684,7 @@ class Database:
             "width": "i.width",
             "height": "i.height",
             "aspect_ratio": ar_expr,
+            "real_ext": _FORMAT_GROUP_SQL,
         }
         order_col = allowed_sorts.get(sort_by, "i.id")
         direction = "ASC" if sort_dir.lower() == "asc" else "DESC"
@@ -657,6 +694,8 @@ class Database:
                 if direction == "DESC"
                 else "i.dup_group_id ASC, i.is_primary_in_dup DESC, i.file_size DESC"
             )
+        elif sort_by == "real_ext":
+            order_clause = f"{_FORMAT_GROUP_SQL} {direction}, i.file_size DESC, i.id DESC"
         else:
             order_clause = f"{order_col} {direction}, i.id DESC"
 
@@ -1194,6 +1233,9 @@ class Database:
         primary_only: bool = False,
         only_duplicates: bool = False,
         only_extra_duplicates: bool = False,
+        is_animated: bool | None = None,
+        formats: list[str] | None = None,
+        ext_mismatch: bool = False,
         preset: str | None = None,
         compress_mode: str | None = None,
         ocr_query: str | None = None,
@@ -1231,6 +1273,9 @@ class Database:
             primary_only=primary_only,
             only_duplicates=only_duplicates,
             only_extra_duplicates=only_extra_duplicates,
+            is_animated=is_animated,
+            formats=formats,
+            ext_mismatch=ext_mismatch,
             preset=preset,
             compress_mode=compress_mode,
             ocr_query=ocr_query,
@@ -1337,6 +1382,36 @@ class Database:
                     """
                 ).fetchall()
             ]
+            by_format = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT
+                        {_FORMAT_GROUP_SQL} AS format,
+                        COUNT(*) AS count,
+                        COALESCE(SUM(i.file_size), 0) AS bytes,
+                        SUM(CASE WHEN i.is_animated = 1 THEN 1 ELSE 0 END) AS animated_count,
+                        SUM(CASE WHEN i.compressed = 1 THEN 1 ELSE 0 END) AS compressed_count
+                    FROM images i WHERE i.corrupted = 0
+                    GROUP BY format
+                    ORDER BY bytes DESC
+                    """
+                ).fetchall()
+            ]
+            format_highlights = conn.execute(
+                f"""
+                SELECT
+                    SUM(CASE WHEN {_FORMAT_GROUP_SQL} IN ('png', 'bmp', 'tiff') THEN 1 ELSE 0 END) AS lossless_count,
+                    COALESCE(SUM(CASE WHEN {_FORMAT_GROUP_SQL} IN ('png', 'bmp', 'tiff') THEN i.file_size ELSE 0 END), 0) AS lossless_bytes,
+                    SUM(CASE WHEN {_EXT_MISMATCH_SQL} THEN 1 ELSE 0 END) AS ext_mismatch_count,
+                    COALESCE(SUM(CASE WHEN {_EXT_MISMATCH_SQL} THEN i.file_size ELSE 0 END), 0) AS ext_mismatch_bytes,
+                    SUM(CASE WHEN i.is_animated = 1 THEN 1 ELSE 0 END) AS animated_count,
+                    COALESCE(SUM(CASE WHEN i.is_animated = 1 THEN i.file_size ELSE 0 END), 0) AS animated_bytes,
+                    SUM(CASE WHEN i.compressed = 1 THEN 1 ELSE 0 END) AS compressed_count,
+                    COALESCE(SUM(CASE WHEN i.compressed = 1 AND i.orig_file_size > i.file_size THEN i.orig_file_size - i.file_size ELSE 0 END), 0) AS compressed_saved_bytes
+                FROM images i WHERE i.corrupted = 0
+                """
+            ).fetchone()
             by_nsfw = [
                 dict(r)
                 for r in conn.execute(
@@ -1387,6 +1462,8 @@ class Database:
             "summary": dict(summary) if summary else {},
             "by_status": by_status,
             "by_category": by_category,
+            "by_format": by_format,
+            "format_highlights": dict(format_highlights) if format_highlights else {},
             "by_nsfw": by_nsfw,
             "presets": dict(presets) if presets else {},
             "months": months,

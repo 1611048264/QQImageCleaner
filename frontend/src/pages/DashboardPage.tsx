@@ -12,7 +12,7 @@ import {
   Flame,
 } from "lucide-react";
 import { apiFetch } from "../api";
-import { CATEGORY_LABELS, formatBytes, NSFW_MEDIUM_LABELS, NSFW_RATING_LABELS } from "../types";
+import { CATEGORY_LABELS, FORMAT_LABELS, formatBytes, NSFW_MEDIUM_LABELS, NSFW_RATING_LABELS } from "../types";
 
 interface Props {
   privacyMode: boolean;
@@ -325,6 +325,116 @@ export const DashboardPage: React.FC<Props> = ({ privacyMode, onJumpGallery, onJ
           </div>
         </div>
       </div>
+
+      {/* Real Image Format Breakdown (Magic-Byte Detected) */}
+      {(data?.by_format || []).length > 0 && (() => {
+        const fh = data?.format_highlights || {};
+        const fmtBarColors: Record<string, string> = {
+          png: "bg-violet-500",
+          jpg: "bg-sky-500",
+          webp: "bg-emerald-500",
+          gif: "bg-amber-500",
+          bmp: "bg-rose-500",
+          tiff: "bg-orange-500",
+          avif: "bg-teal-500",
+          heic: "bg-cyan-500",
+          other: "bg-zinc-500",
+        };
+        return (
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-200">图片真实格式占比（按文件头魔数识别 · 点击直达筛选）</h3>
+                <p className="mt-0.5 text-[11px] text-zinc-400">
+                  准确识别伪装后缀与无后缀文件；点击任意格式或下方快捷标签即可在图库浏览或一键送去瘦身
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {(fh.lossless_count || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpGallery({ formats: ["png", "bmp", "tiff"], sort_by: "file_size" })}
+                    className="rounded-lg border border-violet-500/40 bg-violet-500/15 px-2.5 py-1 font-medium text-violet-200 hover:bg-violet-500/25"
+                  >
+                    原生无损 PNG/BMP/TIFF：{Number(fh.lossless_count).toLocaleString()} 张 ({formatBytes(fh.lossless_bytes || 0)})
+                  </button>
+                )}
+                {(fh.animated_count || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpGallery({ is_animated: true, sort_by: "file_size" })}
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-medium text-amber-200 hover:bg-amber-500/25"
+                  >
+                    动图：{Number(fh.animated_count).toLocaleString()} 张 ({formatBytes(fh.animated_bytes || 0)})
+                  </button>
+                )}
+                {(fh.ext_mismatch_count || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpGallery({ ext_mismatch: true, sort_by: "file_size" })}
+                    className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-200 hover:bg-rose-500/25"
+                    title="文件名后缀与文件头真实格式不一致（例如 .jpg 伪装 GIF/PNG，或保留原后缀压缩后的 WebP）"
+                  >
+                    后缀与内容不符：{Number(fh.ext_mismatch_count).toLocaleString()} 张 ({formatBytes(fh.ext_mismatch_bytes || 0)})
+                  </button>
+                )}
+                {(fh.compressed_count || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpGallery({ compress_mode: "compressed", sort_by: "orig_file_size" })}
+                    className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 font-medium text-emerald-200 hover:bg-emerald-500/25"
+                  >
+                    已瘦身：{Number(fh.compressed_count).toLocaleString()} 张 (省 {formatBytes(fh.compressed_saved_bytes || 0)})
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+              {(data?.by_format || []).map((row: any) => {
+                const pct = Math.min(100, (row.bytes / totalBytes) * 100);
+                const barCls = fmtBarColors[row.format] || "bg-indigo-500";
+                const isLossless = row.format === "png" || row.format === "bmp" || row.format === "tiff";
+                return (
+                  <button
+                    key={row.format}
+                    type="button"
+                    onClick={() => onJumpGallery({ formats: [row.format], sort_by: "file_size" })}
+                    className="block w-full rounded-lg border border-zinc-800/70 bg-zinc-950/50 p-2.5 text-left transition hover:border-zinc-700 hover:bg-zinc-800/60"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono font-semibold text-zinc-100">
+                          {FORMAT_LABELS[row.format] || String(row.format).toUpperCase()}
+                        </span>
+                        {isLossless && (
+                          <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] text-violet-300">无损源</span>
+                        )}
+                        {(row.animated_count || 0) > 0 && (
+                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                            动图 {Number(row.animated_count).toLocaleString()}
+                          </span>
+                        )}
+                        {(row.compressed_count || 0) > 0 && (
+                          <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                            已瘦身 {Number(row.compressed_count).toLocaleString()}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-zinc-400">
+                        {Number(row.count).toLocaleString()} 张 · <strong className="text-zinc-200">{formatBytes(row.bytes)}</strong> ({pct.toFixed(1)}%)
+                      </span>
+                    </div>
+                    <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-zinc-800">
+                      <div className={`h-full rounded-full ${barCls}`} style={{ width: `${Math.max(1.5, pct)}%` }} />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

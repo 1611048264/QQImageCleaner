@@ -423,6 +423,8 @@ class ImageQueryReq(BaseModel):
     only_extra_duplicates: bool = False
     only_corrupted: bool = False
     is_animated: bool | None = None
+    formats: list[str] | None = None
+    ext_mismatch: bool = False
     compress_mode: str | None = None  # all | compressed | uncompressed
     ocr_query: str | None = None
     semantic_query: str | None = None
@@ -609,6 +611,9 @@ class BatchCategoryFilterReq(BaseModel):
     primary_only: bool = False
     only_duplicates: bool = False
     only_extra_duplicates: bool = False
+    is_animated: bool | None = None
+    formats: list[str] | None = None
+    ext_mismatch: bool = False
     preset: str | None = None
     compress_mode: str | None = None
     ocr_query: str | None = None
@@ -946,6 +951,8 @@ def query_images(req: ImageQueryReq) -> dict[str, Any]:
         only_extra_duplicates=req.only_extra_duplicates,
         only_corrupted=req.only_corrupted,
         is_animated=req.is_animated,
+        formats=req.formats,
+        ext_mismatch=req.ext_mismatch,
         compress_mode=req.compress_mode,
         ocr_query=req.ocr_query,
         preset=req.preset,
@@ -1573,6 +1580,9 @@ def api_batch_category_by_filter(req: BatchCategoryFilterReq) -> dict[str, Any]:
         primary_only=req.primary_only,
         only_duplicates=req.only_duplicates,
         only_extra_duplicates=req.only_extra_duplicates,
+        is_animated=req.is_animated,
+        formats=req.formats,
+        ext_mismatch=req.ext_mismatch,
         preset=req.preset,
         compress_mode=req.compress_mode,
         ocr_query=req.ocr_query,
@@ -2363,6 +2373,9 @@ def _resolve_compress_target_ids(db: Database, req: CompressReq) -> list[int] | 
             primary_only=bool(gf.get("primary_only", False)),
             only_duplicates=bool(gf.get("only_duplicates", False)),
             only_extra_duplicates=bool(gf.get("only_extra_duplicates", False)),
+            is_animated=gf.get("is_animated"),
+            formats=gf.get("formats"),
+            ext_mismatch=bool(gf.get("ext_mismatch", False)),
             preset=gf.get("preset"),
             compress_mode=gf.get("compress_mode"),
             ocr_query=gf.get("ocr_query"),

@@ -83,6 +83,20 @@ export const SOURCE_TYPE_LABELS: Record<string, string> = {
   other: "普通目录",
 };
 
+export const FORMAT_LABELS: Record<string, string> = {
+  jpg: "JPG",
+  png: "PNG",
+  webp: "WebP",
+  gif: "GIF",
+  bmp: "BMP",
+  tiff: "TIFF",
+  avif: "AVIF",
+  heic: "HEIC",
+  other: "其他",
+};
+
+export const FORMAT_FILTER_OPTIONS = ["jpg", "png", "webp", "gif", "bmp", "tiff", "avif", "other"] as const;
+
 export interface LaneState {
   lane?: string;
   job_id: string | null;
