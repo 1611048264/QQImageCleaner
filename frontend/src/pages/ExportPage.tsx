@@ -1,8 +1,14 @@
 import React, { useEffect, useState } from "react";
-import { Archive, ShieldAlert, Trash2, RotateCcw, FolderOpen, CheckCircle2 } from "lucide-react";
+import { Archive, ShieldAlert, Trash2, RotateCcw, FolderOpen, CheckCircle2, X } from "lucide-react";
 import { apiFetch } from "../api";
 import { DirPickerModal } from "../components/DirPickerModal";
-import { formatBytes } from "../types";
+import { formatBytes, formatMtime } from "../types";
+
+const HISTORY_MODE_LABELS: Record<string, string> = {
+  quarantine: "安全隔离批次",
+  export_hardlink: "硬链接归档导出",
+  export_copy: "完整复制导出",
+};
 
 export const ExportPage: React.FC = () => {
   const [sfwDir, setSfwDir] = useState(() => localStorage.getItem("qqvault_sfw_dir") || "");
@@ -124,13 +130,36 @@ export const ExportPage: React.FC = () => {
     }
   };
 
-  const undoBatch = async (manifestPath: string) => {
+  const undoBatch = async (item: any) => {
     if (!window.confirm("确定要把这一批次移入隔离区的图片全部恢复回原始路径吗？")) return;
-    const res = await apiFetch("/api/export/undo", {
-      method: "POST",
-      body: JSON.stringify({ manifest_path: manifestPath }),
-    });
-    alert(`已恢复 ${res.restored} 个文件（失败 ${res.failed}）`);
+    setBusy(true);
+    try {
+      const res = await apiFetch("/api/export/undo", {
+        method: "POST",
+        body: JSON.stringify({ manifest_path: item.manifest_path || "", history_id: item.id }),
+      });
+      await loadHistory();
+      if (res.already_empty) {
+        alert("该批次隔离文件此前已全部恢复或不存在，已从列表中移除。");
+      } else {
+        const dbHint = res.db_restored > 0 ? `，同步恢复图库记录 ${res.db_restored} 条（状态已重置为未审）` : "";
+        alert(`已恢复 ${res.restored} 个文件（失败 ${res.failed}）${dbHint}`);
+      }
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteHistoryItem = async (id: number) => {
+    if (!window.confirm("仅删除这条历史显示记录（不会删除磁盘文件），确认？")) return;
+    try {
+      await apiFetch(`/api/export/history/${id}`, { method: "DELETE" });
+      await loadHistory();
+    } catch (e: any) {
+      alert(e.message);
+    }
   };
 
   return (
@@ -301,17 +330,31 @@ export const ExportPage: React.FC = () => {
             {history.map((h) => (
               <div key={h.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2">
                 <div>
-                  <span className="font-medium text-zinc-200">{h.mode}</span> · {h.item_count} 张 ({formatBytes(h.total_bytes)})
+                  <span className="font-medium text-zinc-200">{HISTORY_MODE_LABELS[h.mode] || h.mode}</span> · {h.item_count} 张 ({formatBytes(h.total_bytes)})
+                  {h.created_at > 86400 && (
+                    <span className="ml-2 font-mono text-[10px] text-zinc-500">{formatMtime(h.created_at)}</span>
+                  )}
                   <div className="text-[11px] text-zinc-500">{h.target_dir}</div>
                 </div>
-                {h.mode === "quarantine" && h.manifest_path && (
+                <div className="flex items-center gap-1.5">
+                  {h.mode === "quarantine" && h.manifest_path && (
+                    <button
+                      disabled={busy}
+                      onClick={() => undoBatch(h)}
+                      className="flex items-center gap-1 rounded bg-amber-600/80 px-2.5 py-1 text-white hover:bg-amber-500 disabled:opacity-40"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" /> 撤销恢复原位
+                    </button>
+                  )}
                   <button
-                    onClick={() => undoBatch(h.manifest_path)}
-                    className="flex items-center gap-1 rounded bg-amber-600/80 px-2.5 py-1 text-white hover:bg-amber-500"
+                    disabled={busy}
+                    onClick={() => deleteHistoryItem(h.id)}
+                    title="移除该条历史记录（不删磁盘文件）"
+                    className="rounded bg-zinc-800 p-1 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200 disabled:opacity-40"
                   >
-                    <RotateCcw className="h-3.5 w-3.5" /> 撤销恢复原位
+                    <X className="h-3.5 w-3.5" />
                   </button>
-                )}
+                </div>
               </div>
             ))}
           </div>

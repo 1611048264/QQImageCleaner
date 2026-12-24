@@ -617,6 +617,7 @@ class QuarantineReq(BaseModel):
 
 class UndoReq(BaseModel):
     manifest_path: str
+    history_id: int | None = None
 
 
 # =====================================================================
@@ -1998,10 +1999,8 @@ def api_quarantine(req: QuarantineReq) -> dict[str, Any]:
 
 @app.post("/api/export/undo")
 def api_undo_quarantine(req: UndoReq) -> dict[str, Any]:
-    try:
-        return undo_quarantine_batch(req.manifest_path)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    db, _, _ = ctx.ensure_ready()
+    return undo_quarantine_batch(db, req.manifest_path, history_id=req.history_id)
 
 
 @app.get("/api/export/history")
@@ -2010,6 +2009,14 @@ def api_export_history() -> dict[str, Any]:
     with db.read() as conn:
         rows = conn.execute("SELECT * FROM export_history ORDER BY created_at DESC LIMIT 50").fetchall()
     return {"history": [dict(r) for r in rows]}
+
+
+@app.delete("/api/export/history/{history_id}")
+def api_delete_export_history(history_id: int) -> dict[str, Any]:
+    db, _, _ = ctx.ensure_ready()
+    with db.write() as conn:
+        cur = conn.execute("DELETE FROM export_history WHERE id=?", (int(history_id),))
+    return {"ok": True, "deleted": cur.rowcount}
 
 
 # =====================================================================

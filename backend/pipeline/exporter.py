@@ -227,8 +227,31 @@ def quarantine_trash_images(
 
     with db.read() as conn:
         rows = conn.execute(
-            "SELECT id, path, file_size FROM images WHERE user_status='trash' ORDER BY id ASC"
+            "SELECT * FROM images WHERE user_status='trash' ORDER BY id ASC"
         ).fetchall()
+        row_ids = [int(r["id"]) for r in rows]
+        tags_by_img: dict[int, list[dict[str, Any]]] = {}
+        for start in range(0, len(row_ids), 500):
+            chunk = row_ids[start : start + 500]
+            ph = ",".join("?" * len(chunk))
+            trows = conn.execute(
+                f"""
+                SELECT it.image_id, t.name, t.zh_name, t.namespace, it.score, it.source
+                FROM image_tags it JOIN tags t ON t.id = it.tag_id
+                WHERE it.image_id IN ({ph})
+                """,
+                chunk,
+            ).fetchall()
+            for tr in trows:
+                tags_by_img.setdefault(int(tr["image_id"]), []).append(
+                    {
+                        "name": tr["name"],
+                        "zh_name": tr["zh_name"],
+                        "namespace": tr["namespace"],
+                        "score": float(tr["score"]),
+                        "source": tr["source"],
+                    }
+                )
 
     if dry_run:
         existing_cnt = sum(1 for r in rows if Path(r["path"]).exists())
@@ -256,11 +279,34 @@ def quarantine_trash_images(
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
             shutil.move(str(src), str(dest))
-            moved_records.append({"id": int(r["id"]), "src": str(src), "dest": str(dest)})
-            moved_ids.append(int(r["id"]))
+            img_id = int(r["id"])
+            row_dict = dict(r)
+            moved_records.append(
+                {
+                    "id": img_id,
+                    "src": str(src),
+                    "dest": str(dest),
+                    "db_row": row_dict,
+                    "tags": tags_by_img.get(img_id, []),
+                }
+            )
+            moved_ids.append(img_id)
             total_bytes += int(r["file_size"])
         except Exception:
             errors += 1
+
+    if not moved_records:
+        try:
+            batch_dir.rmdir()
+        except OSError:
+            pass
+        return {
+            "dry_run": False,
+            "moved_count": 0,
+            "reclaimed_bytes": 0,
+            "errors": errors,
+            "manifest_path": "",
+        }
 
     manifest_path = batch_dir / "undo_manifest.json"
     manifest_path.write_text(
@@ -292,23 +338,193 @@ def quarantine_trash_images(
     }
 
 
-def undo_quarantine_batch(manifest_path: str) -> dict[str, Any]:
-    """Restore every file moved in a quarantine batch back to its original path."""
-    mpath = Path(manifest_path)
-    if not mpath.exists():
-        raise FileNotFoundError("找不到撤销清单文件")
+_OS_JUNK_FILES = {"thumbs.db", "desktop.ini", ".ds_store"}
+
+
+def _prune_empty_dirs(root: Path) -> bool:
+    """Remove OS junk files (Thumbs.db/desktop.ini) and empty subdirectories including `root` itself."""
+    if not root.exists() or not root.is_dir():
+        return True
+    for dirpath, _dirnames, filenames in os.walk(root, topdown=False):
+        dp = Path(dirpath)
+        for fn in filenames:
+            if fn.lower() in _OS_JUNK_FILES:
+                try:
+                    (dp / fn).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        try:
+            dp.rmdir()
+        except OSError:
+            pass
+    return not root.exists()
+
+
+def undo_quarantine_batch(
+    db: Database,
+    manifest_path: str,
+    *,
+    history_id: int | None = None,
+) -> dict[str, Any]:
+    """
+    Restore every file moved in a quarantine batch back to its original path,
+    restore snapshotted DB records (with user_status='unreviewed'), delete the
+    empty `trash_batch_*` folder, and remove the completed record from export_history.
+    """
+    mpath = Path(manifest_path) if manifest_path else None
+    if mpath is None or not mpath.exists():
+        # Clean up stale history row & any empty leftover `trash_batch_*` directory
+        leftover_dirs: list[Path] = []
+        if mpath is not None and mpath.parent.name.startswith("trash_batch_"):
+            leftover_dirs.append(mpath.parent)
+        with db.write() as conn:
+            if history_id is not None:
+                row = conn.execute("SELECT target_dir, mode FROM export_history WHERE id=?", (int(history_id),)).fetchone()
+                if row and row["mode"] == "quarantine" and row["target_dir"]:
+                    td = Path(row["target_dir"])
+                    if td.name.startswith("trash_batch_"):
+                        leftover_dirs.append(td)
+                conn.execute("DELETE FROM export_history WHERE id=?", (int(history_id),))
+            elif manifest_path:
+                rows = conn.execute(
+                    "SELECT target_dir FROM export_history WHERE mode='quarantine' AND manifest_path=?",
+                    (manifest_path,),
+                ).fetchall()
+                for r in rows:
+                    if r["target_dir"]:
+                        td = Path(r["target_dir"])
+                        if td.name.startswith("trash_batch_"):
+                            leftover_dirs.append(td)
+                conn.execute(
+                    "DELETE FROM export_history WHERE mode='quarantine' AND manifest_path=?",
+                    (manifest_path,),
+                )
+        dir_removed = True
+        for ld in leftover_dirs:
+            dir_removed = _prune_empty_dirs(ld) and dir_removed
+        return {
+            "restored": 0,
+            "db_restored": 0,
+            "failed": 0,
+            "removed_from_history": True,
+            "dir_removed": dir_removed,
+            "already_empty": True,
+        }
+
     data = json.loads(mpath.read_text(encoding="utf-8"))
+    items = data.get("items", [])
     restored = 0
     failed = 0
-    for item in data.get("items", []):
+    remaining_items: list[dict[str, Any]] = []
+    restored_items: list[dict[str, Any]] = []
+
+    for item in items:
         src = Path(item["src"])
         dest = Path(item["dest"])
         if not dest.exists():
+            # Already restored previously or manually moved out
             continue
         try:
             src.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(dest), str(src))
             restored += 1
+            restored_items.append(item)
         except Exception:
             failed += 1
-    return {"restored": restored, "failed": failed}
+            remaining_items.append(item)
+
+    # Restore snapshotted SQLite rows (resetting user_status -> 'unreviewed') if present
+    db_restored = 0
+    if restored_items:
+        with db.read() as conn:
+            valid_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(images)").fetchall()
+            }
+        tag_defs_map: dict[str, tuple[str, str, str]] = {}
+        for it in restored_items:
+            for t in it.get("tags") or []:
+                tname = str(t.get("name") or "")
+                if tname:
+                    tag_defs_map[tname] = (
+                        tname,
+                        str(t.get("zh_name") or tname),
+                        str(t.get("namespace") or "general"),
+                    )
+        tag_id_map = db.ensure_tags(list(tag_defs_map.values())) if tag_defs_map else {}
+        tag_rows: list[tuple[int, int, float, str]] = []
+        fts_ids: list[int] = []
+
+        with db.write() as conn:
+            for it in restored_items:
+                row_snap = it.get("db_row")
+                if not isinstance(row_snap, dict) or not row_snap.get("path"):
+                    continue
+                row_copy = {k: v for k, v in row_snap.items() if k in valid_cols}
+                row_copy["user_status"] = "unreviewed"
+                cols = list(row_copy.keys())
+                ph = ",".join("?" * len(cols))
+                cur = conn.execute(
+                    f"INSERT OR IGNORE INTO images ({','.join(cols)}) VALUES ({ph})",
+                    [row_copy[c] for c in cols],
+                )
+                if cur.rowcount > 0:
+                    iid = int(row_copy.get("id") or cur.lastrowid)
+                    db_restored += 1
+                    fts_ids.append(iid)
+                    for t in it.get("tags") or []:
+                        tid = tag_id_map.get(str(t.get("name") or ""))
+                        if tid is not None:
+                            tag_rows.append(
+                                (iid, tid, float(t.get("score") or 1.0), str(t.get("source") or "rule"))
+                            )
+
+        if tag_rows:
+            db.upsert_image_tags(tag_rows)
+        if fts_ids:
+            db.sync_fts_batch(fts_ids)
+
+    removed_from_history = False
+    dir_removed = False
+    if failed == 0:
+        # Entire batch restored (or already empty): remove manifest, prune empty folders, remove history record
+        try:
+            mpath.unlink(missing_ok=True)
+            dir_removed = _prune_empty_dirs(mpath.parent)
+        except OSError:
+            pass
+        with db.write() as conn:
+            if history_id is not None:
+                conn.execute("DELETE FROM export_history WHERE id=?", (int(history_id),))
+            else:
+                conn.execute(
+                    "DELETE FROM export_history WHERE mode='quarantine' AND manifest_path=?",
+                    (manifest_path,),
+                )
+        removed_from_history = True
+    else:
+        # Partial failure: keep only failed items in manifest & update remaining count in history
+        mpath.write_text(
+            json.dumps({"created_at": data.get("created_at", time.time()), "items": remaining_items}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        with db.write() as conn:
+            if history_id is not None:
+                conn.execute(
+                    "UPDATE export_history SET item_count=? WHERE id=?",
+                    (len(remaining_items), int(history_id)),
+                )
+            else:
+                conn.execute(
+                    "UPDATE export_history SET item_count=? WHERE mode='quarantine' AND manifest_path=?",
+                    (len(remaining_items), manifest_path),
+                )
+
+    return {
+        "restored": restored,
+        "db_restored": db_restored,
+        "failed": failed,
+        "removed_from_history": removed_from_history,
+        "dir_removed": dir_removed,
+        "already_empty": restored == 0 and failed == 0,
+    }
