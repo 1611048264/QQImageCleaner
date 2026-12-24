@@ -12,6 +12,7 @@ import os
 import shutil
 import threading
 import time
+import urllib.parse
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -77,6 +78,11 @@ from backend.pipeline.compressor import (
     restore_compressed_extensions_batch,
     run_compress_batch_pipeline,
     undo_compress_batch,
+)
+from backend.pipeline.embedded_inspector import (
+    extract_embedded_video_slice,
+    extract_hdr_gainmap_bytes,
+    inspect_embedded_media,
 )
 from backend.pipeline.exporter import (
     export_kept_images,
@@ -683,6 +689,9 @@ class CompressReq(BaseModel):
     skip_compressed: bool = True
     allow_lossless_fallback: bool = True
     compress_animated_gif: bool = False
+    allow_strip_motion_photo: bool = False
+    allow_strip_hdr_gainmap: bool = False
+    tag_hard_to_compress: bool = True
     speed_preset: str = "fast"  # fast | balanced
     user_statuses: list[str] | None = None
     categories: list[str] | None = None
@@ -714,6 +723,8 @@ class CompressCompareReq(BaseModel):
     skip_compressed: bool = True
     allow_lossless_fallback: bool = True
     compress_animated_gif: bool = False
+    allow_strip_motion_photo: bool = False
+    allow_strip_hdr_gainmap: bool = False
     speed_preset: str = "fast"  # fast | balanced
 
 
@@ -1236,6 +1247,155 @@ def get_image_original(
         filename=out_name,
         content_disposition_type="inline",
         headers=headers,
+    )
+
+
+@app.get("/api/images/{image_id}/embedded-meta")
+def get_image_embedded_meta(image_id: int) -> dict[str, Any]:
+    """On-demand inspection of embedded Motion Photo MP4, HDR GainMap, AI generation prompt/workflow, and EXIF."""
+    db, _, _ = ctx.ensure_ready()
+    detail = db.get_image_detail(image_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="图片不存在")
+    src = Path(detail["path"])
+    if not src.is_file():
+        raise HTTPException(status_code=404, detail="原图文件不存在")
+    try:
+        info = inspect_embedded_media(src)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"解析内嵌元数据失败: {exc}") from exc
+
+    # Automatically sync discovered special media / AI tags into SQLite so user can filter them in Gallery!
+    synced_tags: list[str] = []
+    tags_to_add: list[tuple[str, str, str]] = []
+    if info.get("motion_photo", {}).get("detected"):
+        tags_to_add.append(("attr:motion_photo", "实况动态照", "attr"))
+    if info.get("hdr_gainmap", {}).get("detected") or info.get("is_16bit_hdr"):
+        tags_to_add.append(("attr:hdr_gainmap", "HDR增益图", "attr"))
+    if info.get("ai_meta", {}).get("detected"):
+        tags_to_add.append(("attr:ai_generated", "含AI绘图参数", "attr"))
+
+    if tags_to_add:
+        try:
+            existing_names = {str(t.get("name") or "") for t in (detail.get("tags") or [])}
+            missing_defs = [td for td in tags_to_add if td[0] not in existing_names]
+            if missing_defs:
+                tmap = db.ensure_tags(missing_defs)
+                rows = [(int(image_id), tmap[td[0]], 1.0, "inspect") for td in missing_defs if td[0] in tmap]
+                if rows:
+                    db.upsert_image_tags(rows)
+                    synced_tags = [td[0] for td in missing_defs]
+            if info.get("ai_meta", {}).get("detected") and not int(detail.get("has_ai_meta") or 0):
+                with db.write() as conn:
+                    conn.execute("UPDATE images SET has_ai_meta = 1 WHERE id = ?", (int(image_id),))
+        except Exception:
+            pass
+
+    info["synced_tags"] = synced_tags
+    return info
+
+
+@app.get("/api/images/{image_id}/embedded-video")
+def get_image_embedded_video(
+    image_id: int,
+    request: Request,
+    download: bool = Query(default=False),
+) -> Response:
+    """Stream (with HTTP Range seeking) or download the embedded MP4 video from a Motion Photo."""
+    db, _, _ = ctx.ensure_ready()
+    detail = db.get_image_detail(image_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="图片不存在")
+    src = Path(detail["path"])
+    if not src.is_file():
+        raise HTTPException(status_code=404, detail="原图文件不存在")
+
+    found = extract_embedded_video_slice(src)
+    if not found:
+        raise HTTPException(status_code=404, detail="该图片未包含内嵌实况视频 (MP4)")
+    offset, size, _brand = found
+
+    dl_name = f"{src.stem}_motion.mp4"
+    encoded_name = urllib.parse.quote(dl_name)
+    disp = f'attachment; filename="motion_{image_id}.mp4"; filename*=UTF-8\'\'{encoded_name}' if download else "inline"
+
+    range_hdr = request.headers.get("range")
+    if range_hdr and not download and range_hdr.lower().startswith("bytes="):
+        spec = range_hdr[6:].split(",", 1)[0].strip()
+        start_s, _, end_s = spec.partition("-")
+        try:
+            if start_s == "":
+                suffix_len = int(end_s)
+                start = max(0, size - suffix_len)
+                end = size - 1
+            else:
+                start = max(0, int(start_s))
+                end = min(size - 1, int(end_s)) if end_s else (size - 1)
+        except ValueError:
+            start, end = 0, size - 1
+        if start >= size or start > end:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+        length = end - start + 1
+        with open(src, "rb") as f:
+            f.seek(offset + start)
+            chunk = f.read(length)
+        return Response(
+            content=chunk,
+            status_code=206,
+            media_type="video/mp4",
+            headers={
+                "Content-Range": f"bytes {start}-{start + len(chunk) - 1}/{size}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(len(chunk)),
+                "Content-Disposition": disp,
+                "Cache-Control": "private, max-age=3600",
+            },
+        )
+
+    with open(src, "rb") as f:
+        f.seek(offset)
+        data = f.read(size)
+    return Response(
+        content=data,
+        status_code=200,
+        media_type="video/mp4",
+        headers={
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(len(data)),
+            "Content-Disposition": disp,
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
+
+
+@app.get("/api/images/{image_id}/hdr-gainmap")
+def get_image_hdr_gainmap(
+    image_id: int,
+    download: bool = Query(default=False),
+) -> Response:
+    """Serve or download the embedded secondary HDR Gain Map JPEG image."""
+    db, _, _ = ctx.ensure_ready()
+    detail = db.get_image_detail(image_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="图片不存在")
+    src = Path(detail["path"])
+    if not src.is_file():
+        raise HTTPException(status_code=404, detail="原图文件不存在")
+
+    gm_bytes = extract_hdr_gainmap_bytes(src)
+    if not gm_bytes:
+        raise HTTPException(status_code=404, detail="该图片未包含可提取的独立 HDR 增益图帧")
+
+    dl_name = f"{src.stem}_gainmap.jpg"
+    encoded_name = urllib.parse.quote(dl_name)
+    disp = f'attachment; filename="gainmap_{image_id}.jpg"; filename*=UTF-8\'\'{encoded_name}' if download else "inline"
+    return Response(
+        content=gm_bytes,
+        media_type="image/jpeg",
+        headers={
+            "Content-Disposition": disp,
+            "Cache-Control": "private, max-age=3600",
+        },
     )
 
 
@@ -2419,6 +2579,9 @@ def _build_compress_options(db: Database, req: CompressReq, cfg: Any) -> Compres
         skip_compressed=bool(req.skip_compressed),
         allow_lossless_fallback=bool(req.allow_lossless_fallback),
         compress_animated_gif=bool(req.compress_animated_gif),
+        allow_strip_motion_photo=bool(req.allow_strip_motion_photo),
+        allow_strip_hdr_gainmap=bool(req.allow_strip_hdr_gainmap),
+        tag_hard_to_compress=bool(req.tag_hard_to_compress),
         speed_preset=spd,
         user_statuses=valid_st or None,
         categories=[c for c in (req.categories or []) if c] or None,
@@ -2487,6 +2650,8 @@ def api_compress_compare(req: CompressCompareReq) -> dict[str, Any]:
         skip_compressed=bool(req.skip_compressed),
         allow_lossless_fallback=bool(req.allow_lossless_fallback),
         compress_animated_gif=bool(req.compress_animated_gif),
+        allow_strip_motion_photo=bool(req.allow_strip_motion_photo),
+        allow_strip_hdr_gainmap=bool(req.allow_strip_hdr_gainmap),
         speed_preset="balanced" if req.speed_preset == "balanced" else "fast",
         workers=1,
     )

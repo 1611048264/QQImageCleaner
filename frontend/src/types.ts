@@ -128,6 +128,7 @@ export interface LaneState {
       psnr: number;
       reason: string;
     }>;
+    auto_tagged_counts?: Record<string, number>;
   };
   result?: any;
   error?: string | null;

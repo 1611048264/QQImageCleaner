@@ -71,6 +71,18 @@ export function originalUrl(id: number, opts?: { download?: boolean; compat?: bo
   return buildMediaUrl(`/api/images/${id}/original`, extra);
 }
 
+export function embeddedVideoUrl(id: number, opts?: { download?: boolean }): string {
+  const extra: Record<string, string> = {};
+  if (opts?.download) extra.download = "true";
+  return buildMediaUrl(`/api/images/${id}/embedded-video`, extra);
+}
+
+export function hdrGainmapUrl(id: number, opts?: { download?: boolean }): string {
+  const extra: Record<string, string> = {};
+  if (opts?.download) extra.download = "true";
+  return buildMediaUrl(`/api/images/${id}/hdr-gainmap`, extra);
+}
+
 export function sampleItemImgUrl(itemId: number): string {
   return buildMediaUrl(`/api/samples/items/${itemId}/image`);
 }

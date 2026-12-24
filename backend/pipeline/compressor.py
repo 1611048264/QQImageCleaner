@@ -34,6 +34,7 @@ from PIL import Image, ImageFile, ImageOps, PngImagePlugin
 
 from backend.config import AppConfig
 from backend.memory_guard import trim_process_memory
+from backend.pipeline.embedded_inspector import detect_embedded_special, has_ai_metadata_fast
 from backend.pipeline.exporter import _prune_empty_dirs, _unique_dest
 from backend.pipeline.metrics import is_truly_animated_image
 from backend.pipeline.ntqq import detect_magic_ext
@@ -67,6 +68,9 @@ class CompressOptions:
     skip_compressed: bool = True  # Skip images already marked compressed=1 (prevents lossy re-compression)
     allow_lossless_fallback: bool = True
     compress_animated_gif: bool = False  # Optional: convert bloated GIF/APNG/WebP animations to Animated WebP
+    allow_strip_motion_photo: bool = False  # Optional: compress Motion Photos as static images (drops trailing MP4)
+    allow_strip_hdr_gainmap: bool = False  # Optional: compress HDR GainMap images to SDR static images
+    tag_hard_to_compress: bool = True  # Auto-tag quality_below_gate & saving_too_small skips as high-information
     speed_preset: str = "fast"  # fast (method=2, ~2.6x faster) | balanced (method=4, max ratio)
     user_statuses: list[str] | None = None  # None -> ['unreviewed', 'keep', 'ignore'] (all non-trash)
     categories: list[str] | None = None
@@ -125,21 +129,8 @@ def _restore_file_timestamps(path: Path, st: os.stat_result) -> None:
 
 
 def _has_embedded_motion_or_hdr(raw: bytes) -> str | None:
-    """Detect Android Motion Photos (embedded MP4) or HDR Gain Map metadata so they are never stripped."""
-    # Check for MP4 box signatures appended after JPEG/WebP payload or XMP MotionPhoto markers
-    if len(raw) > 4096:
-        head = raw[:65536]
-        if b"MotionPhoto" in head or b"MicroVideoOffset" in head or b"GCamera:MotionPhoto" in head:
-            return "motion_photo"
-        if b"hdrgm:Version" in head or b"GainMapMax" in head or b"urn:com:apple:photo:2020:aux:hdrgainmap" in head:
-            return "hdr_gainmap"
-        # Some Android OEMs append raw MP4 after JPEG EOI (ffd9) without standard XMP prefix
-        tail_probe = raw[max(0, len(raw) - 524288) :]
-        if b"ftypmp42" in tail_probe or b"ftypisom" in tail_probe or b"ftypmp41" in tail_probe:
-            # Verify it's not an AVIF/HEIC container starting at byte 4
-            if raw[4:8] != b"ftyp":
-                return "motion_photo"
-    return None
+    """Detect real Android Motion Photos (validated trailing MP4) or HDR GainMap metadata."""
+    return detect_embedded_special(raw)
 
 
 def _has_real_alpha(im: Image.Image) -> bool:
@@ -157,14 +148,7 @@ def _has_real_alpha(im: Image.Image) -> bool:
 def _has_ai_png_meta(im: Image.Image, db_has_ai_meta: int) -> bool:
     if db_has_ai_meta:
         return True
-    info = im.info or {}
-    for k in ("parameters", "prompt", "workflow"):
-        if k in info:
-            return True
-    sw = str(info.get("Software") or "").lower()
-    if any(x in sw for x in ("novelai", "comfyui", "automatic1111", "stable diffusion")):
-        return True
-    return False
+    return has_ai_metadata_fast(im)
 
 
 def _extract_metadata(im: Image.Image, *, transposed: bool) -> dict[str, bytes]:
@@ -662,6 +646,7 @@ def evaluate_and_compress_one(
         "downscaled": False,
         "status": "skipped",
         "reason": "",
+        "detected_specials": [],
     }
 
     if not src.exists():
@@ -688,9 +673,16 @@ def evaluate_and_compress_one(
 
         raw = src.read_bytes()
         special_flag = _has_embedded_motion_or_hdr(raw)
-        if special_flag:
-            base_info["reason"] = special_flag
-            return base_info
+        if special_flag == "motion_photo":
+            base_info["detected_specials"].append("motion_photo")
+            if not opts.allow_strip_motion_photo:
+                base_info["reason"] = "motion_photo"
+                return base_info
+        elif special_flag == "hdr_gainmap":
+            base_info["detected_specials"].append("hdr_gainmap")
+            if not opts.allow_strip_hdr_gainmap:
+                base_info["reason"] = "hdr_gainmap"
+                return base_info
 
         # Always detect true file format from header magic bytes (handles disguised extensions & extensionless NTQQ files)
         magic_ext = detect_magic_ext(raw[:32])
@@ -721,12 +713,16 @@ def evaluate_and_compress_one(
                 im.seek(0)
 
             if im.mode in _HDR_MODES:
+                base_info["detected_specials"].append("hdr_16bit")
                 base_info["reason"] = "hdr_16bit"
                 return base_info
 
-            if opts.skip_ai_meta and _has_ai_png_meta(im, int(row.get("has_ai_meta") or 0)):
-                base_info["reason"] = "ai_meta_protected"
-                return base_info
+            has_ai_meta_now = _has_ai_png_meta(im, int(row.get("has_ai_meta") or 0))
+            if has_ai_meta_now:
+                base_info["detected_specials"].append("ai_meta")
+                if opts.skip_ai_meta:
+                    base_info["reason"] = "ai_meta_protected"
+                    return base_info
 
             has_alpha = _has_real_alpha(im)
             w_raw, h_raw = im.size
@@ -1280,38 +1276,69 @@ def run_compress_batch_pipeline(
     workers = max(1, min(8, opts.workers or cfg.scan_workers or auto_cpu))
     max_in_flight = workers + 1
 
-    comp_tmap = db.ensure_tags([("attr:compressed", "已压缩瘦身", "attr")])
-    comp_tid = comp_tmap.get("attr:compressed")
+    auto_tmap = db.ensure_tags(
+        [
+            ("attr:compressed", "已压缩瘦身", "attr"),
+            ("quality:high_density", "难压缩·真高信息量", "quality"),
+            ("quality:ultra_detail", "难压缩·极高细节", "quality"),
+            ("quality:compact_dense", "难压缩·信息致密", "quality"),
+            ("attr:motion_photo", "实况动态照", "attr"),
+            ("attr:hdr_gainmap", "HDR增益图", "attr"),
+            ("attr:ai_generated", "含AI绘图参数", "attr"),
+        ]
+    )
+    comp_tid = auto_tmap.get("attr:compressed")
+    tid_high_density = auto_tmap.get("quality:high_density")
+    tid_ultra_detail = auto_tmap.get("quality:ultra_detail")
+    tid_compact_dense = auto_tmap.get("quality:compact_dense")
+    tid_motion = auto_tmap.get("attr:motion_photo")
+    tid_hdr = auto_tmap.get("attr:hdr_gainmap")
+    tid_ai = auto_tmap.get("attr:ai_generated")
 
     db_updates: list[tuple[Any, ...]] = []
     chunk_fts: list[int] = []
     chunk_comp_tags: list[tuple[int, int, float, str]] = []
+    chunk_ai_meta_ids: list[int] = []
+    auto_tagged_counts: dict[str, int] = {
+        "hard_to_compress": 0,
+        "motion_photo": 0,
+        "hdr_gainmap": 0,
+        "ai_meta": 0,
+    }
     last_flush_ts = time.time()
     last_prog_ts = 0.0
 
     def _flush_db_and_manifest() -> None:
         nonlocal last_flush_ts
-        if not db_updates:
+        if not db_updates and not chunk_comp_tags and not chunk_ai_meta_ids:
             return
-        with db.write() as conn:
-            conn.executemany(
-                """
-                UPDATE images
-                SET path=?, filename=?, real_ext=?, file_size=?,
-                    width=?, height=?, aspect_ratio=?,
-                    blake3_hash=?, bloat_ratio=?, waste_score=?,
-                    compressed=1, orig_file_size=?, compressed_at=?, compress_note=?
-                WHERE id=?
-                """,
-                db_updates,
-            )
+        if db_updates:
+            with db.write() as conn:
+                conn.executemany(
+                    """
+                    UPDATE images
+                    SET path=?, filename=?, real_ext=?, file_size=?,
+                        width=?, height=?, aspect_ratio=?,
+                        blake3_hash=?, bloat_ratio=?, waste_score=?,
+                        compressed=1, orig_file_size=?, compressed_at=?, compress_note=?
+                    WHERE id=?
+                    """,
+                    db_updates,
+                )
+            db_updates.clear()
+        if chunk_ai_meta_ids:
+            with db.write() as conn:
+                for start_i in range(0, len(chunk_ai_meta_ids), 500):
+                    ch = chunk_ai_meta_ids[start_i : start_i + 500]
+                    ph = ",".join("?" * len(ch))
+                    conn.execute(f"UPDATE images SET has_ai_meta = 1 WHERE id IN ({ph})", ch)
+            chunk_ai_meta_ids.clear()
         if chunk_comp_tags:
             db.upsert_image_tags(chunk_comp_tags)
             chunk_comp_tags.clear()
         if chunk_fts:
             db.sync_fts_batch(chunk_fts)
             chunk_fts.clear()
-        db_updates.clear()
         _flush_manifest()
         last_flush_ts = time.time()
 
@@ -1343,6 +1370,7 @@ def run_compress_batch_pipeline(
                 "saved_bytes": max(0, orig_bytes_sum - new_bytes_sum),
                 "skipped_reasons": dict(skipped_reasons),
                 "skipped_samples": list(skipped_samples),
+                "auto_tagged_counts": dict(auto_tagged_counts),
             }
         )
 
@@ -1393,8 +1421,37 @@ def run_compress_batch_pipeline(
                     if res["status"] != "ok" or not res.get("encoded_bytes"):
                         skipped += 1
                         rk = res.get("reason") or "skipped"
+                        iid = int(row["id"])
+                        specials = set(res.get("detected_specials") or [])
+                        # Auto-tag hard-to-compress high-information images
+                        if opts.tag_hard_to_compress and rk in ("quality_below_gate", "saving_too_small"):
+                            if tid_high_density is not None:
+                                chunk_comp_tags.append((iid, tid_high_density, 1.0, "compress_skip"))
+                            if rk == "quality_below_gate" and tid_ultra_detail is not None:
+                                chunk_comp_tags.append((iid, tid_ultra_detail, 1.0, "compress_skip"))
+                            elif rk == "saving_too_small" and tid_compact_dense is not None:
+                                chunk_comp_tags.append((iid, tid_compact_dense, 1.0, "compress_skip"))
+                            auto_tagged_counts["hard_to_compress"] += 1
+                        # Always auto-tag real Motion Photos, HDR GainMaps, and AI-metadata images for Gallery filtering
+                        if (rk == "motion_photo" or "motion_photo" in specials) and tid_motion is not None:
+                            chunk_comp_tags.append((iid, tid_motion, 1.0, "compress_detect"))
+                            auto_tagged_counts["motion_photo"] += 1
+                        if (
+                            rk in ("hdr_gainmap", "hdr_16bit")
+                            or "hdr_gainmap" in specials
+                            or "hdr_16bit" in specials
+                        ) and tid_hdr is not None:
+                            chunk_comp_tags.append((iid, tid_hdr, 1.0, "compress_detect"))
+                            auto_tagged_counts["hdr_gainmap"] += 1
+                        if (rk == "ai_meta_protected" or "ai_meta" in specials) and tid_ai is not None:
+                            chunk_comp_tags.append((iid, tid_ai, 1.0, "compress_detect"))
+                            if not int(row.get("has_ai_meta") or 0):
+                                chunk_ai_meta_ids.append(iid)
+                            auto_tagged_counts["ai_meta"] += 1
                         _record_skip(rk, row, res)
                         res.clear()
+                        if len(chunk_comp_tags) >= 48 or (time.time() - last_flush_ts) >= 2.5:
+                            _flush_db_and_manifest()
                         if done % 32 == 0:
                             trim_process_memory(db, trim_working_set=True)
                         _emit_progress()
@@ -1582,10 +1639,21 @@ def run_compress_batch_pipeline(
     if replaced > 0:
         manifest_path_str = str(manifest_path)
 
+    tag_parts: list[str] = []
+    if auto_tagged_counts["hard_to_compress"] > 0:
+        tag_parts.append(f"真高信息量 {auto_tagged_counts['hard_to_compress']:,}")
+    if auto_tagged_counts["motion_photo"] > 0:
+        tag_parts.append(f"实况照 {auto_tagged_counts['motion_photo']:,}")
+    if auto_tagged_counts["hdr_gainmap"] > 0:
+        tag_parts.append(f"HDR {auto_tagged_counts['hdr_gainmap']:,}")
+    if auto_tagged_counts["ai_meta"] > 0:
+        tag_parts.append(f"AI图 {auto_tagged_counts['ai_meta']:,}")
+    tag_suffix = f" · 自动打标（{' / '.join(tag_parts)}）" if tag_parts else ""
+
     msg = (
-        f"批量瘦身完成 ({elapsed}s)：替换 {replaced:,} 张 / 跳过 {skipped:,} 张，共释放 {saved_bytes / (1024 * 1024):.1f} MB（均 SSIM {avg_ssim:.4f} / PSNR {avg_psnr:.1f} dB）"
+        f"批量瘦身完成 ({elapsed}s)：替换 {replaced:,} 张 / 跳过 {skipped:,} 张，共释放 {saved_bytes / (1024 * 1024):.1f} MB（均 SSIM {avg_ssim:.4f} / PSNR {avg_psnr:.1f} dB）{tag_suffix}"
         if replaced > 0
-        else f"批量瘦身完成 ({elapsed}s)：评估 {done:,} 张，均未达标或收益不足，全部保留原图未改动"
+        else f"批量瘦身完成 ({elapsed}s)：评估 {done:,} 张，均未达标或收益不足，全部保留原图未改动{tag_suffix}"
     )
     if on_progress:
         on_progress(
@@ -1599,6 +1667,7 @@ def run_compress_batch_pipeline(
                 "saved_bytes": saved_bytes,
                 "skipped_reasons": dict(skipped_reasons),
                 "skipped_samples": list(skipped_samples),
+                "auto_tagged_counts": dict(auto_tagged_counts),
             }
         )
 
@@ -1609,6 +1678,7 @@ def run_compress_batch_pipeline(
         "skipped": skipped,
         "skipped_reasons": skipped_reasons,
         "skipped_samples": skipped_samples,
+        "auto_tagged_counts": auto_tagged_counts,
         "orig_bytes": orig_bytes_sum,
         "new_bytes": new_bytes_sum,
         "saved_bytes": saved_bytes,

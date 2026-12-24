@@ -27,6 +27,8 @@ export interface CompareParams {
   skip_ai_meta: boolean;
   allow_lossless_fallback: boolean;
   compress_animated_gif?: boolean;
+  allow_strip_motion_photo?: boolean;
+  allow_strip_hdr_gainmap?: boolean;
   speed_preset?: "fast" | "balanced";
 }
 
@@ -148,6 +150,8 @@ export const CompressCompareModal: React.FC<Props> = ({
           skip_ai_meta: p.skip_ai_meta,
           allow_lossless_fallback: p.allow_lossless_fallback,
           compress_animated_gif: Boolean(p.compress_animated_gif),
+          allow_strip_motion_photo: Boolean(p.allow_strip_motion_photo),
+          allow_strip_hdr_gainmap: Boolean(p.allow_strip_hdr_gainmap),
           speed_preset: p.speed_preset || "fast",
         }),
       });

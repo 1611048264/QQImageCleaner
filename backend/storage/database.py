@@ -297,6 +297,21 @@ class Database:
                 WHERE is_animated = 1 AND lower(real_ext) IN ('.jpg', '.jpeg', '.tif', '.tiff', '.bmp')
                 """
             )
+            # Backfill `attr:ai_generated` tag for any previously scanned image with has_ai_meta = 1
+            has_ai_cnt = conn.execute("SELECT 1 FROM images WHERE has_ai_meta = 1 LIMIT 1").fetchone()
+            if has_ai_cnt:
+                conn.execute(
+                    "INSERT OR IGNORE INTO tags(name, zh_name, namespace) VALUES ('attr:ai_generated', '含AI绘图参数', 'attr')"
+                )
+                ai_trow = conn.execute("SELECT id FROM tags WHERE name='attr:ai_generated'").fetchone()
+                if ai_trow:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO image_tags(image_id, tag_id, score, source)
+                        SELECT id, ?, 1.0, 'rule' FROM images WHERE has_ai_meta = 1 AND corrupted = 0
+                        """,
+                        (int(ai_trow["id"]),),
+                    )
             conn.commit()
             self._refresh_tag_cache(conn)
 

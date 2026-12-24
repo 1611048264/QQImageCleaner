@@ -930,6 +930,34 @@ export const GalleryPage: React.FC<Props> = ({
               </button>
             ))}
           </div>
+          {/* Quick Special Media & High-Information Density Tag Pills */}
+          <div className="mt-2 space-y-1">
+            <div className="text-[10px] text-zinc-500">品质 & 特殊介质快筛（Tag）：</div>
+            <div className="flex flex-wrap gap-1">
+              {(
+                [
+                  ["quality:high_density", "★ 真高信息量(难压)", "bg-amber-600 text-white", "text-amber-300"],
+                  ["attr:motion_photo", "🎬 实况动态照", "bg-violet-600 text-white", "text-violet-300"],
+                  ["attr:hdr_gainmap", "☀️ HDR增益图", "bg-orange-600 text-white", "text-orange-300"],
+                  ["attr:ai_generated", "🤖 含AI绘图参数", "bg-fuchsia-600 text-white", "text-fuchsia-300"],
+                ] as const
+              ).map(([tagKey, lbl, activeCls, idleText]) => {
+                const active = includeTags.includes(tagKey);
+                return (
+                  <button
+                    key={tagKey}
+                    type="button"
+                    onClick={() => toggleArr(includeTags, setIncludeTags, tagKey)}
+                    className={`rounded px-2 py-0.5 text-[10px] transition ${
+                      active ? `${activeCls} font-medium` : `bg-zinc-900 ${idleText} hover:bg-zinc-800`
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
 
         {/* Image Real Format & Animation Filter */}

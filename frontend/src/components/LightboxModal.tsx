@@ -20,8 +20,15 @@ import {
   Crosshair,
   ThumbsUp,
   ThumbsDown,
+  Film,
+  Sun,
+  Cpu,
+  Camera,
+  ChevronDown,
+  ChevronUp,
+  Eye,
 } from "lucide-react";
-import { apiFetch, originalUrl, previewUrl, thumbUrl } from "../api";
+import { apiFetch, embeddedVideoUrl, hdrGainmapUrl, originalUrl, previewUrl, thumbUrl } from "../api";
 import {
   CATEGORY_LABELS,
   EDITABLE_CATEGORIES,
@@ -35,6 +42,17 @@ import {
   STATUS_LABELS,
 } from "../types";
 
+export interface LightboxSkipContext {
+  reason?: string;
+  reasonLabel?: string;
+  orig_bytes?: number;
+  new_bytes?: number;
+  saving_ratio?: number;
+  ssim?: number;
+  min_block_ssim?: number;
+  psnr?: number;
+}
+
 interface Props {
   imageId: number | null;
   onClose: () => void;
@@ -46,6 +64,8 @@ interface Props {
   onCategoryChanged?: (id: number, category: string) => void;
   onTagsChanged?: (id: number) => void;
   onFeatureProjectsChanged?: () => void;
+  skipContext?: LightboxSkipContext | null;
+  onOpenCompare?: (id: number) => void;
 }
 
 export const LightboxModal: React.FC<Props> = ({
@@ -59,6 +79,8 @@ export const LightboxModal: React.FC<Props> = ({
   onCategoryChanged,
   onTagsChanged,
   onFeatureProjectsChanged,
+  skipContext,
+  onOpenCompare,
 }) => {
   const [detail, setDetail] = useState<ImageItem | null>(null);
   const [newTag, setNewTag] = useState("");
@@ -79,6 +101,12 @@ export const LightboxModal: React.FC<Props> = ({
   const [featureStatusMsg, setFeatureStatusMsg] = useState<string>("");
   const [showNewFeatureInput, setShowNewFeatureInput] = useState<boolean>(false);
   const [newFeatureName, setNewFeatureName] = useState<string>("");
+  const [embeddedMeta, setEmbeddedMeta] = useState<any>(null);
+  const [embeddedLoading, setEmbeddedLoading] = useState<boolean>(false);
+  const [embeddedErr, setEmbeddedErr] = useState<string>("");
+  const [copiedField, setCopiedField] = useState<string>("");
+  const [showRawAi, setShowRawAi] = useState<boolean>(false);
+  const embedReqSeqRef = useRef<number>(0);
 
   const loadFeatureProjects = async (preferredId?: number) => {
     try {
@@ -117,6 +145,28 @@ export const LightboxModal: React.FC<Props> = ({
     }
   };
 
+  const loadEmbeddedMeta = async (id: number) => {
+    const seq = ++embedReqSeqRef.current;
+    setEmbeddedLoading(true);
+    setEmbeddedErr("");
+    setEmbeddedMeta(null);
+    setShowRawAi(false);
+    try {
+      const info = await apiFetch(`/api/images/${id}/embedded-meta`);
+      if (seq !== embedReqSeqRef.current) return;
+      setEmbeddedMeta(info);
+      if (Array.isArray(info?.synced_tags) && info.synced_tags.length > 0) {
+        load(id);
+        onTagsChanged?.(id);
+      }
+    } catch (e: any) {
+      if (seq !== embedReqSeqRef.current) return;
+      setEmbeddedErr(e?.message || "探测失败");
+    } finally {
+      if (seq === embedReqSeqRef.current) setEmbeddedLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (imageId != null) {
       setShowOriginal(false);
@@ -129,6 +179,10 @@ export const LightboxModal: React.FC<Props> = ({
       setPan({ x: 0, y: 0 });
       setFeatureStatusMsg("");
       load(imageId);
+      loadEmbeddedMeta(imageId);
+    } else {
+      embedReqSeqRef.current += 1;
+      setEmbeddedMeta(null);
     }
   }, [imageId]);
 
@@ -277,6 +331,13 @@ export const LightboxModal: React.FC<Props> = ({
     setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
   };
 
+  const copyTextField = (fieldKey: string, text: string) => {
+    if (!text) return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedField(fieldKey);
+    setTimeout(() => setCopiedField((prev) => (prev === fieldKey ? "" : prev)), 1500);
+  };
+
   const addTag = async () => {
     if (!detail || !newTag.trim()) return;
     await apiFetch("/api/images/batch-tag", {
@@ -374,6 +435,10 @@ export const LightboxModal: React.FC<Props> = ({
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (tag === "VIDEO") {
+        if (e.key === "Escape") onClose();
+        return;
+      }
       if (e.key === "Escape") onClose();
       else if (e.key === "ArrowLeft") onPrev?.();
       else if (e.key === "ArrowRight") onNext?.();
@@ -705,12 +770,70 @@ export const LightboxModal: React.FC<Props> = ({
                   </span>
                 );
               })()}
+              {embeddedMeta?.motion_photo?.detected && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[11px] font-medium text-violet-200">
+                  <Film className="h-3 w-3" /> 实况 MP4
+                </span>
+              )}
+              {embeddedMeta?.hdr_gainmap?.detected && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-200">
+                  <Sun className="h-3 w-3" /> HDR 增益
+                </span>
+              )}
+              {embeddedMeta?.ai_meta?.detected && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-fuchsia-500/40 bg-fuchsia-500/15 px-2 py-0.5 text-[11px] font-medium text-fuchsia-200">
+                  <Cpu className="h-3 w-3" /> AI 绘图
+                </span>
+              )}
             </div>
             <span className={`rounded-md border px-2 py-0.5 text-xs font-medium ${ratingInfo.color}`}>
               {ratingInfo.label} {detail.nsfw_medium !== "none" ? `· ${NSFW_MEDIUM_LABELS[detail.nsfw_medium] || detail.nsfw_medium}` : ""}
               {detail.nsfw_manual ? " · ✓人工" : ""}
             </span>
           </div>
+
+          {/* Compression Skip / Trial Context Banner when opened from ExportPage */}
+          {skipContext && (
+            <div className="mt-2.5 rounded-lg border border-amber-500/35 bg-amber-950/25 p-2.5 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-amber-200">
+                  瘦身状态：{skipContext.reasonLabel || skipContext.reason || "已跳过"}
+                </span>
+                {onOpenCompare && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenCompare(detail.id)}
+                    className="inline-flex items-center gap-1 rounded bg-sky-600/85 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-sky-500"
+                  >
+                    <Eye className="h-3 w-3" /> 画质对比试调
+                  </button>
+                )}
+              </div>
+              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] text-amber-100/80">
+                {(skipContext.orig_bytes || 0) > 0 && (
+                  <span>
+                    原体积 {formatBytes(skipContext.orig_bytes || 0)}
+                    {(skipContext.new_bytes || 0) > 0 && (
+                      <>
+                        {" "}
+                        → 试压 {formatBytes(skipContext.new_bytes || 0)} (
+                        {(skipContext.saving_ratio || 0) >= 0
+                          ? `-${((skipContext.saving_ratio || 0) * 100).toFixed(1)}%`
+                          : `+${Math.abs((skipContext.saving_ratio || 0) * 100).toFixed(1)}%`}
+                        )
+                      </>
+                    )}
+                  </span>
+                )}
+                {(skipContext.ssim || 0) > 0 && (skipContext.ssim || 0) < 1 && (
+                  <span>
+                    SSIM {(skipContext.ssim || 0).toFixed(4)} (块 {(skipContext.min_block_ssim || 0).toFixed(3)}) ·{" "}
+                    {(skipContext.psnr || 0).toFixed(1)}dB
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Manual NSFW Calibration (adds directly to custom trainer dataset) */}
           <div className="mt-2.5 rounded-lg border border-zinc-800 bg-zinc-900/70 p-2">
@@ -914,6 +1037,317 @@ export const LightboxModal: React.FC<Props> = ({
             </div>
           </div>
 
+          {/* Embedded Media & Hidden Metadata Inspector (Motion Photo MP4 / HDR GainMap / AI Prompt / EXIF) */}
+          <div className="mt-4 space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 font-semibold text-zinc-200">
+                <Film className="h-3.5 w-3.5 text-sky-400" /> 内嵌数据探测（实况视频 / HDR / AI / EXIF）
+              </span>
+              {embeddedMeta?.image_mode && (
+                <span className="font-mono text-[10px] text-zinc-500">
+                  {embeddedMeta.image_mode}
+                  {embeddedMeta.icc_size > 0 ? ` · ICC ${formatBytes(embeddedMeta.icc_size)}` : ""}
+                </span>
+              )}
+            </div>
+
+            {embeddedLoading && (
+              <div className="text-[11px] text-zinc-400">正在解析文件尾与元信息（视频 / HDR 增益图 / AI 参数）...</div>
+            )}
+            {embeddedErr && <div className="text-[11px] text-rose-400">{embeddedErr}</div>}
+
+            {embeddedMeta && (() => {
+              const mp = embeddedMeta.motion_photo || {};
+              const hdr = embeddedMeta.hdr_gainmap || {};
+              const ai = embeddedMeta.ai_meta || {};
+              const ex = embeddedMeta.exif || {};
+              const hasExifKeys = Object.keys(ex).length > 0;
+              const hasAnything = Boolean(mp.detected || mp.is_empty_flag || hdr.detected || ai.detected || hasExifKeys);
+
+              if (!hasAnything) {
+                return (
+                  <div className="text-[11px] text-zinc-500">
+                    普通静态图像：未检测到尾嵌 MP4 实况视频、HDR 增益图、AI 绘图参数或相机 EXIF。
+                  </div>
+                );
+              }
+
+              const METHOD_LABELS: Record<string, string> = {
+                xmp_container_v2: "XMP Container v2",
+                xmp_microvideo: "GCamera MicroVideo",
+                samsung_motionphoto: "三星 MotionPhoto",
+                post_eoi_mp4: "JPEG 尾嵌 MP4",
+              };
+
+              return (
+                <div className="space-y-2.5">
+                  {/* 1. Motion Photo Embedded MP4 Video */}
+                  {mp.detected && (
+                    <div className="space-y-1.5 rounded-lg border border-violet-500/35 bg-violet-950/20 p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="flex items-center gap-1 font-medium text-violet-200">
+                          <Film className="h-3.5 w-3.5 text-violet-400" />
+                          实况内嵌视频 ({formatBytes(mp.size || 0)} · {mp.brand || "MP4"})
+                        </span>
+                        <a
+                          href={embeddedVideoUrl(detail.id, { download: true })}
+                          className="inline-flex items-center gap-1 rounded bg-violet-600/80 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-violet-500"
+                        >
+                          <Download className="h-3 w-3" /> 下载 MP4
+                        </a>
+                      </div>
+                      <video
+                        key={`mp-${detail.id}`}
+                        src={embeddedVideoUrl(detail.id)}
+                        controls
+                        playsInline
+                        loop
+                        preload="metadata"
+                        className="max-h-56 w-full rounded border border-violet-500/25 bg-black"
+                      />
+                      <div className="font-mono text-[10px] text-violet-300/75">
+                        定位方式: {METHOD_LABELS[mp.method] || mp.method} · 偏移 {Number(mp.offset || 0).toLocaleString()} B
+                      </div>
+                    </div>
+                  )}
+
+                  {!mp.detected && mp.is_empty_flag && (
+                    <div className="rounded-md border border-zinc-700/80 bg-zinc-950/70 px-2.5 py-1.5 text-[11px] text-zinc-400">
+                      ℹ 检测到空壳实况 XMP 标记（<code className="text-zinc-300">MotionPhoto={mp.xmp_flag || "0"}</code>），文件尾无真实视频载荷，瘦身压缩时不会被误跳过。
+                    </div>
+                  )}
+
+                  {/* 2. HDR Gain Map Preview & Parameters */}
+                  {hdr.detected && (
+                    <div className="space-y-2 rounded-lg border border-amber-500/35 bg-amber-950/20 p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="flex items-center gap-1 font-medium text-amber-200">
+                          <Sun className="h-3.5 w-3.5 text-amber-400" />
+                          {hdr.hdr_type || "HDR 增益图"}
+                        </span>
+                        {hdr.has_gainmap_image && (
+                          <div className="flex items-center gap-1">
+                            <a
+                              href={hdrGainmapUrl(detail.id)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-zinc-700"
+                            >
+                              大图查看
+                            </a>
+                            <a
+                              href={hdrGainmapUrl(detail.id, { download: true })}
+                              className="inline-flex items-center gap-1 rounded bg-amber-600/80 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-amber-500"
+                            >
+                              <Download className="h-3 w-3" /> 下载增益图
+                            </a>
+                          </div>
+                        )}
+                      </div>
+                      {hdr.has_gainmap_image && (
+                        <div className="space-y-1">
+                          <a href={hdrGainmapUrl(detail.id)} target="_blank" rel="noreferrer" title="点击在新标签页查看完整 HDR 增益图">
+                            <img
+                              src={hdrGainmapUrl(detail.id)}
+                              alt="HDR Gain Map"
+                              className="max-h-40 w-full rounded border border-amber-500/30 bg-black object-contain"
+                            />
+                          </a>
+                          <div className="font-mono text-[10px] text-amber-200/80">
+                            增益图帧：{hdr.gainmap_width}×{hdr.gainmap_height} · 通道 {hdr.gainmap_mode} · {formatBytes(hdr.gainmap_size || 0)}
+                          </div>
+                        </div>
+                      )}
+                      {hdr.params && Object.keys(hdr.params).length > 0 && (
+                        <div className="flex flex-wrap gap-1 font-mono text-[10px]">
+                          {Object.entries(hdr.params).map(([k, v]) => (
+                            <span
+                              key={k}
+                              className="rounded border border-amber-500/25 bg-black/35 px-1.5 py-0.5 text-amber-100"
+                            >
+                              <span className="text-amber-400/80">{k}:</span> {String(v)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 3. AI Generation Metadata (SD WebUI / Forge / ComfyUI / NovelAI) */}
+                  {ai.detected && (
+                    <div className="space-y-2 rounded-lg border border-fuchsia-500/35 bg-fuchsia-950/20 p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="flex items-center gap-1 font-medium text-fuchsia-200">
+                          <Cpu className="h-3.5 w-3.5 text-fuchsia-400" />
+                          AI 绘图参数 · {ai.generator || "AI Metadata"}
+                        </span>
+                        {(ai.raw_text || ai.comfy_prompt || ai.comfy_workflow) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyTextField("ai_all", ai.raw_text || ai.comfy_prompt || ai.comfy_workflow || "")
+                            }
+                            className="inline-flex items-center gap-1 rounded bg-fuchsia-600/80 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-fuchsia-500"
+                          >
+                            <Copy className="h-3 w-3" /> {copiedField === "ai_all" ? "已复制" : "复制全部"}
+                          </button>
+                        )}
+                      </div>
+
+                      {ai.positive_prompt && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[10px] text-emerald-300">
+                            <span>正向提示词 (Prompt)</span>
+                            <button
+                              type="button"
+                              onClick={() => copyTextField("ai_pos", ai.positive_prompt)}
+                              className="text-zinc-400 hover:text-white"
+                            >
+                              {copiedField === "ai_pos" ? "✓ 已复制" : "复制"}
+                            </button>
+                          </div>
+                          <div className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words rounded border border-zinc-800 bg-zinc-950/90 p-2 font-mono text-[10px] text-zinc-200">
+                            {ai.positive_prompt}
+                          </div>
+                        </div>
+                      )}
+
+                      {ai.negative_prompt && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[10px] text-rose-300">
+                            <span>负向提示词 (Negative)</span>
+                            <button
+                              type="button"
+                              onClick={() => copyTextField("ai_neg", ai.negative_prompt)}
+                              className="text-zinc-400 hover:text-white"
+                            >
+                              {copiedField === "ai_neg" ? "✓ 已复制" : "复制"}
+                            </button>
+                          </div>
+                          <div className="max-h-20 overflow-y-auto whitespace-pre-wrap break-words rounded border border-zinc-800 bg-zinc-950/90 p-2 font-mono text-[10px] text-zinc-400">
+                            {ai.negative_prompt}
+                          </div>
+                        </div>
+                      )}
+
+                      {ai.params && Object.keys(ai.params).length > 0 && (
+                        <div className="flex flex-wrap gap-1 font-mono text-[10px]">
+                          {Object.entries(ai.params).map(([k, v]) => (
+                            <span
+                              key={k}
+                              className="max-w-full truncate rounded border border-fuchsia-500/25 bg-black/40 px-1.5 py-0.5 text-fuchsia-100"
+                              title={`${k}: ${String(v)}`}
+                            >
+                              <span className="text-fuchsia-300/80">{k}:</span> {String(v)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {ai.comfy_summary && (
+                        <div className="space-y-1 rounded border border-zinc-800 bg-zinc-950/70 p-2 text-[10px] text-zinc-300">
+                          <div>ComfyUI 节点数: <b className="font-mono text-fuchsia-300">{ai.comfy_summary.node_count}</b></div>
+                          {ai.comfy_summary.checkpoints?.length > 0 && (
+                            <div className="break-all">模型: <span className="font-mono text-sky-300">{ai.comfy_summary.checkpoints.join(", ")}</span></div>
+                          )}
+                          {ai.comfy_summary.loras?.length > 0 && (
+                            <div className="break-all">LoRA: <span className="font-mono text-amber-300">{ai.comfy_summary.loras.join(", ")}</span></div>
+                          )}
+                          {ai.comfy_summary.samplers?.length > 0 && (
+                            <div>采样: <span className="font-mono text-zinc-200">{ai.comfy_summary.samplers.join(" | ")}</span></div>
+                          )}
+                        </div>
+                      )}
+
+                      {(ai.comfy_prompt || ai.comfy_workflow || (ai.raw_text && !ai.positive_prompt)) && (
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => setShowRawAi((v) => !v)}
+                            className="inline-flex items-center gap-1 text-[10px] text-fuchsia-300 hover:text-fuchsia-200"
+                          >
+                            {showRawAi ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                            {showRawAi ? "收起原始 AI JSON / 参数" : "展开原始 AI JSON / 参数"}
+                          </button>
+                          {showRawAi && (
+                            <div className="mt-1.5 space-y-1.5">
+                              {ai.comfy_prompt && (
+                                <div>
+                                  <div className="mb-0.5 flex justify-between text-[10px] text-zinc-400">
+                                    <span>ComfyUI prompt JSON</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => copyTextField("comfy_p", ai.comfy_prompt)}
+                                      className="text-fuchsia-300 hover:text-white"
+                                    >
+                                      {copiedField === "comfy_p" ? "✓ 已复制" : "复制"}
+                                    </button>
+                                  </div>
+                                  <pre className="max-h-40 overflow-auto rounded bg-black/70 p-2 font-mono text-[10px] text-zinc-300">
+                                    {ai.comfy_prompt}
+                                  </pre>
+                                </div>
+                              )}
+                              {ai.comfy_workflow && (
+                                <div>
+                                  <div className="mb-0.5 flex justify-between text-[10px] text-zinc-400">
+                                    <span>ComfyUI workflow JSON</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => copyTextField("comfy_w", ai.comfy_workflow)}
+                                      className="text-fuchsia-300 hover:text-white"
+                                    >
+                                      {copiedField === "comfy_w" ? "✓ 已复制" : "复制"}
+                                    </button>
+                                  </div>
+                                  <pre className="max-h-40 overflow-auto rounded bg-black/70 p-2 font-mono text-[10px] text-zinc-300">
+                                    {ai.comfy_workflow}
+                                  </pre>
+                                </div>
+                              )}
+                              {!ai.comfy_prompt && !ai.comfy_workflow && ai.raw_text && (
+                                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-black/70 p-2 font-mono text-[10px] text-zinc-300">
+                                  {ai.raw_text}
+                                </pre>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 4. Camera EXIF Summary */}
+                  {hasExifKeys && (
+                    <div className="space-y-1 rounded-lg border border-zinc-800 bg-zinc-950/75 p-2 text-[11px]">
+                      <div className="flex items-center gap-1 text-[10px] font-medium text-zinc-400">
+                        <Camera className="h-3 w-3 text-sky-400" /> 相机 EXIF 拍摄信息
+                      </div>
+                      <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] text-zinc-300">
+                        {(ex.make || ex.model) && (
+                          <span className="font-medium text-zinc-100">
+                            {[ex.make, ex.model].filter(Boolean).join(" ")}
+                          </span>
+                        )}
+                        {ex.lens && <span className="text-zinc-400">{ex.lens}</span>}
+                        {ex.focal_length && <span className="font-mono">{ex.focal_length}</span>}
+                        {ex.f_number && <span className="font-mono">{ex.f_number}</span>}
+                        {ex.exposure_time && <span className="font-mono">{ex.exposure_time}</span>}
+                        {ex.iso && <span className="font-mono">{ex.iso}</span>}
+                        {ex.datetime && <span className="font-mono text-zinc-400">拍摄 {ex.datetime}</span>}
+                        {ex.has_gps && (
+                          <span className="font-mono text-emerald-300">
+                            GPS {ex.gps_lat}, {ex.gps_lon}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+          </div>
+
           {/* Duplicate Sibling Files & Directories */}
           {detail.duplicates && detail.duplicates.length > 0 && (
             <div className="mt-4 space-y-2 rounded-lg border border-amber-500/30 bg-amber-950/15 p-3">
@@ -1102,6 +1536,10 @@ export const LightboxModal: React.FC<Props> = ({
                         ? "border-pink-500/40 bg-pink-500/15 text-pink-200"
                         : t.namespace === "user"
                         ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                        : t.name === "quality:high_density" || t.name === "quality:ultra_detail" || t.name === "quality:compact_dense"
+                        ? "border-amber-400/50 bg-amber-500/15 text-amber-200 font-medium"
+                        : t.name === "attr:motion_photo" || t.name === "attr:hdr_gainmap" || t.name === "attr:ai_generated"
+                        ? "border-violet-400/50 bg-violet-500/15 text-violet-200"
                         : "border-zinc-700 bg-zinc-900 text-zinc-300"
                     }`}
                   >

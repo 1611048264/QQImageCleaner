@@ -655,6 +655,11 @@ export const App: React.FC = () => {
               compressTarget={compressTarget}
               onClearCompressTarget={() => setCompressTarget(null)}
               onBackToGallery={() => switchTab("gallery")}
+              onJumpGalleryWithTag={(tagName) => {
+                setGalleryInitFilters({ include_tags: [tagName] });
+                setGalleryBackToClusters(null);
+                switchTab("gallery");
+              }}
             />
           </div>
         )}

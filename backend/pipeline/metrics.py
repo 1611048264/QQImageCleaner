@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
+from backend.pipeline.embedded_inspector import detect_embedded_special, has_ai_metadata_fast
 from backend.pipeline.ntqq import detect_magic_ext, parse_ntqq_path_info
 
 # Allow ultra-high-resolution panoramas, long screenshots & 10K+ illustrations without DecompressionBombError
@@ -85,17 +86,7 @@ def hamming_distance64(a: int, b: int) -> int:
 
 
 def _detect_ai_metadata(img: Image.Image) -> bool:
-    info = getattr(img, "info", None) or {}
-    for key in ("parameters", "prompt", "workflow", "Comment", "Software"):
-        val = info.get(key)
-        if not val:
-            continue
-        s = str(val).lower()
-        if key in ("parameters", "prompt", "workflow") and len(s) > 15:
-            return True
-        if any(k in s for k in ("novelai", "stable diffusion", "comfyui", "midjourney", "webui", "nai diffusion")):
-            return True
-    return False
+    return has_ai_metadata_fast(img)
 
 
 def _detect_camera_exif(img: Image.Image) -> tuple[bool, str]:
@@ -162,6 +153,8 @@ def analyze_image_file(
     res.blake3_hash = blake3.blake3(raw_bytes).hexdigest()
     magic_ext = detect_magic_ext(raw_bytes[:32])
     res.real_ext = magic_ext or file_path.suffix.lower() or ".bin"
+    embedded_special = detect_embedded_special(raw_bytes)
+    is_16bit_hdr = False
 
     work_side = max(512, int(thumb_max_side))
     arr: np.ndarray | None = None
@@ -180,6 +173,7 @@ def analyze_image_file(
             has_exif_bool, exif_month = _detect_camera_exif(img)
             res.has_exif = 1 if has_exif_bool else 0
             res.has_ai_meta = 1 if _detect_ai_metadata(img) else 0
+            is_16bit_hdr = str(img.mode) in {"I", "I;16", "I;16B", "I;16L", "I;16N", "F"}
             # For Legacy Group2/Group/C2C (hex shard dirs without YYYY-MM), recover month from EXIF or mtime!
             if not res.rel_month:
                 if exif_month:
@@ -350,10 +344,17 @@ def analyze_image_file(
         tags.append(("cat:photo", "实拍照片", "cat", 0.90))
     elif res.has_ai_meta:
         res.primary_category = "anime_art"
-        tags.append(("attr:ai_generated", "含AI绘图参数", "attr", 1.0))
     elif res.aspect_ratio < 0.42 or res.aspect_ratio > 2.6:
         res.primary_category = "screenshot_chat"
         tags.append(("attr:tall_screenshot", "长截图/拼接长图", "attr", 0.95))
+
+    # Always tag AI metadata, Motion Photos, and HDR GainMaps independently of category/EXIF
+    if res.has_ai_meta:
+        tags.append(("attr:ai_generated", "含AI绘图参数", "attr", 1.0))
+    if embedded_special == "motion_photo":
+        tags.append(("attr:motion_photo", "实况动态照", "attr", 1.0))
+    if embedded_special == "hdr_gainmap" or is_16bit_hdr:
+        tags.append(("attr:hdr_gainmap", "HDR增益图", "attr", 1.0))
 
     if max_side >= 3200:
         tags.append(("quality:4k", "超清4K", "quality", 1.0))

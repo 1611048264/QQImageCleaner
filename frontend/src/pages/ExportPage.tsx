@@ -19,6 +19,7 @@ import {
 import { apiFetch } from "../api";
 import { CompressCompareModal, CompareParams, CompareSampleRef } from "../components/CompressCompareModal";
 import { DirPickerModal } from "../components/DirPickerModal";
+import { LightboxModal, LightboxSkipContext } from "../components/LightboxModal";
 import {
   CATEGORY_LABELS,
   CompressTarget,
@@ -53,14 +54,14 @@ const SKIP_REASON_LABELS: Record<string, string> = {
 };
 
 const SKIP_REASON_TIPS: Record<string, string> = {
-  saving_too_small: "原图本身已很紧凑（例如已是高压缩 JPG/WebP），按当前画质压缩后缩小比例未达到设定的「最小省空间门槛」，可适当调低门槛（如 10%）或启用降分辨率",
-  quality_below_gate: "实测全图 SSIM、局部块 SSIM 或 PSNR 低于设定的画质门禁，为防止文字/细节变糊已自动保留原图；可放宽至 SSIM≥0.975 或点明细里的「画质对比」肉眼确认",
+  saving_too_small: "原图本身已很紧凑（例如已是高压缩 JPG/WebP 或高熵致密画面），按当前画质压缩后缩小比例未达到设定的「最小省空间门槛」；批量运行时会自动打标 #难压缩·真高信息量，也可调低门槛或启用降分辨率",
+  quality_below_gate: "实测全图 SSIM、局部块 SSIM 或 PSNR 低于设定的画质门禁，说明图像细节/纹理密度极高，已自动保原图并打标 #难压缩·真高信息量；可点击行预览或点「对比试调」肉眼确认",
   animated: "检测为多帧动图（GIF/APNG/动态WebP），未勾选「大体积动图转动态 WebP 瘦身」所以已跳过",
   animated_too_many_frames: "动图超过 450 帧或解码占用超 320MB 内存，为防止卡死自动跳过",
-  motion_photo: "检测到手机实况/动态照片（文件尾内嵌 MP4 视频），直接转码会丢失动态视频，已安全跳过",
-  hdr_gainmap: "检测到手机 HDR GainMap 增益图，直接转码会丢失 HDR 高亮信息，已安全跳过",
-  hdr_16bit: "检测到 16-bit 高色深 HDR 图片，已安全跳过",
-  ai_meta_protected: "PNG 内含 SD/ComfyUI/NovelAI 绘图提示词参数；如需压缩可取消勾选「保护含 AI 生成信息 PNG」",
+  motion_photo: "检测到手机实况/动态照片（文件尾内嵌真实 MP4 视频），已安全跳过并打标 #实况动态照；点击该行即可直接播放/下载内嵌视频，如需剥离视频转为静图可勾选「允许压缩实况照」",
+  hdr_gainmap: "检测到手机 HDR GainMap 增益图，已安全跳过并打标 #HDR增益图；点击该行即可查看增益图与 XMP 参数，如需转为普通 SDR 可勾选「允许压缩 HDR 增益图」",
+  hdr_16bit: "检测到 16-bit 高色深 HDR 图片，已安全跳过并打标 #HDR增益图",
+  ai_meta_protected: "内含 SD/ComfyUI/NovelAI 绘图提示词参数，已安全跳过并打标 #含AI绘图参数；点击该行即可查看和复制完整提示词，如需压缩可取消勾选「保护含 AI 生成信息」",
   alpha_channel_jpeg: "图片含透明通道，JPEG 不支持透明；可改选 WebP 目标格式",
   not_native_lossless: "当前目标格式选了「仅原生无损转 WebP」，已跳过 JPG/WebP 等非无损源图",
   exceeds_webp_max_dim: "单边像素超过 WebP 16383px 硬上限且含透明通道，无法直转 WebP",
@@ -82,6 +83,7 @@ interface Props {
   compressTarget?: CompressTarget | null;
   onClearCompressTarget?: () => void;
   onBackToGallery?: () => void;
+  onJumpGalleryWithTag?: (tagName: string) => void;
 }
 
 const EXPORT_PREFS_KEY = "qqvault_export_prefs_v1";
@@ -110,6 +112,7 @@ export const ExportPage: React.FC<Props> = ({
   compressTarget,
   onClearCompressTarget,
   onBackToGallery,
+  onJumpGalleryWithTag,
 }) => {
   const initPrefs = useRef<Record<string, any>>(readExportPrefs()).current;
   const prevActiveRef = useRef<boolean>(active);
@@ -180,6 +183,11 @@ export const ExportPage: React.FC<Props> = ({
     typeof initPrefs.compLosslessFallback === "boolean" ? initPrefs.compLosslessFallback : true
   );
   const [compAnimatedGif, setCompAnimatedGif] = useState<boolean>(() => Boolean(initPrefs.compAnimatedGif));
+  const [compTagHard, setCompTagHard] = useState<boolean>(() =>
+    typeof initPrefs.compTagHard === "boolean" ? initPrefs.compTagHard : true
+  );
+  const [compStripMotion, setCompStripMotion] = useState<boolean>(() => Boolean(initPrefs.compStripMotion));
+  const [compStripHdr, setCompStripHdr] = useState<boolean>(() => Boolean(initPrefs.compStripHdr));
   const [compSpeedPreset, setCompSpeedPreset] = useState<"fast" | "balanced">(() =>
     initPrefs.compSpeedPreset === "balanced" ? "balanced" : "fast"
   );
@@ -195,6 +203,10 @@ export const ExportPage: React.FC<Props> = ({
   const [compareOpen, setCompareOpen] = useState<boolean>(false);
   const [compareItems, setCompareItems] = useState<CompareSampleRef[]>([]);
   const [compareIdx, setCompareIdx] = useState<number>(0);
+  const [lightboxList, setLightboxList] = useState<
+    Array<{ id: number; filename?: string; skipContext?: LightboxSkipContext | null }>
+  >([]);
+  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const prevCompStatusRef = useRef<string>("idle");
   const compressSectionRef = useRef<HTMLDivElement>(null);
 
@@ -223,6 +235,9 @@ export const ExportPage: React.FC<Props> = ({
           compSkipCompressed,
           compLosslessFallback,
           compAnimatedGif,
+          compTagHard,
+          compStripMotion,
+          compStripHdr,
           compSpeedPreset,
         })
       );
@@ -250,6 +265,9 @@ export const ExportPage: React.FC<Props> = ({
     compSkipCompressed,
     compLosslessFallback,
     compAnimatedGif,
+    compTagHard,
+    compStripMotion,
+    compStripHdr,
     compSpeedPreset,
   ]);
 
@@ -451,6 +469,9 @@ export const ExportPage: React.FC<Props> = ({
       skip_compressed: compSkipCompressed,
       allow_lossless_fallback: compLosslessFallback,
       compress_animated_gif: compAnimatedGif,
+      allow_strip_motion_photo: compStripMotion,
+      allow_strip_hdr_gainmap: compStripHdr,
+      tag_hard_to_compress: compTagHard,
       speed_preset: compSpeedPreset,
       sample_limit: 16,
     };
@@ -483,6 +504,8 @@ export const ExportPage: React.FC<Props> = ({
     skip_ai_meta: compSkipAiMeta,
     allow_lossless_fallback: compLosslessFallback,
     compress_animated_gif: compAnimatedGif,
+    allow_strip_motion_photo: compStripMotion,
+    allow_strip_hdr_gainmap: compStripHdr,
     speed_preset: compSpeedPreset,
   });
 
@@ -491,6 +514,15 @@ export const ExportPage: React.FC<Props> = ({
     setCompareItems(list);
     setCompareIdx(Math.max(0, Math.min(startIndex, list.length - 1)));
     setCompareOpen(true);
+  };
+
+  const openPreviewLightbox = (
+    list: Array<{ id: number; filename?: string; skipContext?: LightboxSkipContext | null }>,
+    startIndex = 0
+  ) => {
+    if (!list.length) return;
+    setLightboxList(list);
+    setLightboxIdx(Math.max(0, Math.min(startIndex, list.length - 1)));
   };
 
   const applyParamsFromCompare = (p: CompareParams) => {
@@ -1069,6 +1101,48 @@ export const ExportPage: React.FC<Props> = ({
                 />
                 <span>大体积动图转动态 WebP 瘦身</span>
               </label>
+              <label
+                className="flex cursor-pointer items-center gap-1.5"
+                title="批量瘦身时，因「画质未达门禁」或「省空间不足门槛」而难以压缩跳过的图片会自动打上 #难压缩·真高信息量 标签（同时自动为遇到的实况/HDR/AI图打上对应标签），方便在图库一键筛选真正高信息量/高品质原图"
+              >
+                <input
+                  type="checkbox"
+                  checked={compTagHard}
+                  onChange={(e) => setCompTagHard(e.target.checked)}
+                  className="accent-amber-500"
+                />
+                <span className={compTagHard ? "text-amber-200" : ""}>
+                  难压缩图自动打标 #真高信息量（并标注实况/HDR/AI）
+                </span>
+              </label>
+              <label
+                className="flex cursor-pointer items-center gap-1.5"
+                title="默认安全跳过实况照片以防丢失内嵌短视频；勾选后将剥离尾嵌 MP4 视频并按普通静图压缩（仍保留备份可一键撤销）"
+              >
+                <input
+                  type="checkbox"
+                  checked={compStripMotion}
+                  onChange={(e) => setCompStripMotion(e.target.checked)}
+                  className="accent-violet-500"
+                />
+                <span className={compStripMotion ? "text-violet-300" : "text-zinc-400"}>
+                  允许压缩实况照（丢弃短视频转静图）
+                </span>
+              </label>
+              <label
+                className="flex cursor-pointer items-center gap-1.5"
+                title="默认安全跳过 HDR GainMap 照片以保留高亮动态范围；勾选后将丢弃增益层转为普通 SDR 静图（仍可一键撤销）"
+              >
+                <input
+                  type="checkbox"
+                  checked={compStripHdr}
+                  onChange={(e) => setCompStripHdr(e.target.checked)}
+                  className="accent-amber-500"
+                />
+                <span className={compStripHdr ? "text-amber-300" : "text-zinc-400"}>
+                  允许压缩 HDR 增益图（转普通 SDR）
+                </span>
+              </label>
               <label className="flex items-center gap-1 text-zinc-400">
                 <span>编码速度:</span>
                 <select
@@ -1169,6 +1243,10 @@ export const ExportPage: React.FC<Props> = ({
             (Array.isArray(cpuLane.result?.skipped_samples) && cpuLane.result.skipped_samples.length > 0
               ? cpuLane.result.skipped_samples
               : cpuLane.progress?.skipped_samples) || [];
+          const autoTagged: Record<string, number> =
+            (cpuLane.result?.auto_tagged_counts && Object.values(cpuLane.result.auto_tagged_counts).some((v: any) => Number(v) > 0)
+              ? cpuLane.result.auto_tagged_counts
+              : cpuLane.progress?.auto_tagged_counts) || {};
           const filteredSkipSamples =
             skipReasonFilter === "all"
               ? skipSamples
@@ -1225,6 +1303,49 @@ export const ExportPage: React.FC<Props> = ({
                     width: `${Math.min(100, Math.round(((cpuLane.progress?.done || 0) / Math.max(1, cpuLane.progress?.total || 1)) * 100))}%`,
                   }}
                 />
+              </div>
+            )}
+
+            {/* Auto-Tagged Summary Pills (Click to jump straight to Gallery with that tag!) */}
+            {Object.values(autoTagged).some((v) => Number(v) > 0) && (
+              <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-950/15 px-2.5 py-1.5 text-[11px]">
+                <span className="text-amber-200/90">已自动打标（点击去图库查看）：</span>
+                {Number(autoTagged.hard_to_compress || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpGalleryWithTag?.("quality:high_density")}
+                    className="rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 font-medium text-amber-100 hover:bg-amber-500/35"
+                  >
+                    ★ 难压缩·真高信息量 ({Number(autoTagged.hard_to_compress).toLocaleString()}) →
+                  </button>
+                )}
+                {Number(autoTagged.motion_photo || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpGalleryWithTag?.("attr:motion_photo")}
+                    className="rounded border border-violet-400/50 bg-violet-500/20 px-2 py-0.5 text-violet-100 hover:bg-violet-500/35"
+                  >
+                    🎬 实况动态照 ({Number(autoTagged.motion_photo).toLocaleString()}) →
+                  </button>
+                )}
+                {Number(autoTagged.hdr_gainmap || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpGalleryWithTag?.("attr:hdr_gainmap")}
+                    className="rounded border border-orange-400/50 bg-orange-500/20 px-2 py-0.5 text-orange-100 hover:bg-orange-500/35"
+                  >
+                    ☀️ HDR增益图 ({Number(autoTagged.hdr_gainmap).toLocaleString()}) →
+                  </button>
+                )}
+                {Number(autoTagged.ai_meta || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpGalleryWithTag?.("attr:ai_generated")}
+                    className="rounded border border-fuchsia-400/50 bg-fuchsia-500/20 px-2 py-0.5 text-fuchsia-100 hover:bg-fuchsia-500/35"
+                  >
+                    🤖 含AI绘图参数 ({Number(autoTagged.ai_meta).toLocaleString()}) →
+                  </button>
+                )}
               </div>
             )}
 
@@ -1299,66 +1420,103 @@ export const ExportPage: React.FC<Props> = ({
                   );
                 })()}
 
-                {/* Expandable Skipped Image Samples Table with 1-Click Visual Compare */}
+                {/* Expandable Skipped Image Samples Table with Direct Click-to-Preview & 1-Click Visual Compare */}
                 {showSkipSamples && filteredSkipSamples.length > 0 && (
-                  <div className="max-h-60 overflow-y-auto rounded border border-zinc-800/80">
+                  <div className="max-h-64 overflow-y-auto rounded border border-zinc-800/80">
                     <table className="w-full text-left text-[11px]">
                       <thead className="sticky top-0 bg-zinc-900 text-zinc-400">
                         <tr>
-                          <th className="px-2 py-1">文件名</th>
+                          <th className="px-2 py-1">文件名（点击直接预览 & 探视频/HDR/AI）</th>
                           <th className="px-2 py-1">格式 / 分辨率</th>
                           <th className="px-2 py-1">原体积 / 试压体积</th>
                           <th className="px-2 py-1">实测画质</th>
                           <th className="px-2 py-1">跳过原因</th>
-                          <th className="px-2 py-1 text-right">诊断</th>
+                          <th className="px-2 py-1 text-right">操作</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-zinc-800/70">
-                        {filteredSkipSamples.map((it: any, rIdx: number) => (
-                          <tr key={`${it.id}-${rIdx}`} className="hover:bg-zinc-900/50">
-                            <td className="max-w-44 truncate px-2 py-1 text-zinc-200" title={it.path}>
-                              {it.filename}
-                            </td>
-                            <td className="px-2 py-1 font-mono text-[10px] text-zinc-400">
-                              {(it.real_ext || "").replace(/^\./, "").toUpperCase() || "?"} · {it.width}×{it.height}
-                            </td>
-                            <td className="px-2 py-1 font-mono text-[10px] text-zinc-300">
-                              {formatBytes(it.orig_bytes)}
-                              {it.new_bytes > 0 && (
-                                <span className="ml-1 text-zinc-400">
-                                  → {formatBytes(it.new_bytes)} ({it.saving_ratio >= 0 ? `-${(it.saving_ratio * 100).toFixed(0)}%` : `+${Math.abs(it.saving_ratio * 100).toFixed(0)}%`})
+                        {filteredSkipSamples.map((it: any, rIdx: number) => {
+                          const openThisSkipPreview = () =>
+                            openPreviewLightbox(
+                              filteredSkipSamples.map((x: any) => ({
+                                id: x.id,
+                                filename: x.filename,
+                                skipContext: {
+                                  reason: x.reason,
+                                  reasonLabel: formatSkipReasonLabel(x.reason),
+                                  orig_bytes: x.orig_bytes,
+                                  new_bytes: x.new_bytes,
+                                  saving_ratio: x.saving_ratio,
+                                  ssim: x.ssim,
+                                  min_block_ssim: x.min_block_ssim,
+                                  psnr: x.psnr,
+                                },
+                              })),
+                              rIdx
+                            );
+                          return (
+                            <tr
+                              key={`${it.id}-${rIdx}`}
+                              onClick={openThisSkipPreview}
+                              className="cursor-pointer hover:bg-zinc-900/70"
+                            >
+                              <td
+                                className="max-w-44 truncate px-2 py-1 text-sky-200 underline-offset-2 hover:underline"
+                                title={`点击预览原图与内嵌信息：${it.path}`}
+                              >
+                                {it.filename}
+                              </td>
+                              <td className="px-2 py-1 font-mono text-[10px] text-zinc-400">
+                                {(it.real_ext || "").replace(/^\./, "").toUpperCase() || "?"} · {it.width}×{it.height}
+                              </td>
+                              <td className="px-2 py-1 font-mono text-[10px] text-zinc-300">
+                                {formatBytes(it.orig_bytes)}
+                                {it.new_bytes > 0 && (
+                                  <span className="ml-1 text-zinc-400">
+                                    → {formatBytes(it.new_bytes)} ({it.saving_ratio >= 0 ? `-${(it.saving_ratio * 100).toFixed(0)}%` : `+${Math.abs(it.saving_ratio * 100).toFixed(0)}%`})
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-2 py-1 font-mono text-[10px] text-zinc-400">
+                                {it.ssim > 0 && it.ssim < 1
+                                  ? `SSIM ${it.ssim.toFixed(4)} (块${(it.min_block_ssim || 0).toFixed(3)}) / ${(it.psnr || 0).toFixed(1)}dB`
+                                  : "-"}
+                              </td>
+                              <td className="px-2 py-1">
+                                <span
+                                  className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-amber-200"
+                                  title={SKIP_REASON_TIPS[it.reason] || it.reason}
+                                >
+                                  {formatSkipReasonLabel(it.reason)}
                                 </span>
-                              )}
-                            </td>
-                            <td className="px-2 py-1 font-mono text-[10px] text-zinc-400">
-                              {it.ssim > 0 && it.ssim < 1
-                                ? `SSIM ${it.ssim.toFixed(4)} (块${(it.min_block_ssim || 0).toFixed(3)}) / ${(it.psnr || 0).toFixed(1)}dB`
-                                : "-"}
-                            </td>
-                            <td className="px-2 py-1">
-                              <span
-                                className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-amber-200"
-                                title={SKIP_REASON_TIPS[it.reason] || it.reason}
-                              >
-                                {formatSkipReasonLabel(it.reason)}
-                              </span>
-                            </td>
-                            <td className="px-2 py-1 text-right">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openCompareModal(
-                                    filteredSkipSamples.map((x: any) => ({ id: x.id, filename: x.filename })),
-                                    rIdx
-                                  )
-                                }
-                                className="inline-flex items-center gap-1 rounded bg-sky-600/20 px-2 py-0.5 text-[10px] text-sky-300 hover:bg-sky-600 hover:text-white"
-                              >
-                                <Eye className="h-3 w-3" /> 对比试调
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                              </td>
+                              <td className="px-2 py-1 text-right">
+                                <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                                  <button
+                                    type="button"
+                                    onClick={openThisSkipPreview}
+                                    className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-200 hover:bg-zinc-700 hover:text-white"
+                                    title="直接预览原图并探测内嵌实况视频 / HDR 增益图 / AI 提示词"
+                                  >
+                                    预览
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openCompareModal(
+                                        filteredSkipSamples.map((x: any) => ({ id: x.id, filename: x.filename })),
+                                        rIdx
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 rounded bg-sky-600/20 px-2 py-0.5 text-[10px] text-sky-300 hover:bg-sky-600 hover:text-white"
+                                  >
+                                    <Eye className="h-3 w-3" /> 对比试调
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -1453,59 +1611,103 @@ export const ExportPage: React.FC<Props> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/70">
-                    {compPreview.items.map((it: any, rowIdx: number) => (
-                      <tr key={it.id} className="hover:bg-zinc-900/50">
-                        <td className="max-w-44 truncate px-2 py-1 text-zinc-200" title={it.path}>
-                          {it.filename}
-                        </td>
-                        <td className="px-2 py-1 font-mono text-zinc-400">
-                          {it.width}×{it.height}
-                          {it.downscaled ? ` → ${it.new_width}×${it.new_height}` : ""}
-                        </td>
-                        <td className="px-2 py-1 font-mono">
-                          {it.status === "ok" ? (
-                            <span className="text-emerald-300">
-                              {formatBytes(it.orig_bytes)} → {formatBytes(it.new_bytes)} (-
-                              {(it.saving_ratio * 100).toFixed(0)}%)
-                            </span>
-                          ) : (
-                            <span className="text-zinc-500">{formatBytes(it.orig_bytes)}</span>
-                          )}
-                        </td>
-                        <td className="px-2 py-1 font-mono text-zinc-300">
-                          {it.status === "ok"
-                            ? `${it.ssim} (块${it.min_block_ssim}) / ${it.psnr}dB`
-                            : it.ssim > 0 && it.ssim < 1
-                            ? `${it.ssim} / ${it.psnr}dB`
-                            : "-"}
-                        </td>
-                        <td className="px-2 py-1">
-                          {it.status === "ok" ? (
-                            <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                              ✓ {it.used_quality}
-                            </span>
-                          ) : (
-                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                              {SKIP_REASON_LABELS[it.reason] || it.reason}
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-2 py-1 text-right">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              openCompareModal(
-                                compPreview.items.map((x: any) => ({ id: x.id, filename: x.filename })),
-                                rowIdx
-                              )
-                            }
-                            className="inline-flex items-center gap-1 rounded bg-sky-600/25 px-2 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-600 hover:text-white"
+                    {compPreview.items.map((it: any, rowIdx: number) => {
+                      const openRowPreview = () =>
+                        openPreviewLightbox(
+                          compPreview.items.map((x: any) => ({
+                            id: x.id,
+                            filename: x.filename,
+                            skipContext:
+                              x.status === "ok"
+                                ? {
+                                    reason: "ok",
+                                    reasonLabel: `抽测通过 · ${x.used_quality || ""}`,
+                                    orig_bytes: x.orig_bytes,
+                                    new_bytes: x.new_bytes,
+                                    saving_ratio: x.saving_ratio,
+                                    ssim: x.ssim,
+                                    min_block_ssim: x.min_block_ssim,
+                                    psnr: x.psnr,
+                                  }
+                                : {
+                                    reason: x.reason,
+                                    reasonLabel: formatSkipReasonLabel(x.reason),
+                                    orig_bytes: x.orig_bytes,
+                                    new_bytes: x.new_bytes,
+                                    saving_ratio: x.saving_ratio,
+                                    ssim: x.ssim,
+                                    min_block_ssim: x.min_block_ssim,
+                                    psnr: x.psnr,
+                                  },
+                          })),
+                          rowIdx
+                        );
+                      return (
+                        <tr key={it.id} onClick={openRowPreview} className="cursor-pointer hover:bg-zinc-900/70">
+                          <td
+                            className="max-w-44 truncate px-2 py-1 text-sky-200 underline-offset-2 hover:underline"
+                            title={`点击预览原图与内嵌信息：${it.path}`}
                           >
-                            <Eye className="h-3 w-3" /> 对比
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                            {it.filename}
+                          </td>
+                          <td className="px-2 py-1 font-mono text-zinc-400">
+                            {it.width}×{it.height}
+                            {it.downscaled ? ` → ${it.new_width}×${it.new_height}` : ""}
+                          </td>
+                          <td className="px-2 py-1 font-mono">
+                            {it.status === "ok" ? (
+                              <span className="text-emerald-300">
+                                {formatBytes(it.orig_bytes)} → {formatBytes(it.new_bytes)} (-
+                                {(it.saving_ratio * 100).toFixed(0)}%)
+                              </span>
+                            ) : (
+                              <span className="text-zinc-500">{formatBytes(it.orig_bytes)}</span>
+                            )}
+                          </td>
+                          <td className="px-2 py-1 font-mono text-zinc-300">
+                            {it.status === "ok"
+                              ? `${it.ssim} (块${it.min_block_ssim}) / ${it.psnr}dB`
+                              : it.ssim > 0 && it.ssim < 1
+                              ? `${it.ssim} / ${it.psnr}dB`
+                              : "-"}
+                          </td>
+                          <td className="px-2 py-1">
+                            {it.status === "ok" ? (
+                              <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                ✓ {it.used_quality}
+                              </span>
+                            ) : (
+                              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                {SKIP_REASON_LABELS[it.reason] || it.reason}
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-2 py-1 text-right">
+                            <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                onClick={openRowPreview}
+                                className="rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-200 hover:bg-zinc-700 hover:text-white"
+                              >
+                                预览
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openCompareModal(
+                                    compPreview.items.map((x: any) => ({ id: x.id, filename: x.filename })),
+                                    rowIdx
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded bg-sky-600/25 px-2 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-600 hover:text-white"
+                              >
+                                <Eye className="h-3 w-3" /> 对比
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1587,6 +1789,34 @@ export const ExportPage: React.FC<Props> = ({
         skipReasonLabels={SKIP_REASON_LABELS}
         onClose={() => setCompareOpen(false)}
         onApplyParams={applyParamsFromCompare}
+      />
+
+      <LightboxModal
+        imageId={lightboxIdx !== null ? (lightboxList[lightboxIdx]?.id ?? null) : null}
+        skipContext={lightboxIdx !== null ? (lightboxList[lightboxIdx]?.skipContext ?? null) : null}
+        onClose={() => setLightboxIdx(null)}
+        onPrev={
+          lightboxIdx !== null && lightboxIdx > 0 ? () => setLightboxIdx((i) => (i !== null && i > 0 ? i - 1 : i)) : undefined
+        }
+        onNext={
+          lightboxIdx !== null && lightboxIdx < lightboxList.length - 1
+            ? () => setLightboxIdx((i) => (i !== null && i < lightboxList.length - 1 ? i + 1 : i))
+            : undefined
+        }
+        onSelectImageId={(id) => {
+          const foundIdx = lightboxList.findIndex((x) => x.id === id);
+          if (foundIdx >= 0) setLightboxIdx(foundIdx);
+          else {
+            setLightboxList([{ id }]);
+            setLightboxIdx(0);
+          }
+        }}
+        onOpenCompare={(id) => {
+          const curList = lightboxList.map((x) => ({ id: x.id, filename: x.filename }));
+          const idxFound = curList.findIndex((x) => x.id === id);
+          setLightboxIdx(null);
+          openCompareModal(curList.length ? curList : [{ id }], idxFound >= 0 ? idxFound : 0);
+        }}
       />
 
       <DirPickerModal
