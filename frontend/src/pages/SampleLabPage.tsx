@@ -22,6 +22,7 @@ import { LightboxModal } from "../components/LightboxModal";
 import { formatBytes, isNsfwRating, SampleItem, SampleProject, STATUS_LABELS } from "../types";
 
 interface Props {
+  active?: boolean;
   privacyMode: boolean;
   onJumpGalleryWithTag?: (tagName: string) => void;
 }
@@ -123,21 +124,35 @@ const SampleCropCard: React.FC<{
 };
 
 const SAMPLE_PAGE_SIZE_KEY = "qqvault_sample_page_size";
+const SAMPLE_PREFS_KEY = "qqvault_sample_prefs_v1";
 const SAMPLE_PAGE_SIZE_OPTIONS = [60, 120, 180, 400, 1000] as const;
 
 type QueueMode = "top" | "uncertain" | "labeled";
 
-export const SampleLabPage: React.FC<Props> = ({ privacyMode, onJumpGalleryWithTag }) => {
+function readSamplePrefs(): Record<string, any> {
+  try {
+    const raw = localStorage.getItem(SAMPLE_PREFS_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+export const SampleLabPage: React.FC<Props> = ({ active = true, privacyMode, onJumpGalleryWithTag }) => {
+  const initPrefs = useRef<Record<string, any>>(readSamplePrefs()).current;
+  const prevActiveRef = useRef<boolean>(active);
   const [projects, setProjects] = useState<SampleProject[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
   const [newName, setNewName] = useState("");
   const [textQuery, setTextQuery] = useState("");
-  const [regC, setRegC] = useState<number>(0.5);
-  const [useGeometry, setUseGeometry] = useState<boolean>(false);
-  const [geomWeight, setGeomWeight] = useState<number>(0.3);
-  const [useMtime, setUseMtime] = useState<boolean>(false);
-  const [timeWeight, setTimeWeight] = useState<number>(0.25);
-  const [queueMode, setQueueMode] = useState<QueueMode>("top");
+  const [regC, setRegC] = useState<number>(() => (typeof initPrefs.regC === "number" ? initPrefs.regC : 0.5));
+  const [useGeometry, setUseGeometry] = useState<boolean>(() => Boolean(initPrefs.useGeometry));
+  const [geomWeight, setGeomWeight] = useState<number>(() => (typeof initPrefs.geomWeight === "number" ? initPrefs.geomWeight : 0.3));
+  const [useMtime, setUseMtime] = useState<boolean>(() => Boolean(initPrefs.useMtime));
+  const [timeWeight, setTimeWeight] = useState<number>(() => (typeof initPrefs.timeWeight === "number" ? initPrefs.timeWeight : 0.25));
+  const [queueMode, setQueueMode] = useState<QueueMode>(() =>
+    initPrefs.queueMode === "uncertain" || initPrefs.queueMode === "labeled" ? initPrefs.queueMode : "top"
+  );
 
   const [results, setResults] = useState<any[]>([]);
   const [searchMeta, setSearchMeta] = useState<any>(null);
@@ -146,8 +161,10 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode, onJumpGalleryWithT
   const [lastAppliedTag, setLastAppliedTag] = useState<string>("");
   const [lastApplySummary, setLastApplySummary] = useState<string>("");
   const [error, setError] = useState("");
-  const [minScore, setMinScore] = useState<number>(0.65);
-  const [applyWithTag, setApplyWithTag] = useState<boolean>(true);
+  const [minScore, setMinScore] = useState<number>(() => (typeof initPrefs.minScore === "number" ? initPrefs.minScore : 0.65));
+  const [applyWithTag, setApplyWithTag] = useState<boolean>(() =>
+    typeof initPrefs.applyWithTag === "boolean" ? initPrefs.applyWithTag : true
+  );
   const [lightboxId, setLightboxId] = useState<number | null>(null);
   const [page, setPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(() => {
@@ -199,8 +216,27 @@ export const SampleLabPage: React.FC<Props> = ({ privacyMode, onJumpGalleryWithT
   }, [activeId]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(
+        SAMPLE_PREFS_KEY,
+        JSON.stringify({ regC, useGeometry, geomWeight, useMtime, timeWeight, queueMode, minScore, applyWithTag })
+      );
+    } catch {
+      // ignore
+    }
+  }, [regC, useGeometry, geomWeight, useMtime, timeWeight, queueMode, minScore, applyWithTag]);
+
+  useEffect(() => {
     loadProjects();
   }, []);
+
+  // Silently sync project label counts when returning from Gallery/Lightbox without clearing search results
+  useEffect(() => {
+    if (active && !prevActiveRef.current) {
+      loadProjects().catch(() => {});
+    }
+    prevActiveRef.current = active;
+  }, [active]);
 
   const activeProject = projects.find((p) => p.id === activeId) || null;
   const canTrainFull = !!activeProject && activeProject.pos_count >= 2 && activeProject.neg_count >= 2;

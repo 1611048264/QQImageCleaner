@@ -52,6 +52,7 @@ const SKIP_REASON_LABELS: Record<string, string> = {
 };
 
 interface Props {
+  active?: boolean;
   job?: JobState;
   onRefreshJob?: () => void;
   compressTarget?: CompressTarget | null;
@@ -59,19 +60,51 @@ interface Props {
   onBackToGallery?: () => void;
 }
 
+const EXPORT_PREFS_KEY = "qqvault_export_prefs_v1";
+const VALID_COMP_FORMATS = new Set([
+  "webp",
+  "jpeg",
+  "keep_format",
+  "webp_lossless",
+  "lossless_to_webp",
+  "lossless_only_webp",
+]);
+
+function readExportPrefs(): Record<string, any> {
+  try {
+    const raw = localStorage.getItem(EXPORT_PREFS_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
 export const ExportPage: React.FC<Props> = ({
+  active = true,
   job,
   onRefreshJob,
   compressTarget,
   onClearCompressTarget,
   onBackToGallery,
 }) => {
+  const initPrefs = useRef<Record<string, any>>(readExportPrefs()).current;
+  const prevActiveRef = useRef<boolean>(active);
+  const savedMinSizeBeforeTargetRef = useRef<number | null>(null);
+
   const [sfwDir, setSfwDir] = useState(() => localStorage.getItem("qqvault_sfw_dir") || "");
   const [nsfwDir, setNsfwDir] = useState(() => localStorage.getItem("qqvault_nsfw_dir") || "");
-  const [transferMode, setTransferMode] = useState<"hardlink" | "copy">("hardlink");
-  const [separateNsfw, setSeparateNsfw] = useState(true);
-  const [writeTagTxt, setWriteTagTxt] = useState(true);
-  const [writeEagleJson, setWriteEagleJson] = useState(true);
+  const [transferMode, setTransferMode] = useState<"hardlink" | "copy">(() =>
+    initPrefs.transferMode === "copy" ? "copy" : "hardlink"
+  );
+  const [separateNsfw, setSeparateNsfw] = useState<boolean>(() =>
+    typeof initPrefs.separateNsfw === "boolean" ? initPrefs.separateNsfw : true
+  );
+  const [writeTagTxt, setWriteTagTxt] = useState<boolean>(() =>
+    typeof initPrefs.writeTagTxt === "boolean" ? initPrefs.writeTagTxt : true
+  );
+  const [writeEagleJson, setWriteEagleJson] = useState<boolean>(() =>
+    typeof initPrefs.writeEagleJson === "boolean" ? initPrefs.writeEagleJson : true
+  );
   const [exportResult, setExportResult] = useState<any>(null);
 
   const [quarantineDir, setQuarantineDir] = useState(() => localStorage.getItem("qqvault_quarantine_dir") || "");
@@ -81,25 +114,51 @@ export const ExportPage: React.FC<Props> = ({
   const [pickerTarget, setPickerTarget] = useState<"sfw" | "nsfw" | "quarantine" | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Quality-Gated Batch Compression Options
-  const [compMinSizeMb, setCompMinSizeMb] = useState<number>(2);
+  // Quality-Gated Batch Compression Options (persisted to localStorage so choices survive tab switch & refresh)
+  const [compMinSizeMb, setCompMinSizeMb] = useState<number>(() =>
+    typeof initPrefs.compMinSizeMb === "number" ? initPrefs.compMinSizeMb : 2
+  );
   const [compFormat, setCompFormat] = useState<
     "webp" | "jpeg" | "keep_format" | "webp_lossless" | "lossless_to_webp" | "lossless_only_webp"
-  >("webp");
-  const [compKeepExt, setCompKeepExt] = useState<boolean>(false);
-  const [compMinSsim, setCompMinSsim] = useState<number>(0.985);
-  const [compMinPsnr, setCompMinPsnr] = useState<number>(38);
-  const [compMinSaving, setCompMinSaving] = useState<number>(0.2);
-  const [compScope, setCompScope] = useState<"non_trash" | "keep" | "unreviewed">("non_trash");
-  const [compCategories, setCompCategories] = useState<string[]>([]);
-  const [compMaxEdgePreset, setCompMaxEdgePreset] = useState<string>("0");
-  const [compCustomEdge, setCompCustomEdge] = useState<number>(3000);
-  const [compProtectLong, setCompProtectLong] = useState<boolean>(true);
-  const [compSkipAiMeta, setCompSkipAiMeta] = useState<boolean>(true);
-  const [compSkipCompressed, setCompSkipCompressed] = useState<boolean>(true);
-  const [compLosslessFallback, setCompLosslessFallback] = useState<boolean>(true);
-  const [compAnimatedGif, setCompAnimatedGif] = useState<boolean>(false);
-  const [compSpeedPreset, setCompSpeedPreset] = useState<"fast" | "balanced">("fast");
+  >(() => (VALID_COMP_FORMATS.has(initPrefs.compFormat) ? initPrefs.compFormat : "webp"));
+  const [compKeepExt, setCompKeepExt] = useState<boolean>(() => Boolean(initPrefs.compKeepExt));
+  const [compMinSsim, setCompMinSsim] = useState<number>(() =>
+    typeof initPrefs.compMinSsim === "number" ? initPrefs.compMinSsim : 0.985
+  );
+  const [compMinPsnr, setCompMinPsnr] = useState<number>(() =>
+    typeof initPrefs.compMinPsnr === "number" ? initPrefs.compMinPsnr : 38
+  );
+  const [compMinSaving, setCompMinSaving] = useState<number>(() =>
+    typeof initPrefs.compMinSaving === "number" ? initPrefs.compMinSaving : 0.2
+  );
+  const [compScope, setCompScope] = useState<"non_trash" | "keep" | "unreviewed">(() =>
+    initPrefs.compScope === "keep" || initPrefs.compScope === "unreviewed" ? initPrefs.compScope : "non_trash"
+  );
+  const [compCategories, setCompCategories] = useState<string[]>(() =>
+    Array.isArray(initPrefs.compCategories) ? initPrefs.compCategories.filter((x: any) => typeof x === "string") : []
+  );
+  const [compMaxEdgePreset, setCompMaxEdgePreset] = useState<string>(() =>
+    typeof initPrefs.compMaxEdgePreset === "string" ? initPrefs.compMaxEdgePreset : "0"
+  );
+  const [compCustomEdge, setCompCustomEdge] = useState<number>(() =>
+    typeof initPrefs.compCustomEdge === "number" ? initPrefs.compCustomEdge : 3000
+  );
+  const [compProtectLong, setCompProtectLong] = useState<boolean>(() =>
+    typeof initPrefs.compProtectLong === "boolean" ? initPrefs.compProtectLong : true
+  );
+  const [compSkipAiMeta, setCompSkipAiMeta] = useState<boolean>(() =>
+    typeof initPrefs.compSkipAiMeta === "boolean" ? initPrefs.compSkipAiMeta : true
+  );
+  const [compSkipCompressed, setCompSkipCompressed] = useState<boolean>(() =>
+    typeof initPrefs.compSkipCompressed === "boolean" ? initPrefs.compSkipCompressed : true
+  );
+  const [compLosslessFallback, setCompLosslessFallback] = useState<boolean>(() =>
+    typeof initPrefs.compLosslessFallback === "boolean" ? initPrefs.compLosslessFallback : true
+  );
+  const [compAnimatedGif, setCompAnimatedGif] = useState<boolean>(() => Boolean(initPrefs.compAnimatedGif));
+  const [compSpeedPreset, setCompSpeedPreset] = useState<"fast" | "balanced">(() =>
+    initPrefs.compSpeedPreset === "balanced" ? "balanced" : "fast"
+  );
   const [procRssMb, setProcRssMb] = useState<number | null>(null);
   const [trimBusy, setTrimBusy] = useState<boolean>(false);
   const [backfillBusy, setBackfillBusy] = useState<boolean>(false);
@@ -113,9 +172,75 @@ export const ExportPage: React.FC<Props> = ({
   const prevCompStatusRef = useRef<string>("idle");
   const compressSectionRef = useRef<HTMLDivElement>(null);
 
+  // Persist all Export & Compression toggle/select choices to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        EXPORT_PREFS_KEY,
+        JSON.stringify({
+          transferMode,
+          separateNsfw,
+          writeTagTxt,
+          writeEagleJson,
+          compMinSizeMb: compressTarget ? (savedMinSizeBeforeTargetRef.current ?? compMinSizeMb) : compMinSizeMb,
+          compFormat,
+          compKeepExt,
+          compMinSsim,
+          compMinPsnr,
+          compMinSaving,
+          compScope,
+          compCategories,
+          compMaxEdgePreset,
+          compCustomEdge,
+          compProtectLong,
+          compSkipAiMeta,
+          compSkipCompressed,
+          compLosslessFallback,
+          compAnimatedGif,
+          compSpeedPreset,
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }, [
+    transferMode,
+    separateNsfw,
+    writeTagTxt,
+    writeEagleJson,
+    compressTarget,
+    compMinSizeMb,
+    compFormat,
+    compKeepExt,
+    compMinSsim,
+    compMinPsnr,
+    compMinSaving,
+    compScope,
+    compCategories,
+    compMaxEdgePreset,
+    compCustomEdge,
+    compProtectLong,
+    compSkipAiMeta,
+    compSkipCompressed,
+    compLosslessFallback,
+    compAnimatedGif,
+    compSpeedPreset,
+  ]);
+
+  // Silently refresh history when returning to kept-alive Export tab
+  useEffect(() => {
+    if (active && !prevActiveRef.current) {
+      loadHistory().catch(() => {});
+    }
+    prevActiveRef.current = active;
+  }, [active]);
+
   // When arriving with a targeted selection or filter from Gallery, remove size floor & scroll right to Channel 3
   useEffect(() => {
     if (!compressTarget) return;
+    if (savedMinSizeBeforeTargetRef.current === null && compMinSizeMb > 0) {
+      savedMinSizeBeforeTargetRef.current = compMinSizeMb;
+    }
     setCompMinSizeMb(0);
     setCompPreview(null);
     const t = setTimeout(() => {
@@ -692,7 +817,8 @@ export const ExportPage: React.FC<Props> = ({
                   type="button"
                   onClick={() => {
                     onClearCompressTarget();
-                    setCompMinSizeMb(2);
+                    setCompMinSizeMb(savedMinSizeBeforeTargetRef.current ?? 2);
+                    savedMinSizeBeforeTargetRef.current = null;
                     setCompPreview(null);
                   }}
                   className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 hover:text-white"

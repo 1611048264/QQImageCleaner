@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   HardDrive,
   Sparkles,
@@ -15,14 +15,16 @@ import { apiFetch } from "../api";
 import { CATEGORY_LABELS, FORMAT_LABELS, formatBytes, NSFW_MEDIUM_LABELS, NSFW_RATING_LABELS } from "../types";
 
 interface Props {
+  active?: boolean;
   privacyMode: boolean;
   onJumpGallery: (filters: Record<string, any>) => void;
   onJumpTab: (tab: string) => void;
 }
 
-export const DashboardPage: React.FC<Props> = ({ privacyMode, onJumpGallery, onJumpTab }) => {
+export const DashboardPage: React.FC<Props> = ({ active = true, privacyMode, onJumpGallery, onJumpTab }) => {
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const prevActiveRef = useRef<boolean>(active);
 
   const load = async () => {
     setLoading(true);
@@ -37,6 +39,14 @@ export const DashboardPage: React.FC<Props> = ({ privacyMode, onJumpGallery, onJ
   useEffect(() => {
     load();
   }, []);
+
+  // Silently refresh dashboard metrics when switching back to this kept-alive tab
+  useEffect(() => {
+    if (active && !prevActiveRef.current) {
+      load();
+    }
+    prevActiveRef.current = active;
+  }, [active]);
 
   if (loading && !data) {
     return <div className="p-10 text-center text-sm text-zinc-400">正在加载空间体检数据...</div>;

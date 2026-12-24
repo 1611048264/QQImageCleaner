@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   FolderSearch,
   Play,
@@ -21,34 +21,68 @@ import { NsfwTrainerModal } from "../components/NsfwTrainerModal";
 import { JobState, LaneState } from "../types";
 
 interface Props {
+  active?: boolean;
   job: JobState;
   privacyMode: boolean;
   onRefreshJob: () => void;
 }
 
-export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }) => {
+const PIPELINE_PREFS_KEY = "qqvault_pipeline_prefs_v1";
+
+function readPipelinePrefs(): Record<string, any> {
+  try {
+    const raw = localStorage.getItem(PIPELINE_PREFS_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+export const PipelinePage: React.FC<Props> = ({ active = true, job, privacyMode, onRefreshJob }) => {
+  const initPrefs = useRef<Record<string, any>>(readPipelinePrefs()).current;
+  const prevActiveRef = useRef<boolean>(active);
+  const configLoadedRef = useRef<boolean>(false);
   const [ntqqDirs, setNtqqDirs] = useState<any[]>([]);
-  const [selectedDirs, setSelectedDirs] = useState<string[]>([]);
+  const [selectedDirs, setSelectedDirs] = useState<string[]>(() =>
+    Array.isArray(initPrefs.selectedDirs) ? initPrefs.selectedDirs.filter((x: any) => typeof x === "string") : []
+  );
   const [pickerOpen, setPickerOpen] = useState(false);
   const [nsfwTrainerOpen, setNsfwTrainerOpen] = useState(false);
   const [models, setModels] = useState<any[]>([]);
   const [hfMirror, setHfMirror] = useState("https://hf-mirror.com");
   const [sysInfo, setSysInfo] = useState<any>(null);
-  const [wd14Scope, setWd14Scope] = useState("anime_and_art");
-  const [nsfw3dScope, setNsfw3dScope] = useState("photos_and_3d");
-  const [ocrScope, setOcrScope] = useState("screenshots_and_docs");
+  const [wd14Scope, setWd14Scope] = useState<string>(() =>
+    typeof initPrefs.wd14Scope === "string" ? initPrefs.wd14Scope : "anime_and_art"
+  );
+  const [nsfw3dScope, setNsfw3dScope] = useState<string>(() =>
+    typeof initPrefs.nsfw3dScope === "string" ? initPrefs.nsfw3dScope : "photos_and_3d"
+  );
+  const [ocrScope, setOcrScope] = useState<string>(() =>
+    typeof initPrefs.ocrScope === "string" ? initPrefs.ocrScope : "screenshots_and_docs"
+  );
   const [configDraft, setConfigDraft] = useState<any>({});
   const [gpuSaveTip, setGpuSaveTip] = useState<string>("");
-  const [fusedOpts, setFusedOpts] = useState({
-    enable_embed: true,
-    enable_wd14: true,
-    enable_nsfw3d: true,
-    enable_cluster: true,
-    enable_ocr: false,
-    skip_junk_tiny: true,
-  });
+  const [fusedOpts, setFusedOpts] = useState(() => ({
+    enable_embed: initPrefs.fusedOpts?.enable_embed !== false,
+    enable_wd14: initPrefs.fusedOpts?.enable_wd14 !== false,
+    enable_nsfw3d: initPrefs.fusedOpts?.enable_nsfw3d !== false,
+    enable_cluster: initPrefs.fusedOpts?.enable_cluster !== false,
+    enable_ocr: Boolean(initPrefs.fusedOpts?.enable_ocr),
+    skip_junk_tiny: initPrefs.fusedOpts?.skip_junk_tiny !== false,
+  }));
 
-  const loadAll = async () => {
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        PIPELINE_PREFS_KEY,
+        JSON.stringify({ selectedDirs, wd14Scope, nsfw3dScope, ocrScope, fusedOpts })
+      );
+    } catch {
+      // ignore
+    }
+  }, [selectedDirs, wd14Scope, nsfw3dScope, ocrScope, fusedOpts]);
+
+  const loadAll = async (refreshConfigDraft = false) => {
     const [dirsRes, modRes, sysRes] = await Promise.all([
       apiFetch("/api/system/ntqq-dirs"),
       apiFetch("/api/models"),
@@ -58,12 +92,22 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
     setModels(modRes.models || []);
     setHfMirror(modRes.hf_mirror || "https://hf-mirror.com");
     setSysInfo(sysRes);
-    setConfigDraft(sysRes.config || {});
+    if (!configLoadedRef.current || refreshConfigDraft) {
+      configLoadedRef.current = true;
+      setConfigDraft(sysRes.config || {});
+    }
   };
 
   useEffect(() => {
-    loadAll();
+    loadAll(true);
   }, []);
+
+  useEffect(() => {
+    if (active && !prevActiveRef.current) {
+      loadAll(false).catch(() => {});
+    }
+    prevActiveRef.current = active;
+  }, [active]);
 
   useEffect(() => {
     if (
@@ -126,7 +170,7 @@ export const PipelinePage: React.FC<Props> = ({ job, privacyMode, onRefreshJob }
       }),
     });
     alert("配置已保存！");
-    loadAll();
+    loadAll(true);
   };
 
   const hwGpuReady = !!(sysInfo?.hardware?.cuda_available || sysInfo?.hardware?.dml_available || sysInfo?.hardware?.gpu_available);

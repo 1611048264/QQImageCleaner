@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
   Images,
@@ -34,9 +34,22 @@ const IDLE_JOB: JobState = {
   progress: { stage: "idle", message: "空闲", done: 0, total: 0 },
 };
 
+const VALID_TABS = new Set(["dashboard", "gallery", "clusters", "samples", "pipeline", "export"]);
+
 export const App: React.FC = () => {
-  const [tab, setTab] = useState<string>("dashboard");
-  const [clustersMounted, setClustersMounted] = useState<boolean>(false);
+  const [tab, setTab] = useState<string>(() => {
+    try {
+      const saved = sessionStorage.getItem("qqvault_active_tab");
+      if (saved && VALID_TABS.has(saved)) return saved;
+    } catch {
+      // ignore
+    }
+    return "dashboard";
+  });
+  const [mountedTabs, setMountedTabs] = useState<Record<string, boolean>>(() => ({
+    [tab]: true,
+  }));
+  const tabWindowScrollRef = useRef<Record<string, number>>({});
   const [galleryBackToClusters, setGalleryBackToClusters] = useState<string | null>(null);
   const [privacyMode, setPrivacyMode] = useState<boolean>(true);
   const [nsfwPinRequired, setNsfwPinRequired] = useState<boolean>(false);
@@ -105,6 +118,8 @@ export const App: React.FC = () => {
     setGalleryInitFilters(null);
     setGalleryBackToClusters(null);
     setCompressTarget(null);
+    tabWindowScrollRef.current = {};
+    setMountedTabs({ [tab]: true });
     setProjectEpoch((n) => n + 1);
   };
 
@@ -242,11 +257,29 @@ export const App: React.FC = () => {
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [projMenuOpen]);
 
-  const navigateTab = (nextTab: string) => {
-    if (nextTab === "clusters") setClustersMounted(true);
-    if (nextTab === "gallery") setGalleryBackToClusters(null);
+  const switchTab = (nextTab: string) => {
+    if (nextTab !== tab) {
+      tabWindowScrollRef.current[tab] = window.scrollY || 0;
+    }
+    setMountedTabs((prev) => (prev[nextTab] ? prev : { ...prev, [nextTab]: true }));
     setTab(nextTab);
+    try {
+      sessionStorage.setItem("qqvault_active_tab", nextTab);
+    } catch {
+      // ignore
+    }
   };
+
+  const navigateTab = (nextTab: string) => {
+    if (nextTab === "gallery") setGalleryBackToClusters(null);
+    switchTab(nextTab);
+  };
+
+  // Restore document scroll position when returning to window-scrolled tabs (Dashboard/Samples/Pipeline/Export)
+  useLayoutEffect(() => {
+    const savedY = tabWindowScrollRef.current[tab] || 0;
+    window.scrollTo(0, savedY);
+  }, [tab]);
 
   // Global Boss Key (P) toggles Privacy Mode immediately!
   useEffect(() => {
@@ -534,33 +567,39 @@ export const App: React.FC = () => {
           <div className="py-20 text-center text-xs text-zinc-500">正在初始化图库连接...</div>
         ) : (
           <>
-        {tab === "dashboard" && (
-          <DashboardPage
-            key={`dash-${projectEpoch}`}
-            privacyMode={privacyMode}
-            onJumpTab={(t) => navigateTab(t)}
-            onJumpGallery={(f) => {
-              setGalleryInitFilters(f);
-              setGalleryBackToClusters(null);
-              setTab("gallery");
-            }}
-          />
+        {mountedTabs.dashboard && (
+          <div className={tab === "dashboard" ? "block" : "hidden"}>
+            <DashboardPage
+              key={`dash-${projectEpoch}`}
+              active={tab === "dashboard"}
+              privacyMode={privacyMode}
+              onJumpTab={(t) => navigateTab(t)}
+              onJumpGallery={(f) => {
+                setGalleryInitFilters(f);
+                setGalleryBackToClusters(null);
+                switchTab("gallery");
+              }}
+            />
+          </div>
         )}
-        {tab === "gallery" && (
-          <GalleryPage
-            key={`gal-${projectEpoch}`}
-            privacyMode={privacyMode}
-            initialFilters={galleryInitFilters}
-            onConsumeInitialFilters={() => setGalleryInitFilters(null)}
-            backToClustersLabel={galleryBackToClusters}
-            onBackToClusters={() => navigateTab("clusters")}
-            onSendToCompress={(target) => {
-              setCompressTarget(target);
-              setTab("export");
-            }}
-          />
+        {mountedTabs.gallery && (
+          <div className={tab === "gallery" ? "block" : "hidden"}>
+            <GalleryPage
+              key={`gal-${projectEpoch}`}
+              active={tab === "gallery"}
+              privacyMode={privacyMode}
+              initialFilters={galleryInitFilters}
+              onConsumeInitialFilters={() => setGalleryInitFilters(null)}
+              backToClustersLabel={galleryBackToClusters}
+              onBackToClusters={() => navigateTab("clusters")}
+              onSendToCompress={(target) => {
+                setCompressTarget(target);
+                switchTab("export");
+              }}
+            />
+          </div>
         )}
-        {clustersMounted && (
+        {mountedTabs.clusters && (
           <div className={tab === "clusters" ? "block" : "hidden"}>
             <ClustersPage
               key={`cl-${projectEpoch}`}
@@ -571,44 +610,53 @@ export const App: React.FC = () => {
               onOpenClusterInGallery={(cid) => {
                 setGalleryInitFilters({ cluster_id: cid });
                 setGalleryBackToClusters("返回相似簇");
-                setTab("gallery");
+                switchTab("gallery");
               }}
               onOpenDupGroupInGallery={(gid) => {
                 setGalleryInitFilters({ dup_group_id: gid, sort_by: "file_size" });
                 setGalleryBackToClusters("返回重复组");
-                setTab("gallery");
+                switchTab("gallery");
               }}
             />
           </div>
         )}
-        {tab === "samples" && (
-          <SampleLabPage
-            key={`smp-${projectEpoch}`}
-            privacyMode={privacyMode}
-            onJumpGalleryWithTag={(tagName) => {
-              setGalleryInitFilters({ include_tags: [tagName] });
-              setGalleryBackToClusters(null);
-              setTab("gallery");
-            }}
-          />
+        {mountedTabs.samples && (
+          <div className={tab === "samples" ? "block" : "hidden"}>
+            <SampleLabPage
+              key={`smp-${projectEpoch}`}
+              active={tab === "samples"}
+              privacyMode={privacyMode}
+              onJumpGalleryWithTag={(tagName) => {
+                setGalleryInitFilters({ include_tags: [tagName] });
+                setGalleryBackToClusters(null);
+                switchTab("gallery");
+              }}
+            />
+          </div>
         )}
-        {tab === "pipeline" && (
-          <PipelinePage key={`pip-${projectEpoch}`} job={job} privacyMode={privacyMode} onRefreshJob={pollJob} />
+        {mountedTabs.pipeline && (
+          <div className={tab === "pipeline" ? "block" : "hidden"}>
+            <PipelinePage
+              key={`pip-${projectEpoch}`}
+              active={tab === "pipeline"}
+              job={job}
+              privacyMode={privacyMode}
+              onRefreshJob={pollJob}
+            />
+          </div>
         )}
-        {tab === "export" && (
-          <ExportPage
-            key={`exp-${projectEpoch}`}
-            job={job}
-            onRefreshJob={pollJob}
-            compressTarget={compressTarget}
-            onClearCompressTarget={() => setCompressTarget(null)}
-            onBackToGallery={() => {
-              if (compressTarget?.mode === "filter" && compressTarget.filter) {
-                setGalleryInitFilters(compressTarget.filter);
-              }
-              setTab("gallery");
-            }}
-          />
+        {mountedTabs.export && (
+          <div className={tab === "export" ? "block" : "hidden"}>
+            <ExportPage
+              key={`exp-${projectEpoch}`}
+              active={tab === "export"}
+              job={job}
+              onRefreshJob={pollJob}
+              compressTarget={compressTarget}
+              onClearCompressTarget={() => setCompressTarget(null)}
+              onBackToGallery={() => switchTab("gallery")}
+            />
+          </div>
         )}
           </>
         )}

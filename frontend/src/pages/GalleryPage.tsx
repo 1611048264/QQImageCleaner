@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Search,
@@ -43,6 +43,7 @@ import {
 } from "../types";
 
 interface Props {
+  active?: boolean;
   privacyMode: boolean;
   initialFilters?: Record<string, any> | null;
   onConsumeInitialFilters?: () => void;
@@ -55,6 +56,7 @@ const GALLERY_PAGE_SIZE_KEY = "qqvault_gallery_page_size";
 const GALLERY_PAGE_SIZE_OPTIONS = [60, 120, 240, 500, 1000, 2000] as const;
 
 export const GalleryPage: React.FC<Props> = ({
+  active = true,
   privacyMode,
   initialFilters,
   onConsumeInitialFilters,
@@ -174,17 +176,20 @@ export const GalleryPage: React.FC<Props> = ({
 
   // Virtual Grid Layout
   const scrollParentRef = useRef<HTMLDivElement>(null);
+  const savedScrollTopRef = useRef<number>(0);
   const [cols, setCols] = useState<number>(5);
 
   useEffect(() => {
+    if (!active) return;
     const updateCols = () => {
-      const w = scrollParentRef.current?.clientWidth || window.innerWidth - 320;
+      const cw = scrollParentRef.current?.clientWidth || 0;
+      const w = cw > 100 ? cw : Math.max(400, window.innerWidth - 320);
       setCols(Math.max(2, Math.floor(w / 205)));
     };
     updateCols();
     window.addEventListener("resize", updateCols);
     return () => window.removeEventListener("resize", updateCols);
-  }, []);
+  }, [active]);
 
   // Track initialFilters already consumed on mount + latest query request to prevent stale responses overwriting newer ones
   const initialFiltersOnMountRef = useRef<Record<string, any> | null>(initialFilters ?? null);
@@ -212,6 +217,31 @@ export const GalleryPage: React.FC<Props> = ({
     setNsfwMediums(initialFilters.nsfw_mediums || []);
     setIncludeTags(initialFilters.include_tags || []);
     setExcludeTags(initialFilters.exclude_tags || []);
+    setMinSizeKb(initialFilters.min_size != null ? String(Math.round(Number(initialFilters.min_size) / 1024)) : "");
+    setMinInfo(initialFilters.min_info != null ? String(initialFilters.min_info) : "");
+    setMaxInfo(initialFilters.max_info != null ? String(initialFilters.max_info) : "");
+    setMinAes(initialFilters.min_aesthetic != null ? String(initialFilters.min_aesthetic) : "");
+    setMinDup(initialFilters.min_dup_count != null ? String(initialFilters.min_dup_count) : "");
+    setMinWidth(initialFilters.min_width != null ? String(initialFilters.min_width) : "");
+    setMaxWidth(initialFilters.max_width != null ? String(initialFilters.max_width) : "");
+    setMinHeight(initialFilters.min_height != null ? String(initialFilters.min_height) : "");
+    setMaxHeight(initialFilters.max_height != null ? String(initialFilters.max_height) : "");
+    setMinAspect(initialFilters.min_aspect != null ? String(initialFilters.min_aspect) : "");
+    setMaxAspect(initialFilters.max_aspect != null ? String(initialFilters.max_aspect) : "");
+    setOrientation(initialFilters.orientation || "");
+    setMtimeFromDate("");
+    setMtimeToDate("");
+    setDupMode(
+      initialFilters.only_duplicates
+        ? "only_dup"
+        : initialFilters.only_extra_duplicates
+        ? "extra_dup"
+        : initialFilters.primary_only
+        ? "primary"
+        : "all"
+    );
+    setSemanticQuery("");
+    setOcrQuery(initialFilters.ocr_query || "");
     setFormats(initialFilters.formats || []);
     setExtMismatch(Boolean(initialFilters.ext_mismatch));
     setAnimMode(
@@ -226,6 +256,7 @@ export const GalleryPage: React.FC<Props> = ({
     setDupGroupId(initialFilters.dup_group_id ?? null);
     setSortBy(initialFilters.sort_by || "id");
     setPage(1);
+    savedScrollTopRef.current = 0;
     onConsumeInitialFilters?.();
   }, [initialFilters]);
 
@@ -360,6 +391,7 @@ export const GalleryPage: React.FC<Props> = ({
       setTotal(res.total || 0);
       setTotalBytes(res.total_bytes || 0);
       setSelected(new Set());
+      savedScrollTopRef.current = 0;
       scrollParentRef.current?.scrollTo({ top: 0 });
     } catch (e: any) {
       if (e?.name === "AbortError" || reqId !== fetchReqIdRef.current) return;
@@ -436,6 +468,23 @@ export const GalleryPage: React.FC<Props> = ({
     estimateSize: () => 260,
     overscan: 3,
   });
+
+  // Restore scroll position & virtualizer geometry when switching back to kept-alive Gallery tab
+  useLayoutEffect(() => {
+    if (!active) return;
+    const targetY = savedScrollTopRef.current;
+    rowVirtualizer.measure();
+    if (scrollParentRef.current && targetY > 0) {
+      scrollParentRef.current.scrollTop = targetY;
+      const raf = requestAnimationFrame(() => {
+        rowVirtualizer.measure();
+        if (scrollParentRef.current) {
+          scrollParentRef.current.scrollTop = targetY;
+        }
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [active, rowVirtualizer]);
 
   const handleCardClick = (e: React.MouseEvent, idx: number, id: number) => {
     if (e.shiftKey && lastClickedIdx !== null) {
@@ -628,9 +677,9 @@ export const GalleryPage: React.FC<Props> = ({
     }
   };
 
-  // Keyboard shortcuts when lightbox & trainer modals are closed
+  // Keyboard shortcuts when tab is active and lightbox & trainer modals are closed
   useEffect(() => {
-    if (lightboxIdx !== null || lightboxOverrideId !== null || nsfwTrainerOpen || catTrainerOpen) return;
+    if (!active || lightboxIdx !== null || lightboxOverrideId !== null || nsfwTrainerOpen || catTrainerOpen) return;
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
@@ -647,7 +696,7 @@ export const GalleryPage: React.FC<Props> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [lightboxIdx, lightboxOverrideId, nsfwTrainerOpen, catTrainerOpen, selected, items]);
+  }, [active, lightboxIdx, lightboxOverrideId, nsfwTrainerOpen, catTrainerOpen, selected, items]);
 
   const applyBulkCategoryByFilter = async () => {
     if (!bulkFilterCat || total <= 0) return;
@@ -1784,7 +1833,13 @@ export const GalleryPage: React.FC<Props> = ({
         )}
 
         {/* Virtualized Grid Container */}
-        <div ref={scrollParentRef} className="flex-1 overflow-y-auto p-3">
+        <div
+          ref={scrollParentRef}
+          onScroll={(e) => {
+            if (active) savedScrollTopRef.current = e.currentTarget.scrollTop;
+          }}
+          className="flex-1 overflow-y-auto p-3"
+        >
           {loading && items.length === 0 ? (
             <div className="py-20 text-center text-sm text-zinc-500">正在加载图片...</div>
           ) : items.length === 0 ? (
