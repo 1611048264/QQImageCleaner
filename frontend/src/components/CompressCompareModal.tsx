@@ -62,11 +62,12 @@ export const CompressCompareModal: React.FC<Props> = ({
   const [result, setResult] = useState<any>(null);
   const [origCompat, setOrigCompat] = useState<boolean>(false);
 
-  // Comparison view controls
+  // Comparison view controls: scale is in REAL image pixels (1.0 = 1:1 original pixel, 2.0 = 200%, 4.0 = 400%)
   const [mode, setMode] = useState<CompareMode>("split");
   const [splitPct, setSplitPct] = useState<number>(50);
   const [blinkShowOrig, setBlinkShowOrig] = useState<boolean>(false);
-  const [zoom, setZoom] = useState<number>(1);
+  const [viewMode, setViewMode] = useState<"fit" | "custom">("fit");
+  const [zoomScale, setZoomScale] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [vpSize, setVpSize] = useState<{ w: number; h: number }>({ w: 960, h: 640 });
   const [natOrig, setNatOrig] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -74,77 +75,174 @@ export const CompressCompareModal: React.FC<Props> = ({
   const [draggingPan, setDraggingPan] = useState<boolean>(false);
 
   const vpRef = useRef<HTMLDivElement>(null);
-  const panStartRef = useRef<{ mx: number; my: number; px: number; py: number }>({ mx: 0, my: 0, px: 0, py: 0 });
+  const panStartRef = useRef<{ mx: number; my: number; px: number; py: number; moved: boolean }>({
+    mx: 0,
+    my: 0,
+    px: 0,
+    py: 0,
+    moved: false,
+  });
   const reqSeqRef = useRef<number>(0);
 
-  // Sync on open
+  // Sync on open + lock background document scroll so wheel zoom never scrolls underlying ExportPage
   useEffect(() => {
     if (!open) return;
     setIdx(Math.max(0, Math.min(initialIndex, Math.max(0, items.length - 1))));
     setParams(initialParams);
     setParamsDirty(false);
-    setZoom(1);
+    setViewMode("fit");
+    setZoomScale(1);
     setPan({ x: 0, y: 0 });
     setSplitPct(50);
+    setBlinkShowOrig(false);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
   }, [open, initialIndex, items.length]);
 
   const currentItem = items[idx] || null;
 
-  // Measure viewport cleanly for pixel-exact 1:1 / 200% / 400% zoom
+  // Measure viewport reliably on mount, resize, and mode switch
   useEffect(() => {
-    if (!open || !vpRef.current) return;
+    if (!open) return;
     const el = vpRef.current;
+    if (!el) return;
     const update = () => {
-      setVpSize({ w: Math.max(200, el.clientWidth), h: Math.max(200, el.clientHeight) });
+      const r = el.getBoundingClientRect();
+      if (r.width > 50 && r.height > 50) {
+        setVpSize({ w: Math.round(r.width), h: Math.round(r.height) });
+      }
     };
     update();
     const ro = new ResizeObserver(update);
     ro.observe(el);
-    return () => ro.disconnect();
-  }, [open, mode]);
+    window.addEventListener("resize", update);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, [open, currentItem?.id, mode]);
 
   // Fetch compressed candidate in memory for current image + params
-  const runCompare = useCallback(
-    async (imageId: number, p: CompareParams) => {
-      const seq = ++reqSeqRef.current;
-      setLoading(true);
-      setError("");
-      setOrigCompat(false);
-      try {
-        const res = await apiFetch("/api/compress/compare", {
-          method: "POST",
-          body: JSON.stringify({
-            image_id: imageId,
-            target_format: p.target_format,
-            min_ssim: p.min_ssim,
-            min_psnr: p.min_psnr,
-            min_saving_ratio: p.min_saving_ratio,
-            max_long_edge: p.max_long_edge,
-            protect_long_strips: p.protect_long_strips,
-            skip_ai_meta: p.skip_ai_meta,
-            allow_lossless_fallback: p.allow_lossless_fallback,
-          }),
-        });
-        if (seq !== reqSeqRef.current) return;
-        setResult(res);
-        setNatOrig({ w: Number(res.width) || 0, h: Number(res.height) || 0 });
-      } catch (e: any) {
-        if (seq !== reqSeqRef.current) return;
-        setError(e.message || "试压对比失败");
-        setResult(null);
-      } finally {
-        if (seq === reqSeqRef.current) setLoading(false);
-      }
-    },
-    []
-  );
+  const runCompare = useCallback(async (imageId: number, p: CompareParams) => {
+    const seq = ++reqSeqRef.current;
+    setLoading(true);
+    setError("");
+    setOrigCompat(false);
+    try {
+      const res = await apiFetch("/api/compress/compare", {
+        method: "POST",
+        body: JSON.stringify({
+          image_id: imageId,
+          target_format: p.target_format,
+          min_ssim: p.min_ssim,
+          min_psnr: p.min_psnr,
+          min_saving_ratio: p.min_saving_ratio,
+          max_long_edge: p.max_long_edge,
+          protect_long_strips: p.protect_long_strips,
+          skip_ai_meta: p.skip_ai_meta,
+          allow_lossless_fallback: p.allow_lossless_fallback,
+        }),
+      });
+      if (seq !== reqSeqRef.current) return;
+      setResult(res);
+      setNatOrig({ w: Number(res.width) || 0, h: Number(res.height) || 0 });
+    } catch (e: any) {
+      if (seq !== reqSeqRef.current) return;
+      setError(e.message || "试压对比失败");
+      setResult(null);
+    } finally {
+      if (seq === reqSeqRef.current) setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (!open || !currentItem) return;
     runCompare(currentItem.id, params);
   }, [open, currentItem?.id, params, runCompare]);
 
-  // Keyboard shortcuts: Esc, Left/Right navigate, Space hold blink, 1/2/4 zoom
+  // Canonical image natural dimensions & fit scale
+  const imgDims = useMemo(() => {
+    const ow = Math.max(1, natOrig.w || Number(result?.width) || 1000);
+    const oh = Math.max(1, natOrig.h || Number(result?.height) || 1000);
+    const paneW = mode === "side" ? Math.max(160, Math.floor(vpSize.w / 2)) : Math.max(200, vpSize.w);
+    const paneH = Math.max(180, vpSize.h);
+    const availW = Math.max(120, paneW - 32);
+    const availH = Math.max(120, paneH - 32);
+    const fitScale = Math.min(availW / ow, availH / oh, 1);
+    return { ow, oh, paneW, paneH, fitScale };
+  }, [natOrig, result?.width, result?.height, vpSize, mode]);
+
+  const effectiveScale = viewMode === "fit" ? imgDims.fitScale : zoomScale;
+  const minScale = Math.min(0.05, imgDims.fitScale * 0.4);
+  const maxScale = 8.0;
+  const actualPixelPct = Math.max(1, Math.round(effectiveScale * 100));
+
+  const resetToFit = useCallback(() => {
+    setViewMode("fit");
+    setZoomScale(imgDims.fitScale);
+    setPan({ x: 0, y: 0 });
+  }, [imgDims.fitScale]);
+
+  const setExactScale = useCallback(
+    (targetScale: number, anchorClientX?: number, anchorClientY?: number) => {
+      const nextS = Math.max(minScale, Math.min(maxScale, targetScale));
+      const curS = viewMode === "fit" ? imgDims.fitScale : zoomScale;
+      const curPan = viewMode === "fit" ? { x: 0, y: 0 } : pan;
+      if (anchorClientX !== undefined && anchorClientY !== undefined && vpRef.current) {
+        const rect = vpRef.current.getBoundingClientRect();
+        let localX = anchorClientX - rect.left;
+        const localY = anchorClientY - rect.top;
+        if (mode === "side" && localX > rect.width / 2) {
+          localX -= rect.width / 2;
+        }
+        const cx = localX - imgDims.paneW / 2;
+        const cy = localY - imgDims.paneH / 2;
+        const ratio = nextS / Math.max(1e-6, curS);
+        setPan({
+          x: cx - (cx - curPan.x) * ratio,
+          y: cy - (cy - curPan.y) * ratio,
+        });
+      } else {
+        // Keep current view center anchored while scaling via toolbar buttons
+        const ratio = nextS / Math.max(1e-6, curS);
+        setPan({
+          x: curPan.x * ratio,
+          y: curPan.y * ratio,
+        });
+      }
+      setViewMode("custom");
+      setZoomScale(nextS);
+    },
+    [minScale, maxScale, viewMode, imgDims, zoomScale, pan, mode]
+  );
+
+  const stepZoom = useCallback(
+    (factor: number) => {
+      const curS = viewMode === "fit" ? imgDims.fitScale : zoomScale;
+      setExactScale(curS * factor);
+    },
+    [viewMode, imgDims.fitScale, zoomScale, setExactScale]
+  );
+
+  // Native non-passive wheel listener anchored right under mouse pointer!
+  useEffect(() => {
+    const el = vpRef.current;
+    if (!open || !el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
+      const curS = viewMode === "fit" ? imgDims.fitScale : zoomScale;
+      setExactScale(curS * factor, e.clientX, e.clientY);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [open, currentItem?.id, viewMode, imgDims.fitScale, zoomScale, setExactScale]);
+
+  // Keyboard shortcuts: Esc, Left/Right navigate, Space hold peek original, +/-/0 zoom
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -153,15 +251,24 @@ export const CompressCompareModal: React.FC<Props> = ({
         onClose();
       } else if (e.key === "ArrowLeft" && idx > 0) {
         setIdx((i) => i - 1);
-        setZoom(1);
+        setViewMode("fit");
         setPan({ x: 0, y: 0 });
       } else if (e.key === "ArrowRight" && idx < items.length - 1) {
         setIdx((i) => i + 1);
-        setZoom(1);
+        setViewMode("fit");
         setPan({ x: 0, y: 0 });
       } else if (e.code === "Space") {
         e.preventDefault();
         setBlinkShowOrig(true);
+      } else if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        stepZoom(1.25);
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        stepZoom(1 / 1.25);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        resetToFit();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -175,44 +282,7 @@ export const CompressCompareModal: React.FC<Props> = ({
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [open, idx, items.length, mode, onClose]);
-
-  // Canonical fitted box dimensions so original & compressed (even downscaled) overlap pixel-for-pixel
-  const fitBox = useMemo(() => {
-    const availW = mode === "side" ? Math.max(160, vpSize.w / 2 - 24) : Math.max(180, vpSize.w - 32);
-    const availH = Math.max(180, vpSize.h - 32);
-    const ow = natOrig.w || result?.width || 1000;
-    const oh = natOrig.h || result?.height || 1000;
-    const scaleFit = Math.min(availW / ow, availH / oh, 1);
-    const baseW = Math.max(60, Math.round(ow * scaleFit));
-    const baseH = Math.max(60, Math.round(oh * scaleFit));
-    const oneToOneZoom = ow / Math.max(1, baseW);
-    return { baseW, baseH, ow, oh, oneToOneZoom };
-  }, [vpSize, natOrig, result?.width, result?.height, mode]);
-
-  const actualPixelPct = Math.round((zoom / Math.max(0.01, fitBox.oneToOneZoom)) * 100);
-
-  const setPixelZoom = (factor: number | "fit") => {
-    if (factor === "fit") {
-      setZoom(1);
-      setPan({ x: 0, y: 0 });
-      return;
-    }
-    const nextZ = Math.max(0.25, Math.min(fitBox.oneToOneZoom * 6, fitBox.oneToOneZoom * factor));
-    setZoom(nextZ);
-    setPan({ x: 0, y: 0 });
-  };
-
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
-    const maxZ = Math.max(8, fitBox.oneToOneZoom * 6);
-    setZoom((prev) => {
-      const next = Math.max(0.5, Math.min(maxZ, prev * factor));
-      if (next <= 1.01) setPan({ x: 0, y: 0 });
-      return next;
-    });
-  };
+  }, [open, idx, items.length, onClose, stepZoom, resetToFit]);
 
   // Global mouse listeners while dragging split handle or panning
   useEffect(() => {
@@ -225,10 +295,16 @@ export const CompressCompareModal: React.FC<Props> = ({
       } else if (draggingPan) {
         const dx = e.clientX - panStartRef.current.mx;
         const dy = e.clientY - panStartRef.current.my;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+          panStartRef.current.moved = true;
+        }
         setPan({ x: panStartRef.current.px + dx, y: panStartRef.current.py + dy });
       }
     };
     const onUp = () => {
+      if (draggingPan && mode === "blink" && !panStartRef.current.moved) {
+        setBlinkShowOrig((v) => !v);
+      }
       setDraggingSplit(false);
       setDraggingPan(false);
     };
@@ -238,20 +314,33 @@ export const CompressCompareModal: React.FC<Props> = ({
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [draggingSplit, draggingPan]);
+  }, [draggingSplit, draggingPan, mode]);
 
   const startPan = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
-    if (mode === "blink") {
-      setBlinkShowOrig(true);
-      return;
+    panStartRef.current = {
+      mx: e.clientX,
+      my: e.clientY,
+      px: viewMode === "fit" ? 0 : pan.x,
+      py: viewMode === "fit" ? 0 : pan.y,
+      moved: false,
+    };
+    if (viewMode === "fit") {
+      // Allow dragging even if currently in fit mode by switching cleanly to current fit scale
+      setViewMode("custom");
+      setZoomScale(imgDims.fitScale);
     }
-    panStartRef.current = { mx: e.clientX, my: e.clientY, px: pan.x, py: pan.y };
     setDraggingPan(true);
   };
 
-  const endMouseInViewport = () => {
-    if (mode === "blink") setBlinkShowOrig(false);
+  const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (viewMode === "fit" || effectiveScale < 1.0 - 0.05) {
+      setExactScale(1.0, e.clientX, e.clientY);
+    } else if (effectiveScale < 1.95) {
+      setExactScale(2.0, e.clientX, e.clientY);
+    } else {
+      resetToFit();
+    }
   };
 
   if (!open || !currentItem) return null;
@@ -259,7 +348,26 @@ export const CompressCompareModal: React.FC<Props> = ({
   const origSrc = originalUrl(currentItem.id, { compat: origCompat });
   const compSrc = result?.compressed_url ? authMediaUrl(result.compressed_url) : "";
   const canCompareVisual = Boolean(compSrc);
-  const imgTransform = `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`;
+
+  // Compute exact CSS pixel box & absolute center coordinates (zero transform:scale blur, zero flex-shrink clipping!)
+  const dispW = Math.max(16, Math.round(imgDims.ow * effectiveScale));
+  const dispH = Math.max(16, Math.round(imgDims.oh * effectiveScale));
+  const curPanX = viewMode === "fit" ? 0 : pan.x;
+  const curPanY = viewMode === "fit" ? 0 : pan.y;
+  const posLeft = Math.round(imgDims.paneW / 2 - dispW / 2 + curPanX);
+  const posTop = Math.round(imgDims.paneH / 2 - dispH / 2 + curPanY);
+
+  const imgBoxStyle: React.CSSProperties = {
+    position: "absolute",
+    left: `${posLeft}px`,
+    top: `${posTop}px`,
+    width: `${dispW}px`,
+    height: `${dispH}px`,
+    maxWidth: "none",
+    maxHeight: "none",
+    objectFit: "fill",
+    imageRendering: actualPixelPct >= 200 ? "pixelated" : "auto",
+  };
 
   const updateParam = <K extends keyof CompareParams>(key: K, val: CompareParams[K]) => {
     setParams((prev) => {
@@ -279,8 +387,8 @@ export const CompressCompareModal: React.FC<Props> = ({
   return (
     <div className="fixed inset-0 z-[70] flex flex-col bg-black/95 text-zinc-100 select-none">
       {/* Top Info & Mode Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-950/95 px-4 py-2.5 text-xs">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-950/95 px-4 py-2 text-xs">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="max-w-52 truncate font-semibold text-white" title={result?.path || currentItem.filename}>
             {result?.filename || currentItem.filename || `#${currentItem.id}`}
           </span>
@@ -323,7 +431,7 @@ export const CompressCompareModal: React.FC<Props> = ({
             {(
               [
                 ["split", "卷帘对比", SlidersHorizontal],
-                ["blink", "按住闪切", Eye],
+                ["blink", "点击/空格闪切", Eye],
                 ["side", "左右并排", Columns2],
               ] as const
             ).map(([m, label, Icon]) => (
@@ -340,54 +448,79 @@ export const CompressCompareModal: React.FC<Props> = ({
             ))}
           </div>
 
-          {/* Zoom Quick Buttons */}
+          {/* Zoom Controls */}
           <div className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[11px]">
             <button
               type="button"
-              onClick={() => setPixelZoom("fit")}
-              className="rounded px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-800"
-              title="适应窗口"
+              onClick={resetToFit}
+              className={`rounded px-1.5 py-0.5 ${
+                viewMode === "fit" ? "bg-sky-600 text-white" : "text-zinc-300 hover:bg-zinc-800"
+              }`}
+              title="适应窗口 (0)"
             >
               <Maximize2 className="h-3 w-3" />
             </button>
             <button
               type="button"
-              onClick={() => setPixelZoom(1)}
-              className="rounded px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-800"
+              onClick={() => setExactScale(1.0)}
+              className={`rounded px-1.5 py-0.5 ${
+                viewMode === "custom" && actualPixelPct >= 95 && actualPixelPct <= 105
+                  ? "bg-sky-600 text-white"
+                  : "text-zinc-300 hover:bg-zinc-800"
+              }`}
               title="1:1 原像素"
             >
               1:1
             </button>
             <button
               type="button"
-              onClick={() => setPixelZoom(2)}
-              className="rounded px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-800"
+              onClick={() => setExactScale(2.0)}
+              className={`rounded px-1.5 py-0.5 ${
+                viewMode === "custom" && actualPixelPct >= 195 && actualPixelPct <= 205
+                  ? "bg-sky-600 text-white"
+                  : "text-zinc-300 hover:bg-zinc-800"
+              }`}
               title="放大 200% 看像素细节"
             >
               200%
             </button>
             <button
               type="button"
-              onClick={() => setPixelZoom(4)}
-              className="rounded px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-800"
+              onClick={() => setExactScale(4.0)}
+              className={`rounded px-1.5 py-0.5 ${
+                viewMode === "custom" && actualPixelPct >= 390 && actualPixelPct <= 410
+                  ? "bg-sky-600 text-white"
+                  : "text-zinc-300 hover:bg-zinc-800"
+              }`}
               title="放大 400% 看边缘压缩噪点"
             >
               400%
             </button>
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.max(0.5, z / 1.25))}
+              onClick={() => stepZoom(1 / 1.25)}
               className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+              title="缩小 (-)"
             >
-              <ZoomOut className="h-3 w-3" />
+              <ZoomOut className="h-3.5 w-3.5" />
             </button>
+            <input
+              type="range"
+              min={Math.max(10, Math.round(minScale * 100))}
+              max={600}
+              value={Math.min(600, actualPixelPct)}
+              onChange={(e) => setExactScale(Number(e.target.value) / 100)}
+              title="拖动滑块自由缩放倍率"
+              className="hidden w-20 accent-sky-500 sm:block"
+            />
             <span className="min-w-10 text-center font-mono text-[10px] text-sky-300">{actualPixelPct}%</span>
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.min(Math.max(8, fitBox.oneToOneZoom * 6), z * 1.25))}
+              onClick={() => stepZoom(1.25)}
               className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+              title="放大 (+)"
             >
-              <ZoomIn className="h-3 w-3" />
+              <ZoomIn className="h-3.5 w-3.5" />
             </button>
           </div>
 
@@ -399,7 +532,7 @@ export const CompressCompareModal: React.FC<Props> = ({
                 disabled={idx <= 0}
                 onClick={() => {
                   setIdx((i) => Math.max(0, i - 1));
-                  setZoom(1);
+                  setViewMode("fit");
                   setPan({ x: 0, y: 0 });
                 }}
                 className="rounded p-0.5 text-zinc-300 hover:bg-zinc-800 disabled:opacity-30"
@@ -414,7 +547,7 @@ export const CompressCompareModal: React.FC<Props> = ({
                 disabled={idx >= items.length - 1}
                 onClick={() => {
                   setIdx((i) => Math.min(items.length - 1, i + 1));
-                  setZoom(1);
+                  setViewMode("fit");
                   setPan({ x: 0, y: 0 });
                 }}
                 className="rounded p-0.5 text-zinc-300 hover:bg-zinc-800 disabled:opacity-30"
@@ -436,7 +569,7 @@ export const CompressCompareModal: React.FC<Props> = ({
       </div>
 
       {/* Live Parameter Tweaker Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/80 px-4 py-1.5 text-[11px]">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/80 px-4 py-1.5 text-[11px]">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-zinc-400">实时调参试看（不改原图）:</span>
           <select
@@ -485,7 +618,7 @@ export const CompressCompareModal: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          {mode === "split" && (
+          {mode === "split" && canCompareVisual && (
             <div className="hidden items-center gap-1.5 text-[10px] text-zinc-400 md:flex">
               <span>卷帘:</span>
               <input
@@ -497,6 +630,17 @@ export const CompressCompareModal: React.FC<Props> = ({
                 className="w-24 accent-sky-500"
               />
             </div>
+          )}
+          {mode === "blink" && canCompareVisual && (
+            <button
+              type="button"
+              onMouseDown={() => setBlinkShowOrig(true)}
+              onMouseUp={() => setBlinkShowOrig(false)}
+              onMouseLeave={() => setBlinkShowOrig(false)}
+              className="rounded bg-amber-600/80 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-amber-500"
+            >
+              按住看原图 (Space)
+            </button>
           )}
           {paramsDirty && onApplyParams && (
             <button
@@ -516,12 +660,10 @@ export const CompressCompareModal: React.FC<Props> = ({
       {/* Main Comparison Canvas */}
       <div
         ref={vpRef}
-        onWheel={handleWheel}
         onMouseDown={startPan}
-        onMouseUp={endMouseInViewport}
-        onMouseLeave={endMouseInViewport}
-        className={`relative flex-1 overflow-hidden bg-[radial-gradient(#27272a_1px,transparent_1px)] [background-size:18px_18px] ${
-          mode === "blink" ? "cursor-pointer" : draggingPan ? "cursor-grabbing" : "cursor-grab"
+        onDoubleClick={handleDoubleClick}
+        className={`relative min-h-0 flex-1 overflow-hidden bg-[radial-gradient(#27272a_1px,transparent_1px)] [background-size:18px_18px] ${
+          draggingPan ? "cursor-grabbing" : "cursor-grab"
         }`}
       >
         {loading && (
@@ -536,63 +678,59 @@ export const CompressCompareModal: React.FC<Props> = ({
           <div className="flex h-full items-center justify-center p-6 text-sm text-rose-400">{error}</div>
         )}
 
+        {/* Protected/skipped image without candidate blob: still full zoom & pan! */}
         {!error && result && !canCompareVisual && !loading && (
-          <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+          <>
             <img
               src={origSrc}
               alt={result.filename}
+              draggable={false}
+              onLoad={(e) => {
+                const nw = e.currentTarget.naturalWidth;
+                const nh = e.currentTarget.naturalHeight;
+                if (nw > 0 && nh > 0 && (natOrig.w === 0 || natOrig.h === 0)) {
+                  setNatOrig({ w: nw, h: nh });
+                }
+              }}
               onError={() => !origCompat && setOrigCompat(true)}
-              className="max-h-[65vh] max-w-[80vw] rounded border border-zinc-800 object-contain"
+              style={imgBoxStyle}
+              className="pointer-events-none"
             />
-            <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-4 py-2 text-xs text-amber-200">
+            <div className="pointer-events-none absolute left-1/2 top-3 z-20 -translate-x-1/2 rounded-lg border border-amber-500/40 bg-amber-950/85 px-4 py-1.5 text-xs text-amber-200 backdrop-blur">
               此图受安全护栏保护，不会压缩：<b>{skipReasonLabels[result.reason] || result.reason}</b>
             </div>
-          </div>
+          </>
         )}
 
+        {/* Mode 1: Split Curtain (Pure overflow:hidden clipping — zero clip-path / transform:scale issues!) */}
         {!error && canCompareVisual && mode === "split" && (
           <>
-            {/* Bottom layer: Compressed (Right side) */}
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-              <img
-                src={compSrc}
-                alt="压缩后"
-                draggable={false}
-                style={{
-                  width: fitBox.baseW,
-                  height: fitBox.baseH,
-                  transform: imgTransform,
-                  imageRendering: actualPixelPct >= 200 ? "pixelated" : "auto",
-                }}
-                className="max-w-none object-fill"
-              />
+            {/* Bottom Layer: Compressed (Right side) */}
+            <div className="pointer-events-none absolute inset-0 overflow-hidden">
+              <img src={compSrc} alt="压缩后" draggable={false} style={imgBoxStyle} />
             </div>
 
-            {/* Top layer: Original (Left side, clipped in viewport space; hold Space peeks 100% original!) */}
+            {/* Top Layer: Original (Left side, clipped cleanly by outer width + overflow:hidden) */}
             <div
-              className="pointer-events-none absolute inset-0 flex items-center justify-center"
-              style={{ clipPath: blinkShowOrig ? "inset(0 0% 0 0)" : `inset(0 ${100 - splitPct}% 0 0)` }}
+              className="pointer-events-none absolute inset-y-0 left-0 overflow-hidden"
+              style={{ width: blinkShowOrig ? "100%" : `${splitPct}%` }}
             >
-              <img
-                src={origSrc}
-                alt="原图"
-                draggable={false}
-                onLoad={(e) => {
-                  const nw = e.currentTarget.naturalWidth;
-                  const nh = e.currentTarget.naturalHeight;
-                  if (nw > 0 && nh > 0 && (natOrig.w === 0 || natOrig.h === 0)) {
-                    setNatOrig({ w: nw, h: nh });
-                  }
-                }}
-                onError={() => !origCompat && setOrigCompat(true)}
-                style={{
-                  width: fitBox.baseW,
-                  height: fitBox.baseH,
-                  transform: imgTransform,
-                  imageRendering: actualPixelPct >= 200 ? "pixelated" : "auto",
-                }}
-                className="max-w-none object-fill"
-              />
+              <div className="relative h-full" style={{ width: `${vpSize.w}px` }}>
+                <img
+                  src={origSrc}
+                  alt="原图"
+                  draggable={false}
+                  onLoad={(e) => {
+                    const nw = e.currentTarget.naturalWidth;
+                    const nh = e.currentTarget.naturalHeight;
+                    if (nw > 0 && nh > 0 && (natOrig.w === 0 || natOrig.h === 0)) {
+                      setNatOrig({ w: nw, h: nh });
+                    }
+                  }}
+                  onError={() => !origCompat && setOrigCompat(true)}
+                  style={imgBoxStyle}
+                />
+              </div>
             </div>
 
             {/* Corner Floating Labels */}
@@ -604,102 +742,82 @@ export const CompressCompareModal: React.FC<Props> = ({
             </div>
 
             {/* Draggable Vertical Split Curtain Handle */}
-            <div
-              onMouseDown={(e) => {
-                e.stopPropagation();
-                setDraggingSplit(true);
-              }}
-              style={{ left: `${splitPct}%` }}
-              className="absolute inset-y-0 z-20 -ml-4 flex w-8 cursor-ew-resize items-center justify-center"
-            >
-              <div className="h-full w-0.5 bg-white/90 shadow-[0_0_8px_rgba(0,0,0,0.9)]" />
-              <div className="absolute flex h-9 w-9 items-center justify-center rounded-full border-2 border-white bg-sky-600/95 text-[11px] font-bold text-white shadow-xl">
-                ◄►
+            {!blinkShowOrig && (
+              <div
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  setDraggingSplit(true);
+                }}
+                style={{ left: `${splitPct}%` }}
+                className="absolute inset-y-0 z-20 -ml-4 flex w-8 cursor-ew-resize items-center justify-center"
+              >
+                <div className="h-full w-0.5 bg-white/90 shadow-[0_0_8px_rgba(0,0,0,0.9)]" />
+                <div className="absolute flex h-9 w-9 items-center justify-center rounded-full border-2 border-white bg-sky-600/95 text-[11px] font-bold text-white shadow-xl">
+                  ◄►
+                </div>
               </div>
-            </div>
+            )}
           </>
         )}
 
+        {/* Mode 2: Blink Toggle (click toggles orig/compressed, drag pans, Space peeks original!) */}
         {!error && canCompareVisual && mode === "blink" && (
           <>
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+            <div className="pointer-events-none absolute inset-0 overflow-hidden">
               <img
                 src={compSrc}
                 alt="压缩后"
                 draggable={false}
-                style={{
-                  width: fitBox.baseW,
-                  height: fitBox.baseH,
-                  transform: imgTransform,
-                  opacity: blinkShowOrig ? 0 : 1,
-                  imageRendering: actualPixelPct >= 200 ? "pixelated" : "auto",
-                }}
-                className="absolute max-w-none object-fill"
+                style={{ ...imgBoxStyle, opacity: blinkShowOrig ? 0 : 1 }}
               />
               <img
                 src={origSrc}
                 alt="原图"
                 draggable={false}
                 onError={() => !origCompat && setOrigCompat(true)}
-                style={{
-                  width: fitBox.baseW,
-                  height: fitBox.baseH,
-                  transform: imgTransform,
-                  opacity: blinkShowOrig ? 1 : 0,
-                  imageRendering: actualPixelPct >= 200 ? "pixelated" : "auto",
-                }}
-                className="absolute max-w-none object-fill"
+                style={{ ...imgBoxStyle, opacity: blinkShowOrig ? 1 : 0 }}
               />
             </div>
 
             <div className="pointer-events-none absolute left-1/2 top-3 z-20 -translate-x-1/2 rounded-full border border-zinc-700 bg-black/80 px-4 py-1 text-xs font-semibold backdrop-blur">
               {blinkShowOrig ? (
                 <span className="text-amber-300">
-                  当前显示：原图 ({formatBytes(result.orig_bytes)} · {result.width}×{result.height})
+                  当前显示：原图 ({formatBytes(result.orig_bytes)} · {result.width}×{result.height}) — 单击或松开空格回压缩图
                 </span>
               ) : (
                 <span className="text-sky-300">
-                  当前显示：压缩后 ({formatBytes(result.new_bytes)} · {result.used_quality}) — 按住鼠标左键或空格键瞬切原图
+                  当前显示：压缩后 ({formatBytes(result.new_bytes)} · {result.used_quality}) — 单击/空格切原图 · 拖拽可平移
                 </span>
               )}
             </div>
           </>
         )}
 
+        {/* Mode 3: Side-by-Side Synchronized Zoom & Pan */}
         {!error && canCompareVisual && mode === "side" && (
           <div className="grid h-full w-full grid-cols-2 divide-x divide-zinc-700">
-            <div className="relative flex items-center justify-center overflow-hidden">
+            <div className="relative h-full overflow-hidden">
               <img
                 src={origSrc}
                 alt="原图"
                 draggable={false}
                 onError={() => !origCompat && setOrigCompat(true)}
-                style={{
-                  width: fitBox.baseW,
-                  height: fitBox.baseH,
-                  transform: imgTransform,
-                  imageRendering: actualPixelPct >= 200 ? "pixelated" : "auto",
-                }}
-                className="max-w-none object-fill"
+                style={imgBoxStyle}
+                className="pointer-events-none"
               />
-              <div className="pointer-events-none absolute left-3 top-3 rounded bg-black/75 px-2.5 py-1 text-[11px] font-medium text-zinc-100">
+              <div className="pointer-events-none absolute left-3 top-3 z-20 rounded bg-black/75 px-2.5 py-1 text-[11px] font-medium text-zinc-100">
                 原图 · {formatBytes(result.orig_bytes)} ({result.width}×{result.height})
               </div>
             </div>
-            <div className="relative flex items-center justify-center overflow-hidden">
+            <div className="relative h-full overflow-hidden">
               <img
                 src={compSrc}
                 alt="压缩后"
                 draggable={false}
-                style={{
-                  width: fitBox.baseW,
-                  height: fitBox.baseH,
-                  transform: imgTransform,
-                  imageRendering: actualPixelPct >= 200 ? "pixelated" : "auto",
-                }}
-                className="max-w-none object-fill"
+                style={imgBoxStyle}
+                className="pointer-events-none"
               />
-              <div className="pointer-events-none absolute left-3 top-3 rounded bg-black/75 px-2.5 py-1 text-[11px] font-medium text-sky-200">
+              <div className="pointer-events-none absolute left-3 top-3 z-20 rounded bg-black/75 px-2.5 py-1 text-[11px] font-medium text-sky-200">
                 压缩后 · {formatBytes(result.new_bytes)} ({result.new_width}×{result.new_height} · {result.used_quality})
               </div>
             </div>
@@ -708,9 +826,9 @@ export const CompressCompareModal: React.FC<Props> = ({
       </div>
 
       {/* Bottom Tip Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 bg-zinc-950 px-4 py-1.5 text-[11px] text-zinc-400">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-zinc-800 bg-zinc-950 px-4 py-1.5 text-[11px] text-zinc-400">
         <span>
-          操作提示：滚轮缩放（支持 1:1 / 200% / 400% 看像素细节）· 拖动画布平移 · 拖动中间 ◄► 滑块滑动卷帘 · 按住空格键闪切原图 · ←/→ 切换抽测样本
+          操作提示：滚轮定点缩放 / 双击切 1:1⇄200%⇄适屏 / 键 +/- 缩放 / 键 0 复原 · 拖动画布平移 · 拖动中间 ◄► 滑动卷帘 · 按住空格瞬看原图 · ←/→ 切图
         </span>
         <span className="text-zinc-500">所有试压均在内存中实时完成，原文件零改动</span>
       </div>
