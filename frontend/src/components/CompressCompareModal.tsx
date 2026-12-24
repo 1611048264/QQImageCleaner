@@ -17,7 +17,8 @@ import { apiFetch, authMediaUrl, originalUrl } from "../api";
 import { formatBytes } from "../types";
 
 export interface CompareParams {
-  target_format: "webp" | "jpeg" | "keep_format" | "webp_lossless";
+  target_format: "webp" | "jpeg" | "keep_format" | "webp_lossless" | "lossless_to_webp" | "lossless_only_webp";
+  keep_extension?: boolean;
   min_ssim: number;
   min_psnr: number;
   min_saving_ratio: number;
@@ -598,6 +599,8 @@ export const CompressCompareModal: React.FC<Props> = ({
             className="rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-zinc-100"
           >
             <option value="webp">WebP 高画质</option>
+            <option value="lossless_only_webp">仅原生无损(PNG/BMP)转 WebP</option>
+            <option value="lossless_to_webp">原生无损转 WebP / 其余保持</option>
             <option value="jpeg">4:4:4 JPEG</option>
             <option value="keep_format">保持原格式</option>
             <option value="webp_lossless">WebP 无损</option>

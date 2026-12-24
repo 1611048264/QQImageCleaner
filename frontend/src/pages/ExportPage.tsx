@@ -46,6 +46,7 @@ const SKIP_REASON_LABELS: Record<string, string> = {
   hdr_16bit: "16-bit HDR 跳过",
   ai_meta_protected: "含AI生成信息跳过",
   alpha_channel_jpeg: "含透明通道跳过JPEG",
+  not_native_lossless: "非原生无损格式(跳过)",
   exceeds_webp_max_dim: "超WebP单边上限",
   missing_file: "原文件缺失",
 };
@@ -82,7 +83,10 @@ export const ExportPage: React.FC<Props> = ({
 
   // Quality-Gated Batch Compression Options
   const [compMinSizeMb, setCompMinSizeMb] = useState<number>(2);
-  const [compFormat, setCompFormat] = useState<"webp" | "jpeg" | "keep_format" | "webp_lossless">("webp");
+  const [compFormat, setCompFormat] = useState<
+    "webp" | "jpeg" | "keep_format" | "webp_lossless" | "lossless_to_webp" | "lossless_only_webp"
+  >("webp");
+  const [compKeepExt, setCompKeepExt] = useState<boolean>(false);
   const [compMinSsim, setCompMinSsim] = useState<number>(0.985);
   const [compMinPsnr, setCompMinPsnr] = useState<number>(38);
   const [compMinSaving, setCompMinSaving] = useState<number>(0.2);
@@ -286,6 +290,7 @@ export const ExportPage: React.FC<Props> = ({
       backup_dir: quarantineDir.trim(),
       min_size_mb: compMinSizeMb,
       target_format: compFormat,
+      keep_extension: compKeepExt,
       min_ssim: compMinSsim,
       min_psnr: compMinPsnr,
       min_saving_ratio: compMinSaving,
@@ -317,6 +322,7 @@ export const ExportPage: React.FC<Props> = ({
 
   const currentCompareParams = (): CompareParams => ({
     target_format: compFormat,
+    keep_extension: compKeepExt,
     min_ssim: compMinSsim,
     min_psnr: compMinPsnr,
     min_saving_ratio: compMinSaving,
@@ -382,9 +388,10 @@ export const ExportPage: React.FC<Props> = ({
       ? `锁定范围：${compressTarget.summary}（约 ${compressTarget.count.toLocaleString()} 张）\n`
       : "";
     const sizeHint = compMinSizeMb <= 0 ? "不限体积" : `体积 ≥ ${compMinSizeMb} MB`;
+    const keepExtHint = compKeepExt ? " · 保留原扩展名(仅改内部编码)" : "";
     if (
       !window.confirm(
-        `确认启动后台全自动大图瘦身吗？\n\n${scopeHint}条件：${sizeHint} · 格式 ${compFormat} · 最低 SSIM ${compMinSsim}${dimHint}\n\n所有被替换的原图都会先安全移入备份目录（${quarantineDir}），支持 100% 一键撤销恢复！`
+        `确认启动后台全自动大图瘦身吗？\n\n${scopeHint}条件：${sizeHint} · 格式 ${compFormat}${keepExtHint} · 最低 SSIM ${compMinSsim}${dimHint}\n\n所有被替换的原图都会先安全移入备份目录（${quarantineDir}），支持 100% 一键撤销恢复！`
       )
     ) {
       return;
@@ -722,6 +729,8 @@ export const ExportPage: React.FC<Props> = ({
               className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
             >
               <option value="webp">WebP 智能高画质（推荐 · 省最多且保透明）</option>
+              <option value="lossless_only_webp">仅原生无损(PNG/BMP/TIFF)转 WebP（按文件头识别 · 跳过JPG）</option>
+              <option value="lossless_to_webp">原生无损(PNG/BMP/TIFF)转 WebP，其余保持原格式</option>
               <option value="jpeg">高质量 4:4:4 JPEG（最通用 · 透明图自动跳过）</option>
               <option value="keep_format">保持原格式优化（不改后缀）</option>
               <option value="webp_lossless">WebP 100% 数学无损（0 画质损失）</option>
@@ -845,7 +854,7 @@ export const ExportPage: React.FC<Props> = ({
                 />
                 <span>保护含 AI 生成信息 PNG</span>
               </label>
-              {compFormat === "webp" && (
+              {(compFormat === "webp" || compFormat === "lossless_to_webp" || compFormat === "lossless_only_webp") && (
                 <label className="flex cursor-pointer items-center gap-1.5">
                   <input
                     type="checkbox"
@@ -856,6 +865,20 @@ export const ExportPage: React.FC<Props> = ({
                   <span>有损不达标试 WebP 无损兜底</span>
                 </label>
               )}
+              <label
+                className="flex cursor-pointer items-center gap-1.5"
+                title="不修改文件名和扩展名（例如 a.png 仍叫 a.png），仅把文件内容按真实格式转码为目标编码（如 WebP）。适合 QQ/NTQQ 缓存目录避免聊天记录断链；注意 Photoshop 等严格按后缀识别的软件可能报错，可随时一键撤销恢复"
+              >
+                <input
+                  type="checkbox"
+                  checked={compKeepExt}
+                  onChange={(e) => setCompKeepExt(e.target.checked)}
+                  className="accent-amber-500"
+                />
+                <span className={compKeepExt ? "font-medium text-amber-300" : ""}>
+                  保持原扩展名不变（仅改内容编码 · 防 QQ 断链）
+                </span>
+              </label>
               <label
                 className="flex cursor-pointer items-center gap-1.5"
                 title="将体积虚胖的多帧 GIF / APNG 转为高压缩率动态 WebP（保留全部帧与循环播放，同样支持一键撤销）"
@@ -919,6 +942,11 @@ export const ExportPage: React.FC<Props> = ({
         )}
 
         {/* Action Buttons */}
+        {compKeepExt && (
+          <div className="rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-[11px] text-amber-200">
+            ⚠ 已开启「保持原扩展名不变」：例如真实内容为 PNG 的文件将按文件头魔数识别并原地压缩为 WebP 内容，但保留 <code className="rounded bg-black/40 px-1">.png</code> 等原后缀（数据库真实格式会更新为 <code className="rounded bg-black/40 px-1">.webp</code>）。QQ/浏览器与本工具可按内容正常识别；Photoshop/旧版画图可能无法直接打开，建议先挑 1~2 张图实测后再批量执行（随时支持一键撤销）。
+          </div>
+        )}
         {backfillMsg && (
           <div className="flex items-center justify-between rounded-lg border border-emerald-500/35 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-200">
             <span>✓ {backfillMsg}</span>

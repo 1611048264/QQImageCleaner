@@ -666,7 +666,8 @@ class UndoReq(BaseModel):
 class CompressReq(BaseModel):
     backup_dir: str = ""
     min_size_mb: float = Field(default=2.0, ge=0.0, le=200.0)
-    target_format: str = "webp"  # webp | jpeg | keep_format | webp_lossless
+    target_format: str = "webp"  # webp | jpeg | keep_format | webp_lossless | lossless_to_webp | lossless_only_webp
+    keep_extension: bool = False
     min_ssim: float = Field(default=0.985, ge=0.90, le=1.0)
     min_psnr: float = Field(default=38.0, ge=25.0, le=60.0)
     min_saving_ratio: float = Field(default=0.20, ge=0.05, le=0.90)
@@ -691,7 +692,8 @@ class CompressBackfillReq(BaseModel):
 
 class CompressCompareReq(BaseModel):
     image_id: int
-    target_format: str = "webp"  # webp | jpeg | keep_format | webp_lossless
+    target_format: str = "webp"  # webp | jpeg | keep_format | webp_lossless | lossless_to_webp | lossless_only_webp
+    keep_extension: bool = False
     min_ssim: float = Field(default=0.985, ge=0.90, le=1.0)
     min_psnr: float = Field(default=38.0, ge=25.0, le=60.0)
     min_saving_ratio: float = Field(default=0.20, ge=0.05, le=0.90)
@@ -2368,8 +2370,18 @@ def _resolve_compress_target_ids(db: Database, req: CompressReq) -> list[int] | 
     return None
 
 
+_VALID_COMPRESS_FORMATS = (
+    "webp",
+    "jpeg",
+    "keep_format",
+    "webp_lossless",
+    "lossless_to_webp",
+    "lossless_only_webp",
+)
+
+
 def _build_compress_options(db: Database, req: CompressReq, cfg: Any) -> CompressOptions:
-    fmt = req.target_format if req.target_format in ("webp", "jpeg", "keep_format", "webp_lossless") else "webp"
+    fmt = req.target_format if req.target_format in _VALID_COMPRESS_FORMATS else "webp"
     valid_st = [s for s in (req.user_statuses or []) if s in ("unreviewed", "keep", "ignore", "trash")]
     target_ids = _resolve_compress_target_ids(db, req)
     min_bytes = 0 if req.min_size_mb <= 0 else max(10_240, int(round(req.min_size_mb * 1024 * 1024)))
@@ -2378,6 +2390,7 @@ def _build_compress_options(db: Database, req: CompressReq, cfg: Any) -> Compres
     return CompressOptions(
         min_size_bytes=min_bytes,
         target_format=fmt,
+        keep_extension=bool(req.keep_extension),
         min_ssim=float(req.min_ssim),
         min_psnr=float(req.min_psnr),
         min_saving_ratio=float(req.min_saving_ratio),
@@ -2441,10 +2454,11 @@ def api_compress_compare(req: CompressCompareReq) -> dict[str, Any]:
     if not row:
         raise HTTPException(status_code=404, detail="图片不存在或已失效")
 
-    fmt = req.target_format if req.target_format in ("webp", "jpeg", "keep_format", "webp_lossless") else "webp"
+    fmt = req.target_format if req.target_format in _VALID_COMPRESS_FORMATS else "webp"
     opts = CompressOptions(
         min_size_bytes=0,
         target_format=fmt,
+        keep_extension=bool(req.keep_extension),
         min_ssim=float(req.min_ssim),
         min_psnr=float(req.min_psnr),
         min_saving_ratio=float(req.min_saving_ratio),

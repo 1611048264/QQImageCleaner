@@ -36,6 +36,7 @@ from backend.config import AppConfig
 from backend.memory_guard import trim_process_memory
 from backend.pipeline.exporter import _prune_empty_dirs, _unique_dest
 from backend.pipeline.metrics import is_truly_animated_image
+from backend.pipeline.ntqq import detect_magic_ext
 from backend.storage.database import Database
 
 Image.MAX_IMAGE_PIXELS = None
@@ -44,6 +45,7 @@ ProgressCallback = Callable[[dict[str, Any]], None]
 
 _AI_META_KEYS = {"parameters", "prompt", "workflow", "Comment", "Software"}
 _HDR_MODES = {"I", "I;16", "I;16B", "I;16L", "I;16N", "F"}
+_NATIVE_LOSSLESS_EXTS = {".png", ".bmp", ".tif", ".tiff"}
 # Limit simultaneous gigantic (>16MP / >15MB) images or multi-frame animations in RAM to at most 2
 _HEAVY_IMAGE_SEM = threading.Semaphore(2)
 _MAX_ANIM_RGBA_BYTES = 320 * 1024 * 1024  # 320 MB hard cap per animated GIF decode
@@ -52,7 +54,8 @@ _MAX_ANIM_RGBA_BYTES = 320 * 1024 * 1024  # 320 MB hard cap per animated GIF dec
 @dataclass
 class CompressOptions:
     min_size_bytes: int = 2 * 1024 * 1024  # 2 MB default
-    target_format: str = "webp"  # webp | jpeg | keep_format | webp_lossless
+    target_format: str = "webp"  # webp | jpeg | keep_format | webp_lossless | lossless_to_webp | lossless_only_webp
+    keep_extension: bool = False  # If True, overwrite in-place keeping original filename & extension (for QQ/NTQQ)
     min_ssim: float = 0.985  # max 1.5% perceptual loss
     min_psnr: float = 38.0
     min_saving_ratio: float = 0.20  # must save >= 20%
@@ -662,9 +665,16 @@ def evaluate_and_compress_one(
             base_info["reason"] = special_flag
             return base_info
 
-        orig_ext = (str(row.get("real_ext") or src.suffix or ".jpg")).lower()
+        # Always detect true file format from header magic bytes (handles disguised extensions & extensionless NTQQ files)
+        magic_ext = detect_magic_ext(raw[:32])
+        orig_ext = (magic_ext or str(row.get("real_ext") or src.suffix or ".jpg")).lower()
         if not orig_ext.startswith("."):
             orig_ext = "." + orig_ext
+        base_info["orig_real_ext"] = orig_ext
+
+        if opts.target_format == "lossless_only_webp" and orig_ext not in _NATIVE_LOSSLESS_EXTS:
+            base_info["reason"] = "not_native_lossless"
+            return base_info
 
         with Image.open(io.BytesIO(raw)) as im:
             truly_anim, _anim_frames = is_truly_animated_image(im)
@@ -706,7 +716,16 @@ def evaluate_and_compress_one(
             )
 
             eff_fmt = opts.target_format
-            if eff_fmt == "keep_format":
+            if eff_fmt == "lossless_only_webp":
+                eff_fmt = "webp"
+            elif eff_fmt == "lossless_to_webp":
+                if orig_ext in _NATIVE_LOSSLESS_EXTS:
+                    eff_fmt = "webp"
+                elif orig_ext in (".jpg", ".jpeg"):
+                    eff_fmt = "jpeg"
+                else:
+                    eff_fmt = "webp"
+            elif eff_fmt == "keep_format":
                 if orig_ext in (".jpg", ".jpeg"):
                     eff_fmt = "jpeg"
                 elif orig_ext == ".webp":
@@ -973,6 +992,9 @@ def _query_candidates(db: Database, opts: CompressOptions) -> list[dict[str, Any
         where.append("has_ai_meta = 0")
     if opts.skip_compressed:
         where.append("compressed = 0")
+    if opts.target_format == "lossless_only_webp":
+        # Fast SQL pre-filter: only scan native lossless or unknown/extensionless files (still verified by magic bytes!)
+        where.append("lower(real_ext) IN ('.png', '.bmp', '.tif', '.tiff', '.bin', '')")
 
     with db.read() as conn:
         rows = conn.execute(
@@ -1162,6 +1184,7 @@ def run_compress_batch_pipeline(
                     "created_at": t0,
                     "options": {
                         "target_format": opts.target_format,
+                        "keep_extension": opts.keep_extension,
                         "min_ssim": opts.min_ssim,
                         "min_psnr": opts.min_psnr,
                         "min_saving_ratio": opts.min_saving_ratio,
@@ -1308,21 +1331,25 @@ def run_compress_batch_pipeline(
                     backup_dest = _unique_dest(batch_dir / rel)
                     backup_dest.parent.mkdir(parents=True, exist_ok=True)
 
-                    desired_new = src.with_suffix(used_ext)
-                    if desired_new.resolve() == src.resolve():
+                    if opts.keep_extension:
+                        # Keep exact original filename & extension in-place (prevents breaking QQ/NTQQ msg DB links!)
                         new_path = src
                     else:
-                        new_path = _unique_dest(desired_new)
-                        with db.read() as conn:
-                            n_try = 1
-                            while conn.execute(
-                                "SELECT 1 FROM images WHERE path=? AND id!=? LIMIT 1",
-                                (str(new_path), int(row["id"])),
-                            ).fetchone():
-                                new_path = _unique_dest(
-                                    desired_new.with_name(f"{desired_new.stem}_{n_try}{desired_new.suffix}")
-                                )
-                                n_try += 1
+                        desired_new = src.with_suffix(used_ext)
+                        if desired_new.resolve() == src.resolve():
+                            new_path = src
+                        else:
+                            new_path = _unique_dest(desired_new)
+                            with db.read() as conn:
+                                n_try = 1
+                                while conn.execute(
+                                    "SELECT 1 FROM images WHERE path=? AND id!=? LIMIT 1",
+                                    (str(new_path), int(row["id"])),
+                                ).fetchone():
+                                    new_path = _unique_dest(
+                                        desired_new.with_name(f"{desired_new.stem}_{n_try}{desired_new.suffix}")
+                                    )
+                                    n_try += 1
 
                     tmp_out = new_path.with_name(f".{new_path.name}.qqv_tmp_{os.getpid()}_{row['id']}")
                     try:
@@ -1366,6 +1393,8 @@ def run_compress_batch_pipeline(
                     comp_note = f"{res['used_quality']} · SSIM {float(res['ssim']):.4f}"
                     if res.get("downscaled"):
                         comp_note += f" · 缩至{new_w}×{new_h}"
+                    if opts.keep_extension and new_path.suffix.lower() != used_ext.lower():
+                        comp_note += f" · 保留原后缀{new_path.suffix or '(无)'}"
 
                     orig_snap = {
                         "path": str(src),

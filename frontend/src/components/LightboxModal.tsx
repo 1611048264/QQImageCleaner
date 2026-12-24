@@ -895,7 +895,18 @@ export const LightboxModal: React.FC<Props> = ({
             </div>
             <div>
               <span className="text-zinc-500">真实格式: </span>
-              <span className="text-zinc-200">{detail.real_ext} {detail.is_animated ? "(动图)" : ""}</span>
+              <span className="text-zinc-200">
+                {detail.real_ext} {detail.is_animated ? "(动图)" : ""}
+                {(() => {
+                  const dotIdx = detail.filename.lastIndexOf(".");
+                  const fnExt = dotIdx >= 0 ? detail.filename.slice(dotIdx).toLowerCase() : "";
+                  const realExt = (detail.real_ext || "").toLowerCase();
+                  if (realExt && fnExt && fnExt !== realExt && !(fnExt === ".jpeg" && realExt === ".jpg")) {
+                    return <span className="ml-1 text-[10px] text-amber-300">(后缀 {fnExt})</span>;
+                  }
+                  return null;
+                })()}
+              </span>
             </div>
             <div>
               <span className="text-zinc-500">月份/源: </span>
