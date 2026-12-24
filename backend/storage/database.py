@@ -205,6 +205,14 @@ class Database:
         with self._write_lock:
             conn = self._connect()
             conn.executescript(SCHEMA_SQL)
+            # Auto-heal static high-res camera MPO JPEGs / TIFFs previously mis-flagged as animated due to n_frames > 1
+            conn.execute(
+                """
+                UPDATE images
+                SET is_animated = 0, frame_count = 1
+                WHERE is_animated = 1 AND lower(real_ext) IN ('.jpg', '.jpeg', '.tif', '.tiff', '.bmp')
+                """
+            )
             conn.commit()
             self._refresh_tag_cache(conn)
 

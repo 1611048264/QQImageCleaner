@@ -686,8 +686,17 @@ export const LightboxModal: React.FC<Props> = ({
       {/* Right Metadata & Detailed Tag Inspector */}
       {detail && (
         <div className="flex w-[430px] flex-col overflow-y-auto border-l border-zinc-800 bg-zinc-950 p-4 text-sm">
-          <div className="flex items-center justify-between gap-2">
-            <span className={`rounded-md px-2 py-0.5 text-xs font-medium ${statusInfo.color}`}>{statusInfo.label}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className={`rounded-md px-2 py-0.5 text-xs font-medium ${statusInfo.color}`}>{statusInfo.label}</span>
+              {(detail.is_animated === 1 || detail.real_ext === ".gif") && (
+                <span className="rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200">
+                  {detail.real_ext === ".gif" && !detail.filename.toLowerCase().endsWith(".gif")
+                    ? `动图 GIF（伪装 ${detail.filename.slice(detail.filename.lastIndexOf("."))} · ${detail.frame_count || "?"}帧）`
+                    : `动图 ${(detail.real_ext || "").replace(".", "").toUpperCase()} · ${detail.frame_count || "?"}帧`}
+                </span>
+              )}
+            </div>
             <span className={`rounded-md border px-2 py-0.5 text-xs font-medium ${ratingInfo.color}`}>
               {ratingInfo.label} {detail.nsfw_medium !== "none" ? `· ${NSFW_MEDIUM_LABELS[detail.nsfw_medium] || detail.nsfw_medium}` : ""}
               {detail.nsfw_manual ? " · ✓人工" : ""}

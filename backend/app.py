@@ -664,6 +664,7 @@ class CompressReq(BaseModel):
     protect_long_strips: bool = True
     skip_ai_meta: bool = True
     allow_lossless_fallback: bool = True
+    compress_animated_gif: bool = False
     user_statuses: list[str] | None = None
     categories: list[str] | None = None
     image_ids: list[int] | None = None
@@ -682,6 +683,7 @@ class CompressCompareReq(BaseModel):
     protect_long_strips: bool = True
     skip_ai_meta: bool = True
     allow_lossless_fallback: bool = True
+    compress_animated_gif: bool = False
 
 
 _COMPARE_BLOB_LOCK = threading.Lock()
@@ -980,11 +982,22 @@ def get_image_preview(
             return Response(content=t, media_type="image/webp", headers={"Cache-Control": "no-store"})
         raise HTTPException(status_code=404, detail="原图文件已不存在")
 
-    # Serve animated GIFs directly so animation plays in lightbox
-    if detail.get("is_animated") and detail.get("file_size", 0) <= 8 * 1024 * 1024:
-        ext_a = (detail.get("real_ext") or ".gif").lower()
+    # Serve real animated GIF/WebP/APNG directly up to 64MB (zero-copy stream) so disguised-.jpg GIFs auto-play!
+    ext_a = (detail.get("real_ext") or src.suffix or "").lower()
+    if not ext_a.startswith("."):
+        ext_a = "." + ext_a
+    if (
+        (detail.get("is_animated") or ext_a == ".gif")
+        and ext_a in (".gif", ".webp", ".png", ".apng", ".avif")
+        and detail.get("file_size", 0) <= 64 * 1024 * 1024
+    ):
         mt = _IMAGE_MIME_MAP.get(ext_a) or mimetypes.guess_type("x" + ext_a)[0] or "image/gif"
-        return Response(content=src.read_bytes(), media_type=mt, headers={"Cache-Control": "no-store"})
+        return FileResponse(
+            src,
+            media_type=mt,
+            content_disposition_type="inline",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
 
     try:
         raw = src.read_bytes()
@@ -2261,6 +2274,7 @@ def _build_compress_options(db: Database, req: CompressReq, cfg: Any) -> Compres
         protect_long_strips=bool(req.protect_long_strips),
         skip_ai_meta=bool(req.skip_ai_meta),
         allow_lossless_fallback=bool(req.allow_lossless_fallback),
+        compress_animated_gif=bool(req.compress_animated_gif),
         user_statuses=valid_st or None,
         categories=[c for c in (req.categories or []) if c] or None,
         image_ids=target_ids,
@@ -2305,6 +2319,7 @@ def api_compress_compare(req: CompressCompareReq) -> dict[str, Any]:
         protect_long_strips=bool(req.protect_long_strips),
         skip_ai_meta=bool(req.skip_ai_meta),
         allow_lossless_fallback=bool(req.allow_lossless_fallback),
+        compress_animated_gif=bool(req.compress_animated_gif),
         workers=1,
     )
     res = evaluate_and_compress_one(dict(row), opts, return_best_even_if_rejected=True)

@@ -33,6 +33,7 @@ from PIL import Image, ImageOps, PngImagePlugin
 
 from backend.config import AppConfig
 from backend.pipeline.exporter import _prune_empty_dirs, _unique_dest
+from backend.pipeline.metrics import is_truly_animated_image
 from backend.storage.database import Database
 
 Image.MAX_IMAGE_PIXELS = None
@@ -54,6 +55,7 @@ class CompressOptions:
     protect_long_strips: bool = True  # protect tall/wide screenshots when downscaling
     skip_ai_meta: bool = True
     allow_lossless_fallback: bool = True
+    compress_animated_gif: bool = False  # Optional: convert bloated GIF/APNG/WebP animations to Animated WebP
     user_statuses: list[str] | None = None  # None -> ['unreviewed', 'keep', 'ignore'] (all non-trash)
     categories: list[str] | None = None
     image_ids: list[int] | None = None  # Explicit target pool (manual selection or resolved gallery filter)
@@ -364,6 +366,167 @@ def _compute_target_size(
     return max(1, int(round(w * scale))), max(1, int(round(h * scale))), True
 
 
+def _compress_animated_to_webp(
+    im: Image.Image,
+    base_info: dict[str, Any],
+    orig_bytes: int,
+    orig_stat: os.stat_result,
+    opts: CompressOptions,
+    *,
+    return_best_even_if_rejected: bool = False,
+) -> dict[str, Any]:
+    """Compress multi-frame GIF/APNG/WebP into Animated WebP while preserving exact timing, loop & perceptual fidelity."""
+    n_frames = int(getattr(im, "n_frames", 1) or 1)
+    if n_frames > 450:
+        base_info["reason"] = "animated_too_many_frames"
+        return base_info
+
+    w_raw, h_raw = im.size
+    base_info["width"] = w_raw
+    base_info["height"] = h_raw
+    tgt_w, tgt_h, will_downscale = _compute_target_size(
+        w_raw, h_raw, opts.max_long_edge, opts.protect_long_strips
+    )
+    if max(tgt_w, tgt_h) > 16383:
+        base_info["reason"] = "exceeds_webp_max_dim"
+        return base_info
+
+    frames: list[Image.Image] = []
+    durations: list[int] = []
+    loop = int(im.info.get("loop", 0) or 0)
+    for fi in range(n_frames):
+        im.seek(fi)
+        dur = int(im.info.get("duration", 100) or 100)
+        if dur <= 0:
+            dur = 100
+        durations.append(dur)
+        fr = im.convert("RGBA")
+        if will_downscale:
+            fr = fr.resize((tgt_w, tgt_h), Image.Resampling.LANCZOS)
+        frames.append(fr)
+
+    if not frames:
+        base_info["reason"] = "animated"
+        return base_info
+
+    out_w, out_h = frames[0].size
+    base_info["new_width"] = out_w
+    base_info["new_height"] = out_h
+    base_info["downscaled"] = will_downscale
+
+    # Sample up to 5 evenly-spaced keyframes to evaluate SSIM/PSNR fast without decoding all 300 frames
+    sample_idxs = sorted({0, n_frames // 4, n_frames // 2, (3 * n_frames) // 4, n_frames - 1})
+    ref_samples = [np.asarray(frames[i], dtype=np.uint8) for i in sample_idxs]
+
+    max_allowed_bytes = int(orig_bytes * (1.0 - max(0.01, opts.min_saving_ratio)))
+    # Slightly relax SSIM floor for 256-color dithered GIFs (dither noise naturally smooths cleanly in WebP)
+    anim_ssim_gate = max(0.92, opts.min_ssim - 0.03)
+    anim_psnr_gate = max(30.0, opts.min_psnr - 4.0)
+
+    best_bytes: bytes | None = None
+    best_metrics: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    best_label = ""
+    reject_reason = "saving_too_small"
+    fallback_cand: tuple[bytes, tuple[float, float, float], str] | None = None
+
+    for q in (78, 84, 90):
+        buf = io.BytesIO()
+        frames[0].save(
+            buf,
+            format="WEBP",
+            save_all=True,
+            append_images=frames[1:],
+            duration=durations,
+            loop=loop,
+            quality=q,
+            method=4,
+        )
+        enc = buf.getvalue()
+        label = f"动态WebP Q{q} ({n_frames}帧)"
+        if len(enc) > max_allowed_bytes:
+            reject_reason = "saving_too_small"
+            if return_best_even_if_rejected and fallback_cand is None:
+                with Image.open(io.BytesIO(enc)) as dec:
+                    ss_list, mb_list, ps_list = [], [], []
+                    for r_arr, si in zip(ref_samples, sample_idxs):
+                        dec.seek(min(si, getattr(dec, "n_frames", 1) - 1))
+                        c_arr = np.asarray(dec.convert("RGBA"), dtype=np.uint8)
+                        ms, mbs, ps = _eval_perceptual_quality(r_arr, c_arr)
+                        ss_list.append(ms)
+                        mb_list.append(mbs)
+                        ps_list.append(ps)
+                    fallback_cand = (
+                        enc,
+                        (round(float(np.mean(ss_list)), 5), round(float(min(mb_list)), 5), round(float(np.mean(ps_list)), 2)),
+                        label,
+                    )
+            continue
+
+        with Image.open(io.BytesIO(enc)) as dec:
+            ss_list, mb_list, ps_list = [], [], []
+            for r_arr, si in zip(ref_samples, sample_idxs):
+                dec.seek(min(si, getattr(dec, "n_frames", 1) - 1))
+                c_arr = np.asarray(dec.convert("RGBA"), dtype=np.uint8)
+                ms, mbs, ps = _eval_perceptual_quality(r_arr, c_arr)
+                ss_list.append(ms)
+                mb_list.append(mbs)
+                ps_list.append(ps)
+        mean_s = round(float(np.mean(ss_list)), 5)
+        min_b = round(float(min(mb_list)), 5)
+        mean_p = round(float(np.mean(ps_list)), 2)
+
+        if mean_s >= anim_ssim_gate and mean_p >= anim_psnr_gate:
+            best_bytes = enc
+            best_metrics = (mean_s, min_b, mean_p)
+            best_label = label
+            break
+        reject_reason = "quality_below_gate"
+        best_metrics = (mean_s, min_b, mean_p)
+        if return_best_even_if_rejected:
+            fallback_cand = (enc, (mean_s, min_b, mean_p), label)
+
+    if best_bytes is None:
+        base_info["reason"] = reject_reason
+        base_info["ssim"] = best_metrics[0]
+        base_info["min_block_ssim"] = best_metrics[1]
+        base_info["psnr"] = best_metrics[2]
+        if return_best_even_if_rejected and fallback_cand is not None:
+            fb_b, fb_m, fb_l = fallback_cand
+            base_info.update(
+                {
+                    "new_bytes": len(fb_b),
+                    "saving_ratio": round((orig_bytes - len(fb_b)) / max(1, orig_bytes), 4),
+                    "ssim": fb_m[0],
+                    "min_block_ssim": fb_m[1],
+                    "psnr": fb_m[2],
+                    "used_format": "webp_animated",
+                    "used_ext": ".webp",
+                    "used_quality": f"{fb_l}（未过门禁）",
+                    "encoded_bytes": fb_b,
+                }
+            )
+        return base_info
+
+    new_sz = len(best_bytes)
+    base_info.update(
+        {
+            "status": "ok",
+            "reason": "",
+            "new_bytes": new_sz,
+            "saving_ratio": round((orig_bytes - new_sz) / max(1, orig_bytes), 4),
+            "ssim": best_metrics[0],
+            "min_block_ssim": best_metrics[1],
+            "psnr": best_metrics[2],
+            "used_format": "webp_animated",
+            "used_ext": ".webp",
+            "used_quality": best_label,
+            "encoded_bytes": best_bytes,
+            "orig_stat": orig_stat,
+        }
+    )
+    return base_info
+
+
 def evaluate_and_compress_one(
     row: dict[str, Any],
     opts: CompressOptions,
@@ -413,10 +576,6 @@ def evaluate_and_compress_one(
             base_info["reason"] = "below_min_size"
             return base_info
 
-        if int(row.get("is_animated") or 0) == 1:
-            base_info["reason"] = "animated"
-            return base_info
-
         raw = src.read_bytes()
         special_flag = _has_embedded_motion_or_hdr(raw)
         if special_flag:
@@ -424,9 +583,22 @@ def evaluate_and_compress_one(
             return base_info
 
         with Image.open(io.BytesIO(raw)) as im:
-            if getattr(im, "n_frames", 1) > 1:
+            truly_anim, _anim_frames = is_truly_animated_image(im)
+            if truly_anim:
+                if opts.compress_animated_gif:
+                    return _compress_animated_to_webp(
+                        im,
+                        base_info,
+                        orig_bytes,
+                        st,
+                        opts,
+                        return_best_even_if_rejected=return_best_even_if_rejected,
+                    )
                 base_info["reason"] = "animated"
                 return base_info
+            # For static multi-picture containers (e.g. camera MPO JPEGs), always read primary full-res frame 0
+            if getattr(im, "n_frames", 1) > 1:
+                im.seek(0)
 
             if im.mode in _HDR_MODES:
                 base_info["reason"] = "hdr_16bit"
@@ -606,13 +778,18 @@ def evaluate_and_compress_one(
 
 
 def _query_candidates(db: Database, opts: CompressOptions) -> list[dict[str, Any]]:
+    anim_clause = (
+        "1 = 1"
+        if opts.compress_animated_gif
+        else "(is_animated = 0 OR lower(real_ext) IN ('.jpg', '.jpeg', '.tif', '.tiff', '.bmp'))"
+    )
     # Targeted mode: explicit image_ids from manual selection or resolved Gallery filter
     if opts.image_ids is not None:
         unique_ids = sorted({int(i) for i in opts.image_ids if int(i) > 0})
         if not unique_ids:
             return []
         collected: list[dict[str, Any]] = []
-        extra_where = ["corrupted = 0", "is_animated = 0"]
+        extra_where = ["corrupted = 0", anim_clause]
         extra_params: list[Any] = []
         if opts.min_size_bytes > 0:
             extra_where.append("file_size >= ?")
@@ -641,7 +818,7 @@ def _query_candidates(db: Database, opts: CompressOptions) -> list[dict[str, Any
         collected.sort(key=lambda r: (-int(r["file_size"]), int(r["id"])))
         return collected
 
-    where = ["corrupted = 0", "is_animated = 0"]
+    where = ["corrupted = 0", anim_clause]
     params: list[Any] = []
     if opts.min_size_bytes > 0:
         where.append("file_size >= ?")

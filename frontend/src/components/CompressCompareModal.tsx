@@ -25,6 +25,7 @@ export interface CompareParams {
   protect_long_strips: boolean;
   skip_ai_meta: boolean;
   allow_lossless_fallback: boolean;
+  compress_animated_gif?: boolean;
 }
 
 export interface CompareSampleRef {
@@ -144,6 +145,7 @@ export const CompressCompareModal: React.FC<Props> = ({
           protect_long_strips: p.protect_long_strips,
           skip_ai_meta: p.skip_ai_meta,
           allow_lossless_fallback: p.allow_lossless_fallback,
+          compress_animated_gif: Boolean(p.compress_animated_gif),
         }),
       });
       if (seq !== reqSeqRef.current) return;
@@ -631,6 +633,32 @@ export const CompressCompareModal: React.FC<Props> = ({
             />
             长图保护
           </label>
+
+          <label
+            className="flex cursor-pointer items-center gap-1 text-zinc-300"
+            title="取消勾选即可对含 AI 绘图参数的 PNG 试压对比（预览不改原图）"
+          >
+            <input
+              type="checkbox"
+              checked={params.skip_ai_meta}
+              onChange={(e) => updateParam("skip_ai_meta", e.target.checked)}
+              className="accent-sky-500"
+            />
+            保护 AI 信息
+          </label>
+
+          <label
+            className="flex cursor-pointer items-center gap-1 text-zinc-300"
+            title="勾选后可将真动图 GIF/APNG 实时试转为动态 WebP 对比（预览不改原图）"
+          >
+            <input
+              type="checkbox"
+              checked={Boolean(params.compress_animated_gif)}
+              onChange={(e) => updateParam("compress_animated_gif", e.target.checked)}
+              className="accent-sky-500"
+            />
+            动图转动态 WebP
+          </label>
         </div>
 
         <div className="flex items-center gap-2">
@@ -706,8 +734,54 @@ export const CompressCompareModal: React.FC<Props> = ({
               style={imgBoxStyle}
               className="pointer-events-none"
             />
-            <div className="pointer-events-none absolute left-1/2 top-3 z-20 -translate-x-1/2 rounded-lg border border-amber-500/40 bg-amber-950/85 px-4 py-1.5 text-xs text-amber-200 backdrop-blur">
-              此图受安全护栏保护，不会压缩：<b>{skipReasonLabels[result.reason] || result.reason}</b>
+            <div className="pointer-events-auto absolute left-1/2 top-3 z-20 flex max-w-[90vw] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-lg border border-amber-500/40 bg-amber-950/90 px-4 py-2 text-xs text-amber-100 shadow-xl backdrop-blur">
+              <span>
+                此图当前命中安全护栏未生成压缩图：<b>{skipReasonLabels[result.reason] || result.reason}</b>
+              </span>
+              {result.reason === "animated" && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => updateParam("compress_animated_gif", true)}
+                  className="rounded bg-sky-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-sky-500"
+                >
+                  试转动态 WebP 卷帘对比（保留动效 · 不改原图）
+                </button>
+              )}
+              {result.reason === "ai_meta_protected" && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => updateParam("skip_ai_meta", false)}
+                  className="rounded bg-sky-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-sky-500"
+                >
+                  忽略 AI 保护试看卷帘对比（不改原图）
+                </button>
+              )}
+              {result.reason === "alpha_channel_jpeg" && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => updateParam("target_format", "webp")}
+                  className="rounded bg-sky-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-sky-500"
+                >
+                  切 WebP 保留透明并试看对比（不改原图）
+                </button>
+              )}
+              {items.length > 1 && idx < items.length - 1 && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => {
+                    setIdx((i) => Math.min(items.length - 1, i + 1));
+                    setViewMode("fit");
+                    setPan({ x: 0, y: 0 });
+                  }}
+                  className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                >
+                  看下一张 →
+                </button>
+              )}
             </div>
           </>
         )}

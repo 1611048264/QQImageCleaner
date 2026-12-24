@@ -51,6 +51,20 @@ class ImageAnalysisResult:
     rule_tags: list[tuple[str, str, str, float]] = field(default_factory=list)
 
 
+# Only formats that actually represent multi-frame animation (MPO/TIFF/ICO are static multi-image containers!)
+_ANIMATED_FORMATS = {"GIF", "WEBP", "PNG", "APNG", "AVIF"}
+
+
+def is_truly_animated_image(img: Image.Image) -> tuple[bool, int]:
+    """Return (is_animated, frame_count) while ignoring static multi-picture containers like camera MPO JPEGs / TIFFs."""
+    fmt = (getattr(img, "format", None) or "").upper()
+    if fmt not in _ANIMATED_FORMATS:
+        return False, 1
+    n_frames = int(getattr(img, "n_frames", 1) or 1)
+    is_anim = bool(getattr(img, "is_animated", False) or n_frames > 1)
+    return is_anim, (n_frames if is_anim else 1)
+
+
 def compute_dhash64(gray_img: np.ndarray) -> int:
     """Compute signed 64-bit dHash (for SQLite INTEGER compatibility)."""
     resized = cv2.resize(gray_img, (9, 8), interpolation=cv2.INTER_AREA)
@@ -157,8 +171,9 @@ def analyze_image_file(
                 return res
 
             res.aspect_ratio = round(res.width / max(res.height, 1), 3)
-            res.frame_count = int(getattr(img, "n_frames", 1) or 1)
-            res.is_animated = 1 if (getattr(img, "is_animated", False) or res.frame_count > 1) else 0
+            is_anim_bool, true_frames = is_truly_animated_image(img)
+            res.frame_count = true_frames
+            res.is_animated = 1 if is_anim_bool else 0
             has_exif_bool, exif_month = _detect_camera_exif(img)
             res.has_exif = 1 if has_exif_bool else 0
             res.has_ai_meta = 1 if _detect_ai_metadata(img) else 0

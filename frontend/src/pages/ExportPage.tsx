@@ -40,6 +40,7 @@ const SKIP_REASON_LABELS: Record<string, string> = {
   quality_below_gate: "画质未达门禁(已保原图)",
   saving_too_small: "省空间不足门槛(已跳过)",
   animated: "动图跳过",
+  animated_too_many_frames: "动图帧数过多(>450帧)跳过",
   motion_photo: "实况/动态照片跳过",
   hdr_gainmap: "HDR 增益图跳过",
   hdr_16bit: "16-bit HDR 跳过",
@@ -92,6 +93,7 @@ export const ExportPage: React.FC<Props> = ({
   const [compProtectLong, setCompProtectLong] = useState<boolean>(true);
   const [compSkipAiMeta, setCompSkipAiMeta] = useState<boolean>(true);
   const [compLosslessFallback, setCompLosslessFallback] = useState<boolean>(true);
+  const [compAnimatedGif, setCompAnimatedGif] = useState<boolean>(false);
   const [compPreviewBusy, setCompPreviewBusy] = useState<boolean>(false);
   const [compPreview, setCompPreview] = useState<any>(null);
   const [showPreviewRows, setShowPreviewRows] = useState<boolean>(false);
@@ -246,6 +248,7 @@ export const ExportPage: React.FC<Props> = ({
       protect_long_strips: compProtectLong,
       skip_ai_meta: compSkipAiMeta,
       allow_lossless_fallback: compLosslessFallback,
+      compress_animated_gif: compAnimatedGif,
       sample_limit: 24,
     };
     if (compressTarget?.mode === "ids" && compressTarget.ids && compressTarget.ids.length > 0) {
@@ -275,6 +278,7 @@ export const ExportPage: React.FC<Props> = ({
     protect_long_strips: compProtectLong,
     skip_ai_meta: compSkipAiMeta,
     allow_lossless_fallback: compLosslessFallback,
+    compress_animated_gif: compAnimatedGif,
   });
 
   const openCompareModal = (list: CompareSampleRef[], startIndex = 0) => {
@@ -298,6 +302,7 @@ export const ExportPage: React.FC<Props> = ({
     setCompProtectLong(p.protect_long_strips);
     setCompSkipAiMeta(p.skip_ai_meta);
     setCompLosslessFallback(p.allow_lossless_fallback);
+    setCompAnimatedGif(Boolean(p.compress_animated_gif));
     setCompPreview(null);
   };
 
@@ -769,6 +774,18 @@ export const ExportPage: React.FC<Props> = ({
                   <span>有损不达标试 WebP 无损兜底</span>
                 </label>
               )}
+              <label
+                className="flex cursor-pointer items-center gap-1.5"
+                title="将体积虚胖的多帧 GIF / APNG 转为高压缩率动态 WebP（保留全部帧与循环播放，同样支持一键撤销）"
+              >
+                <input
+                  type="checkbox"
+                  checked={compAnimatedGif}
+                  onChange={(e) => setCompAnimatedGif(e.target.checked)}
+                  className="accent-sky-500"
+                />
+                <span>大体积动图转动态 WebP 瘦身</span>
+              </label>
             </div>
           </div>
         </div>
