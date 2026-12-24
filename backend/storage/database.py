@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -67,12 +68,16 @@ CREATE TABLE IF NOT EXISTS images (
     nsfw_score REAL NOT NULL DEFAULT 0.0,
     nsfw_medium TEXT NOT NULL DEFAULT 'none',
 
-    -- Clustering, OCR, Vectors & Review
+    -- Clustering, OCR, Vectors, Compression & Review
     cluster_id INTEGER NOT NULL DEFAULT -1,
     user_status TEXT NOT NULL DEFAULT 'unreviewed',
     ocr_text TEXT NOT NULL DEFAULT '',
     embedding_idx INTEGER NOT NULL DEFAULT -1,
     stage_flags INTEGER NOT NULL DEFAULT 0,
+    compressed INTEGER NOT NULL DEFAULT 0,
+    orig_file_size INTEGER NOT NULL DEFAULT 0,
+    compressed_at REAL NOT NULL DEFAULT 0,
+    compress_note TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL DEFAULT 0
 );
 
@@ -177,9 +182,42 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._write_lock = threading.RLock()
-        self._all_conns: list[sqlite3.Connection] = []
+        # Track (weak_thread_ref, conn) by thread ident so dead worker threads' SQLite connections
+        # (and their page caches) are reaped automatically instead of leaking RAM forever!
+        self._thread_conns: dict[int, tuple[weakref.ReferenceType[threading.Thread], sqlite3.Connection]] = {}
         self._tag_cache: dict[str, int] = {}
         self._init_db()
+
+    def _reap_dead_locked(self) -> int:
+        dead_keys: list[int] = []
+        for tid, (tref, _conn) in self._thread_conns.items():
+            t = tref()
+            if t is None or not t.is_alive():
+                dead_keys.append(tid)
+        for tid in dead_keys:
+            pair = self._thread_conns.pop(tid, None)
+            if pair is not None:
+                try:
+                    pair[1].close()
+                except Exception:
+                    pass
+        return len(dead_keys)
+
+    def reap_dead_connections(self) -> int:
+        with self._write_lock:
+            return self._reap_dead_locked()
+
+    def shrink_memory(self) -> int:
+        """Close all dead-thread connections and instruct live SQLite connections to release cached pages."""
+        with self._write_lock:
+            closed = self._reap_dead_locked()
+            cur_conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+            if cur_conn is not None:
+                try:
+                    cur_conn.execute("PRAGMA shrink_memory;")
+                except Exception:
+                    pass
+            return closed
 
     def _connect(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
@@ -193,18 +231,40 @@ class Database:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA temp_store=MEMORY;")
-            conn.execute("PRAGMA cache_size=-131072;")  # 128 MB page cache per conn
-            conn.execute("PRAGMA mmap_size=268435456;")  # 256 MB mmap
+            conn.execute("PRAGMA cache_size=-16384;")  # 16 MB page cache per live thread (8x leaner than 128 MB!)
+            conn.execute("PRAGMA mmap_size=67108864;")  # 64 MB shared mmap
             conn.execute("PRAGMA busy_timeout=30000;")
             self._local.conn = conn
+            cur_thread = threading.current_thread()
+            tid = threading.get_ident()
             with self._write_lock:
-                self._all_conns.append(conn)
+                self._reap_dead_locked()
+                old = self._thread_conns.get(tid)
+                if old is not None and old[1] is not conn:
+                    try:
+                        old[1].close()
+                    except Exception:
+                        pass
+                self._thread_conns[tid] = (weakref.ref(cur_thread), conn)
         return conn
 
     def _init_db(self) -> None:
         with self._write_lock:
             conn = self._connect()
             conn.executescript(SCHEMA_SQL)
+            # Lossless schema auto-migration for existing databases (compression tracking columns)
+            existing_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(images)").fetchall()}
+            migrations = [
+                ("compressed", "INTEGER NOT NULL DEFAULT 0"),
+                ("orig_file_size", "INTEGER NOT NULL DEFAULT 0"),
+                ("compressed_at", "REAL NOT NULL DEFAULT 0"),
+                ("compress_note", "TEXT NOT NULL DEFAULT ''"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE images ADD COLUMN {col_name} {col_def}")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_images_compressed ON images(compressed)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_images_orig_size ON images(orig_file_size DESC)")
             # Auto-heal static high-res camera MPO JPEGs / TIFFs previously mis-flagged as animated due to n_frames > 1
             conn.execute(
                 """
@@ -237,12 +297,12 @@ class Database:
 
     def close(self) -> None:
         with self._write_lock:
-            for conn in self._all_conns:
+            for _tref, conn in list(self._thread_conns.values()):
                 try:
                     conn.close()
                 except Exception:
                     pass
-            self._all_conns.clear()
+            self._thread_conns.clear()
             self._local = threading.local()
 
     # ---- Tag Helpers ----
@@ -354,6 +414,7 @@ class Database:
         only_extra_duplicates: bool = False,
         only_corrupted: bool = False,
         is_animated: bool | None = None,
+        compress_mode: str | None = None,  # all | compressed | uncompressed
         ocr_query: str | None = None,
         preset: str | None = None,
         candidate_scores: dict[int, float] | None = None,
@@ -510,6 +571,10 @@ class Database:
         if is_animated is not None:
             where.append("i.is_animated = ?")
             params.append(1 if is_animated else 0)
+        if compress_mode == "compressed":
+            where.append("i.compressed = 1")
+        elif compress_mode == "uncompressed":
+            where.append("i.compressed = 0")
 
         # Tag boolean filtering
         if include_tags:
@@ -566,12 +631,17 @@ class Database:
 
         where_sql = " AND ".join(where) if where else "1=1"
 
+        orig_size_expr = "(CASE WHEN i.orig_file_size > 0 THEN i.orig_file_size ELSE i.file_size END)"
+        saved_bytes_expr = "(CASE WHEN i.compressed = 1 AND i.orig_file_size > i.file_size THEN (i.orig_file_size - i.file_size) ELSE 0 END)"
         allowed_sorts = {
             "id": "i.id",
             "waste_score": "i.waste_score",
             "info_score": "i.info_score",
             "aesthetic_score": "i.aesthetic_score",
             "file_size": "i.file_size",
+            "orig_file_size": orig_size_expr,
+            "saved_bytes": saved_bytes_expr,
+            "compressed_at": "i.compressed_at",
             "mtime": "i.mtime",
             "dup_count": "i.dup_count",
             "nsfw_score": "i.nsfw_score",
@@ -1125,6 +1195,7 @@ class Database:
         only_duplicates: bool = False,
         only_extra_duplicates: bool = False,
         preset: str | None = None,
+        compress_mode: str | None = None,
         ocr_query: str | None = None,
     ) -> list[int]:
         """Return all alive image IDs matching Gallery filters (used for bulk dimension/filter classification)."""
@@ -1161,6 +1232,7 @@ class Database:
             only_duplicates=only_duplicates,
             only_extra_duplicates=only_extra_duplicates,
             preset=preset,
+            compress_mode=compress_mode,
             ocr_query=ocr_query,
             ids_only=True,
         )

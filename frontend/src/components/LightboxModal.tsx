@@ -696,6 +696,15 @@ export const LightboxModal: React.FC<Props> = ({
                     : `动图 ${(detail.real_ext || "").replace(".", "").toUpperCase()} · ${detail.frame_count || "?"}帧`}
                 </span>
               )}
+              {detail.compressed === 1 && (() => {
+                const origB = Number(detail.orig_file_size || 0);
+                const pct = origB > detail.file_size ? Math.round(((origB - detail.file_size) / origB) * 100) : 0;
+                return (
+                  <span className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-200">
+                    {pct > 0 ? `已压缩瘦身 -${pct}%` : "已压缩瘦身"}
+                  </span>
+                );
+              })()}
             </div>
             <span className={`rounded-md border px-2 py-0.5 text-xs font-medium ${ratingInfo.color}`}>
               {ratingInfo.label} {detail.nsfw_medium !== "none" ? `· ${NSFW_MEDIUM_LABELS[detail.nsfw_medium] || detail.nsfw_medium}` : ""}
@@ -826,6 +835,34 @@ export const LightboxModal: React.FC<Props> = ({
               <span className="text-zinc-500">体积: </span>
               <span className="text-zinc-200">{formatBytes(detail.file_size)}</span>
             </div>
+            {detail.compressed === 1 && (
+              <div className="col-span-2 rounded-md border border-sky-500/30 bg-sky-950/25 px-2.5 py-1.5 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <span className="text-zinc-400">压缩前体积:</span>
+                  {(detail.orig_file_size || 0) > 0 ? (
+                    <span className="font-mono text-sky-200">
+                      <span className="text-zinc-400 line-through">{formatBytes(detail.orig_file_size || 0)}</span>
+                      <span className="mx-1 text-zinc-500">→</span>
+                      <span className="font-semibold text-emerald-300">{formatBytes(detail.file_size)}</span>
+                      {(detail.orig_file_size || 0) > detail.file_size && (
+                        <span className="ml-1.5 text-emerald-400">
+                          (省 {formatBytes((detail.orig_file_size || 0) - detail.file_size)} / -
+                          {(((detail.orig_file_size || 0) - detail.file_size) / (detail.orig_file_size || 1) * 100).toFixed(1)}%)
+                        </span>
+                      )}
+                    </span>
+                  ) : (
+                    <span className="text-sky-300">已标记为已压缩</span>
+                  )}
+                </div>
+                {detail.compress_note && (
+                  <div className="mt-0.5 text-[10px] text-zinc-400">
+                    瘦身记录：{detail.compress_note}
+                    {detail.compressed_at ? ` · ${formatMtime(detail.compressed_at)}` : ""}
+                  </div>
+                )}
+              </div>
+            )}
             <div className="col-span-2">
               <span className="text-zinc-500">修改时间: </span>
               <span className="font-mono text-zinc-200">{formatMtime(detail.mtime)}</span>

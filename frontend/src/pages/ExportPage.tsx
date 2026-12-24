@@ -92,9 +92,14 @@ export const ExportPage: React.FC<Props> = ({
   const [compCustomEdge, setCompCustomEdge] = useState<number>(3000);
   const [compProtectLong, setCompProtectLong] = useState<boolean>(true);
   const [compSkipAiMeta, setCompSkipAiMeta] = useState<boolean>(true);
+  const [compSkipCompressed, setCompSkipCompressed] = useState<boolean>(true);
   const [compLosslessFallback, setCompLosslessFallback] = useState<boolean>(true);
   const [compAnimatedGif, setCompAnimatedGif] = useState<boolean>(false);
   const [compSpeedPreset, setCompSpeedPreset] = useState<"fast" | "balanced">("fast");
+  const [procRssMb, setProcRssMb] = useState<number | null>(null);
+  const [trimBusy, setTrimBusy] = useState<boolean>(false);
+  const [backfillBusy, setBackfillBusy] = useState<boolean>(false);
+  const [backfillMsg, setBackfillMsg] = useState<string>("");
   const [compPreviewBusy, setCompPreviewBusy] = useState<boolean>(false);
   const [compPreview, setCompPreview] = useState<any>(null);
   const [showPreviewRows, setShowPreviewRows] = useState<boolean>(false);
@@ -155,6 +160,9 @@ export const ExportPage: React.FC<Props> = ({
     loadHistory();
     apiFetch("/api/system/info")
       .then((info) => {
+        if (typeof info?.memory?.rss_mb === "number") {
+          setProcRssMb(info.memory.rss_mb);
+        }
         const cfg = info?.config || {};
         if (cfg.default_sfw_export_dir) {
           setSfwDir(cfg.default_sfw_export_dir);
@@ -173,6 +181,42 @@ export const ExportPage: React.FC<Props> = ({
         // ignore
       });
   }, []);
+
+  const handleTrimMemory = async () => {
+    setTrimBusy(true);
+    try {
+      const res = await apiFetch("/api/system/trim-memory", { method: "POST" });
+      if (typeof res?.after_rss_mb === "number") {
+        setProcRssMb(res.after_rss_mb);
+      }
+      setSavedHint(
+        `内存已清理：${res.before_rss_mb} → ${res.after_rss_mb} MB${
+          res.closed_db_conns > 0 ? `（回收 ${res.closed_db_conns} 个闲置连接）` : ""
+        }`
+      );
+      setTimeout(() => setSavedHint(""), 3500);
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setTrimBusy(false);
+    }
+  };
+
+  const handleBackfillCompressed = async () => {
+    setBackfillBusy(true);
+    setBackfillMsg("");
+    try {
+      const res = await apiFetch("/api/compress/backfill-marks", {
+        method: "POST",
+        body: JSON.stringify({ backup_dir: quarantineDir.trim() }),
+      });
+      setBackfillMsg(res.message || "历史压缩标记补标完成");
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setBackfillBusy(false);
+    }
+  };
 
   const doExport = async () => {
     if (!sfwDir.trim()) {
@@ -248,6 +292,7 @@ export const ExportPage: React.FC<Props> = ({
       max_long_edge: maxLongEdge,
       protect_long_strips: compProtectLong,
       skip_ai_meta: compSkipAiMeta,
+      skip_compressed: compSkipCompressed,
       allow_lossless_fallback: compLosslessFallback,
       compress_animated_gif: compAnimatedGif,
       speed_preset: compSpeedPreset,
@@ -565,15 +610,36 @@ export const ExportPage: React.FC<Props> = ({
               后台多核全自动试压并逐张验收 SSIM / 局部块 SSIM / PSNR，完整保留 EXIF、ICC 色彩、XMP 与原始修改时间；不达标自动升档或跳过，替换前的原图自动备份至隔离区目录，支持整批一键恢复
             </p>
           </div>
-          {!compressTarget && onBackToGallery && (
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={onBackToGallery}
-              className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-600/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-600/30"
+              disabled={backfillBusy}
+              onClick={handleBackfillCompressed}
+              title="扫描历史压缩记录与隔离备份目录下的 undo_manifest.json，为之前已经压缩过的图片自动补标「已压缩瘦身」并恢复压缩前原始大小（绝不改动原图）"
+              className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-600/15 px-2.5 py-1.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-600/25 disabled:opacity-40"
             >
-              <Crosshair className="h-3.5 w-3.5" /> 去图库手动挑图 / 按筛选精准瘦身
+              <span>{backfillBusy ? "补标扫描中..." : "从历史清单补标已压缩"}</span>
             </button>
-          )}
+            <button
+              type="button"
+              disabled={trimBusy}
+              onClick={handleTrimMemory}
+              title="清理闲置 SQLite 连接、对比预览缓存并触发 Python 垃圾回收与系统内存释放"
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-300 hover:border-sky-500/50 hover:text-white disabled:opacity-40"
+            >
+              <span>{procRssMb != null ? `Python 内存 ${procRssMb} MB` : "Python 内存"}</span>
+              <span className="text-sky-400">{trimBusy ? "清理中..." : "· 释放"}</span>
+            </button>
+            {!compressTarget && onBackToGallery && (
+              <button
+                type="button"
+                onClick={onBackToGallery}
+                className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-600/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-600/30"
+              >
+                <Crosshair className="h-3.5 w-3.5" /> 去图库手动挑图 / 按筛选精准瘦身
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Locked Targeted Scope Banner (Manual Selection or Gallery Filter) */}
@@ -758,6 +824,18 @@ export const ExportPage: React.FC<Props> = ({
               <span>超长图保护（长截图降分辨率时仅限短边不压糊）</span>
             </label>
             <div className="flex flex-wrap gap-3">
+              <label
+                className="flex cursor-pointer items-center gap-1.5"
+                title="自动跳过已标记为「已压缩瘦身」的图片，防止反复有损二次压缩导致画质劣化（需要强行重压时可取消勾选）"
+              >
+                <input
+                  type="checkbox"
+                  checked={compSkipCompressed}
+                  onChange={(e) => setCompSkipCompressed(e.target.checked)}
+                  className="accent-sky-500"
+                />
+                <span>跳过已压缩图片（防二次有损）</span>
+              </label>
               <label className="flex cursor-pointer items-center gap-1.5">
                 <input
                   type="checkbox"
@@ -841,6 +919,14 @@ export const ExportPage: React.FC<Props> = ({
         )}
 
         {/* Action Buttons */}
+        {backfillMsg && (
+          <div className="flex items-center justify-between rounded-lg border border-emerald-500/35 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-200">
+            <span>✓ {backfillMsg}</span>
+            <button type="button" onClick={() => setBackfillMsg("")} className="text-emerald-300 hover:text-white">
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <button
             type="button"

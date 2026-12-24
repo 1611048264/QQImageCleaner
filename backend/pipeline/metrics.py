@@ -163,6 +163,9 @@ def analyze_image_file(
     magic_ext = detect_magic_ext(raw_bytes[:32])
     res.real_ext = magic_ext or file_path.suffix.lower() or ".bin"
 
+    work_side = max(512, int(thumb_max_side))
+    arr: np.ndarray | None = None
+    thumb_bytes = b""
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
             res.width, res.height = img.size
@@ -184,24 +187,63 @@ def analyze_image_file(
                 elif mtime > 946684800:  # >= year 2000
                     res.rel_month = time.strftime("%Y-%m", time.localtime(mtime))
 
-            # Normalize orientation on first frame and convert to RGB
+            # Normalize orientation on first frame and convert to RGB.
+            # Use libjpeg DCT downscale draft() on multi-megapixel static JPEGs to avoid decoding 80MB+ buffers!
             img.seek(0)
-            rgb = ImageOps.exif_transpose(img).convert("RGB")
+            if not is_anim_bool and max(res.width, res.height) >= work_side * 2:
+                try:
+                    img.draft("RGB", (work_side * 2, work_side * 2))
+                except Exception:
+                    pass
 
-            # Generate 256px WebP thumbnail (for LMDB & bloat comparison)
-            thumb = rgb.copy()
-            thumb.thumbnail((thumb_max_side, thumb_max_side), Image.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            thumb.save(buf, format="WEBP", quality=thumb_quality, method=4)
-            thumb_bytes = buf.getvalue()
-            res.thumb_bytes = thumb_bytes
+            transposed: Image.Image | None = None
+            rgb: Image.Image | None = None
+            thumb_im: Image.Image | None = None
+            work_im: Image.Image | None = None
+            try:
+                transposed = ImageOps.exif_transpose(img)
+                rgb = transposed.convert("RGB")
+                # Downscale ONCE in-place to work_side (<=512px) instead of duplicating full-res RGB twice!
+                if max(rgb.size) > work_side:
+                    rgb.thumbnail((work_side, work_side), Image.Resampling.LANCZOS)
 
-            # Compute visual metrics on a normalized analysis canvas (max 512px) for scale-invariance & speed
-            work = rgb.copy()
-            work.thumbnail((512, 512), Image.Resampling.BILINEAR)
-            arr = np.asarray(work, dtype=np.uint8)
+                # Derive 256px WebP thumbnail from the already-downscaled canvas (tiny memory footprint)
+                thumb_im = rgb.copy()
+                if max(thumb_im.size) > thumb_max_side:
+                    thumb_im.thumbnail((thumb_max_side, thumb_max_side), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                thumb_im.save(buf, format="WEBP", quality=thumb_quality, method=4)
+                thumb_bytes = buf.getvalue()
+                res.thumb_bytes = thumb_bytes
+
+                # Visual metrics canvas (max 512px)
+                if max(rgb.size) > 512:
+                    work_im = rgb.copy()
+                    work_im.thumbnail((512, 512), Image.Resampling.BILINEAR)
+                    arr = np.asarray(work_im, dtype=np.uint8).copy()
+                else:
+                    arr = np.asarray(rgb, dtype=np.uint8).copy()
+            finally:
+                for obj in (work_im, thumb_im, rgb):
+                    if obj is not None:
+                        try:
+                            obj.close()
+                        except Exception:
+                            pass
+                if transposed is not None and transposed is not img:
+                    try:
+                        transposed.close()
+                    except Exception:
+                        pass
 
     except Exception:
+        res.corrupted = 1
+        return res
+    finally:
+        # Release compressed file bytes immediately before OpenCV metric calculation
+        raw_bytes = b""
+
+    if arr is None:
         res.corrupted = 1
         return res
 

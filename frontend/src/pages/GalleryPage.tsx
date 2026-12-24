@@ -101,6 +101,7 @@ export const GalleryPage: React.FC<Props> = ({
   const [bulkFilterBusy, setBulkFilterBusy] = useState<boolean>(false);
   const [preset, setPreset] = useState<string>(() => initialFilters?.preset || "");
   const [dupMode, setDupMode] = useState<"all" | "only_dup" | "extra_dup" | "primary">("all");
+  const [compressMode, setCompressMode] = useState<"all" | "compressed" | "uncompressed">("all");
   const [clusterId, setClusterId] = useState<number | null>(() => initialFilters?.cluster_id ?? null);
   const [dupGroupId, setDupGroupId] = useState<number | null>(() => initialFilters?.dup_group_id ?? null);
   const [semanticQuery, setSemanticQuery] = useState<string>("");
@@ -243,6 +244,7 @@ export const GalleryPage: React.FC<Props> = ({
     if (dupMode === "only_dup") payload.only_duplicates = true;
     else if (dupMode === "extra_dup") payload.only_extra_duplicates = true;
     else if (dupMode === "primary") payload.primary_only = true;
+    if (compressMode !== "all") payload.compress_mode = compressMode;
     if (clusterId != null) payload.cluster_id = clusterId;
     if (dupGroupId != null) payload.dup_group_id = dupGroupId;
     if (ocrQuery.trim()) payload.ocr_query = ocrQuery.trim();
@@ -250,7 +252,7 @@ export const GalleryPage: React.FC<Props> = ({
   }, [
     userStatus, categories, nsfwRatings, nsfwMediums, includeTags, excludeTags, includeMode,
     minSizeKb, minInfo, maxInfo, minAes, minDup, minWidth, maxWidth, minHeight, maxHeight,
-    minAspect, maxAspect, orientation, mtimeFromDate, mtimeToDate, preset, dupMode, clusterId, dupGroupId, ocrQuery,
+    minAspect, maxAspect, orientation, mtimeFromDate, mtimeToDate, preset, dupMode, compressMode, clusterId, dupGroupId, ocrQuery,
   ]);
 
   const sendSelectedToCompress = () => {
@@ -290,6 +292,8 @@ export const GalleryPage: React.FC<Props> = ({
     if (minWidth !== "" || maxWidth !== "" || minHeight !== "" || maxHeight !== "") parts.push("自定义尺寸");
     if (mtimeFromDate || mtimeToDate) parts.push(`时间:${mtimeFromDate || ".."}~${mtimeToDate || ".."}`);
     if (ocrQuery.trim()) parts.push(`OCR:${ocrQuery.trim()}`);
+    if (compressMode === "compressed") parts.push("仅已压缩");
+    else if (compressMode === "uncompressed") parts.push("仅未压缩");
     if (preset) parts.push(`预设:${preset}`);
     onSendToCompress({
       mode: "filter",
@@ -684,6 +688,7 @@ export const GalleryPage: React.FC<Props> = ({
     setMtimeToDate("");
     setPreset("");
     setDupMode("all");
+    setCompressMode("all");
     setClusterId(null);
     setDupGroupId(null);
     setSemanticQuery("");
@@ -810,6 +815,35 @@ export const GalleryPage: React.FC<Props> = ({
                 }}
                 className={`rounded px-1.5 py-1 text-center text-[11px] ${
                   dupMode === k ? "bg-amber-600 text-white font-medium" : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Compression Status Filter */}
+        <div className="mt-3 border-b border-zinc-800 pb-3">
+          <div className="mb-1.5 font-medium text-zinc-400">压缩瘦身状态</div>
+          <div className="grid grid-cols-3 gap-1">
+            {(
+              [
+                ["all", "全部"],
+                ["compressed", "仅已压缩"],
+                ["uncompressed", "仅未压缩"],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => {
+                  setCompressMode(k);
+                  if (k === "compressed" && sortBy === "id") setSortBy("orig_file_size");
+                  setPage(1);
+                }}
+                className={`rounded px-1.5 py-1 text-center text-[11px] ${
+                  compressMode === k ? "bg-sky-600 font-medium text-white" : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800"
                 }`}
               >
                 {lbl}
@@ -1588,7 +1622,9 @@ export const GalleryPage: React.FC<Props> = ({
               <option value="waste_score">空间浪费分（大而水优先）</option>
               <option value="aesthetic_score">美观度（好看优先）</option>
               <option value="info_score">信息量分</option>
-              <option value="file_size">文件体积</option>
+              <option value="file_size">文件体积（当前）</option>
+              <option value="orig_file_size">压缩前体积（原始大小）</option>
+              <option value="saved_bytes">压缩节省体积（省最多优先）</option>
               <option value="width">宽度 X (像素)</option>
               <option value="height">高度 Y (像素)</option>
               <option value="aspect_ratio">长宽比 (X/Y)</option>
@@ -1705,6 +1741,23 @@ export const GalleryPage: React.FC<Props> = ({
                                   似 {(img.cluster_sim * 100).toFixed(0)}%
                                 </span>
                               )}
+                              {img.compressed === 1 && (() => {
+                                const origB = Number(img.orig_file_size || 0);
+                                const savedB = origB > img.file_size ? origB - img.file_size : 0;
+                                const pct = origB > 0 && savedB > 0 ? Math.round((savedB / origB) * 100) : 0;
+                                return (
+                                  <span
+                                    className="rounded bg-sky-600/90 px-1.5 py-0.5 text-[10px] font-medium text-white"
+                                    title={
+                                      origB > 0
+                                        ? `已压缩瘦身：原 ${formatBytes(origB)} → 现 ${formatBytes(img.file_size)}（省 ${formatBytes(savedB)} / -${pct}%）${img.compress_note ? ` · ${img.compress_note}` : ""}`
+                                        : `已压缩瘦身${img.compress_note ? ` · ${img.compress_note}` : ""}`
+                                    }
+                                  >
+                                    {pct > 0 ? `已瘦身 -${pct}%` : "已瘦身"}
+                                  </span>
+                                );
+                              })()}
                               {img.dup_count > 1 && (
                                 <button
                                   onClick={(e) => {
@@ -1784,11 +1837,22 @@ export const GalleryPage: React.FC<Props> = ({
                                 {img.width}×{img.height}
                               </span>
                             </div>
-                            <div className="flex items-center justify-between text-[9px] text-zinc-500">
-                              <span className="font-mono" title={`修改时间: ${formatMtime(img.mtime)}`}>
+                            <div className="flex items-center justify-between gap-1 text-[9px] text-zinc-500">
+                              <span className="shrink-0 font-mono" title={`修改时间: ${formatMtime(img.mtime)}`}>
                                 {formatMtimeShort(img.mtime)}
                               </span>
-                              <span className="font-mono text-zinc-400">{formatBytes(img.file_size)}</span>
+                              {img.compressed === 1 && (img.orig_file_size || 0) > 0 ? (
+                                <span
+                                  className="truncate font-mono"
+                                  title={`压缩前 ${formatBytes(img.orig_file_size || 0)} → 当前 ${formatBytes(img.file_size)}`}
+                                >
+                                  <span className="text-zinc-500 line-through">{formatBytes(img.orig_file_size || 0)}</span>
+                                  <span className="mx-0.5 text-zinc-600">→</span>
+                                  <span className="text-sky-300">{formatBytes(img.file_size)}</span>
+                                </span>
+                              ) : (
+                                <span className="font-mono text-zinc-400">{formatBytes(img.file_size)}</span>
+                              )}
                             </div>
                             <div className="flex items-center justify-between text-zinc-400">
                               <span>信息 <b className="text-sky-300">{img.info_score.toFixed(0)}</b></span>

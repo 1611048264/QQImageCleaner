@@ -23,6 +23,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.preprocessing import StandardScaler
 
+from backend.memory_guard import trim_process_memory
 from backend.storage.database import Database
 from backend.storage.vector_store import VectorStore
 
@@ -490,8 +491,12 @@ def train_and_apply_nsfw_model(
                 )
             if tag_rows:
                 db.upsert_image_tags(tag_rows)
+            del x_b, probs
             rescored += len(batch)
+        target_pairs.clear()
+        del img_rows
 
+    trim_process_memory(db, trim_working_set=True)
     elapsed = round(time.time() - t0, 2)
     class_counts = {c: len(by_class[c]) for c in RATING_ORDER}
     meta = {

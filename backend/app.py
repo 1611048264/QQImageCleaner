@@ -42,6 +42,7 @@ _IMAGE_MIME_MAP: dict[str, str] = {
 _BROWSER_NATIVE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}
 
 from backend.api.jobs import JobManager
+from backend.memory_guard import get_process_memory_mb, trim_process_memory
 from backend.config import (
     DATA_DIR,
     WEB_DIST_DIR,
@@ -70,6 +71,7 @@ from backend.pipeline.category_trainer import (
 )
 from backend.pipeline.compressor import (
     CompressOptions,
+    backfill_compressed_marks,
     evaluate_and_compress_one,
     preview_compress_sample,
     run_compress_batch_pipeline,
@@ -145,7 +147,8 @@ class AppContext:
     """Holds active project storage handles and background job manager with safe atomic swapping."""
 
     def __init__(self) -> None:
-        self.jobs = JobManager()
+        self.db: Database | None = None
+        self.jobs = JobManager(on_job_finished=lambda: trim_process_memory(self.db, clear_caches_cb=_clear_compare_blobs))
         self._lock = threading.RLock()
         self._req_cond = threading.Condition(self._lock)
         self._active_requests = 0
@@ -154,7 +157,6 @@ class AppContext:
         self.project_name: str = ""
         self.project_dir: Path = get_project_dir(self.pinned_project or None)
         self.library_uid: str = ""
-        self.db: Database | None = None
         self.thumbs: ThumbStore | None = None
         self.vectors: VectorStore | None = None
         self.switch_project(self.pinned_project or load_config().active_project)
@@ -237,6 +239,12 @@ class AppContext:
             self.thumbs = new_thumbs
             self.vectors = new_vectors
             self._close_handle_triplet(old_db, old_thumbs, old_vectors)
+            # Silently backfill pre-compression marks & orig sizes from existing compress_batch manifests
+            try:
+                qdir = load_config().default_quarantine_dir
+                backfill_compressed_marks(new_db, extra_backup_dirs=[qdir] if qdir else None)
+            except Exception:
+                pass
             # In multi-instance --project mode, don't overwrite shared global active_project
             if not self.pinned_project:
                 update_config({"active_project": self.project_name})
@@ -415,6 +423,7 @@ class ImageQueryReq(BaseModel):
     only_extra_duplicates: bool = False
     only_corrupted: bool = False
     is_animated: bool | None = None
+    compress_mode: str | None = None  # all | compressed | uncompressed
     ocr_query: str | None = None
     semantic_query: str | None = None
     semantic_top_k: int = 600
@@ -601,6 +610,7 @@ class BatchCategoryFilterReq(BaseModel):
     only_duplicates: bool = False
     only_extra_duplicates: bool = False
     preset: str | None = None
+    compress_mode: str | None = None
     ocr_query: str | None = None
 
 
@@ -663,6 +673,7 @@ class CompressReq(BaseModel):
     max_long_edge: int = Field(default=0, ge=0, le=16384)
     protect_long_strips: bool = True
     skip_ai_meta: bool = True
+    skip_compressed: bool = True
     allow_lossless_fallback: bool = True
     compress_animated_gif: bool = False
     speed_preset: str = "fast"  # fast | balanced
@@ -674,6 +685,10 @@ class CompressReq(BaseModel):
     sample_limit: int = Field(default=20, ge=4, le=60)
 
 
+class CompressBackfillReq(BaseModel):
+    backup_dir: str = ""
+
+
 class CompressCompareReq(BaseModel):
     image_id: int
     target_format: str = "webp"  # webp | jpeg | keep_format | webp_lossless
@@ -683,6 +698,7 @@ class CompressCompareReq(BaseModel):
     max_long_edge: int = Field(default=0, ge=0, le=16384)
     protect_long_strips: bool = True
     skip_ai_meta: bool = True
+    skip_compressed: bool = True
     allow_lossless_fallback: bool = True
     compress_animated_gif: bool = False
     speed_preset: str = "fast"  # fast | balanced
@@ -690,7 +706,13 @@ class CompressCompareReq(BaseModel):
 
 _COMPARE_BLOB_LOCK = threading.Lock()
 _COMPARE_BLOB_CACHE: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
-_COMPARE_BLOB_MAX = 10
+_COMPARE_BLOB_MAX = 6
+_COMPARE_BLOB_MAX_BYTES = 32 * 1024 * 1024  # 32 MB total byte budget
+
+
+def _clear_compare_blobs() -> None:
+    with _COMPARE_BLOB_LOCK:
+        _COMPARE_BLOB_CACHE.clear()
 
 
 def _put_compare_blob(data: bytes, media_type: str) -> str:
@@ -698,8 +720,12 @@ def _put_compare_blob(data: bytes, media_type: str) -> str:
     with _COMPARE_BLOB_LOCK:
         _COMPARE_BLOB_CACHE[tok] = (data, media_type)
         _COMPARE_BLOB_CACHE.move_to_end(tok)
-        while len(_COMPARE_BLOB_CACHE) > _COMPARE_BLOB_MAX:
-            _COMPARE_BLOB_CACHE.popitem(last=False)
+        total_b = sum(len(v[0]) for v in _COMPARE_BLOB_CACHE.values())
+        while len(_COMPARE_BLOB_CACHE) > _COMPARE_BLOB_MAX or (
+            len(_COMPARE_BLOB_CACHE) > 1 and total_b > _COMPARE_BLOB_MAX_BYTES
+        ):
+            _, evicted = _COMPARE_BLOB_CACHE.popitem(last=False)
+            total_b -= len(evicted[0])
     return tok
 
 
@@ -768,8 +794,16 @@ def system_info() -> dict[str, Any]:
             "thumbs": thumbs.stats(),
             "vectors": vectors.stats(),
         },
+        "memory": get_process_memory_mb(),
         "models_ready": {m["id"]: m["ready"] for m in list_models_status()},
     }
+
+
+@app.post("/api/system/trim-memory")
+def api_trim_memory() -> dict[str, Any]:
+    """Reclaim dead SQLite thread connections, shrink caches, run GC, and trim OS working set."""
+    res = trim_process_memory(ctx.db, clear_caches_cb=_clear_compare_blobs, trim_working_set=True)
+    return {"ok": True, **res}
 
 
 @app.post("/api/system/config")
@@ -861,6 +895,7 @@ def query_images(req: ImageQueryReq) -> dict[str, Any]:
             q_vec = siglip.encode_texts([req.semantic_query.strip()])[0]
         finally:
             siglip.close()
+            trim_process_memory(db, trim_working_set=True)
         candidate_scores = vectors.search_siglip(q_vec, top_k=req.semantic_top_k)
         if sort_by == "id":
             sort_by = "score"
@@ -909,6 +944,7 @@ def query_images(req: ImageQueryReq) -> dict[str, Any]:
         only_extra_duplicates=req.only_extra_duplicates,
         only_corrupted=req.only_corrupted,
         is_animated=req.is_animated,
+        compress_mode=req.compress_mode,
         ocr_query=req.ocr_query,
         preset=req.preset,
         candidate_scores=candidate_scores,
@@ -939,14 +975,35 @@ def get_image_thumb(image_id: int, lib: str = Query(default="")) -> Response:
             if src.exists():
                 try:
                     raw = src.read_bytes()
+                    cfg = load_config()
                     with Image.open(io.BytesIO(raw)) as im:
                         im.seek(0)
-                        rgb = ImageOps.exif_transpose(im).convert("RGB")
-                        cfg = load_config()
-                        rgb.thumbnail((cfg.thumb_max_side, cfg.thumb_max_side), Image.Resampling.LANCZOS)
-                        buf = io.BytesIO()
-                        rgb.save(buf, format="WEBP", quality=cfg.thumb_quality, method=4)
-                        data = buf.getvalue()
+                        if max(im.size) >= cfg.thumb_max_side * 2:
+                            try:
+                                im.draft("RGB", (cfg.thumb_max_side * 2, cfg.thumb_max_side * 2))
+                            except Exception:
+                                pass
+                        transposed = ImageOps.exif_transpose(im)
+                        rgb: Image.Image | None = None
+                        try:
+                            rgb = transposed.convert("RGB")
+                            rgb.thumbnail((cfg.thumb_max_side, cfg.thumb_max_side), Image.Resampling.LANCZOS)
+                            buf = io.BytesIO()
+                            rgb.save(buf, format="WEBP", quality=cfg.thumb_quality, method=4)
+                            data = buf.getvalue()
+                        finally:
+                            if rgb is not None:
+                                try:
+                                    rgb.close()
+                                except Exception:
+                                    pass
+                            if transposed is not im:
+                                try:
+                                    transposed.close()
+                                except Exception:
+                                    pass
+                    raw = b""
+                    if data:
                         thumbs.put(image_id, data)
                 except Exception:
                     data = None
@@ -1001,59 +1058,86 @@ def get_image_preview(
             headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
         )
 
+    raw = b""
     try:
         raw = src.read_bytes()
         with Image.open(io.BytesIO(raw)) as im:
             im.seek(0)
-            rgb = ImageOps.exif_transpose(im).convert("RGB")
-            w, h = rgb.size
-            # For ultra-long vertical/horizontal strips (e.g. 1080x18000 phone chat screenshots),
-            # constrain the short side instead of crushing it into an unreadable 90px sliver!
-            ar = w / max(1, h)
-            if ar < 0.35 or ar > 2.85:
-                short_cap = min(max_side, 1400)
-                long_cap = 12000  # safely inside Chromium 16384px texture & WebP 16383px limits
-                short_side = min(w, h)
-                long_side = max(w, h)
-                scale = min(1.0, short_cap / max(1, short_side), long_cap / max(1, long_side))
-                if scale < 0.999:
-                    rgb = rgb.resize(
-                        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-                        Image.Resampling.LANCZOS,
-                    )
-            elif max(w, h) > max_side:
-                rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-
-            buf = io.BytesIO()
-            media_type = "image/webp"
-            # WebP hard limit is 16383px per side; fall back to JPEG if huge or WebP encode fails
-            if max(rgb.size) <= 16000:
+            w0, h0 = im.size
+            ar0 = w0 / max(1, h0)
+            if 0.35 <= ar0 <= 2.85 and max(w0, h0) >= max_side * 2:
                 try:
-                    rgb.save(buf, format="WEBP", quality=86, method=4)
+                    im.draft("RGB", (max_side * 2, max_side * 2))
                 except Exception:
-                    buf = io.BytesIO()
+                    pass
+            transposed = ImageOps.exif_transpose(im)
+            rgb: Image.Image | None = None
+            try:
+                rgb = transposed.convert("RGB")
+                raw = b""
+                w, h = rgb.size
+                # For ultra-long vertical/horizontal strips (e.g. 1080x18000 phone chat screenshots),
+                # constrain the short side instead of crushing it into an unreadable 90px sliver!
+                ar = w / max(1, h)
+                if ar < 0.35 or ar > 2.85:
+                    short_cap = min(max_side, 1400)
+                    long_cap = 12000  # safely inside Chromium 16384px texture & WebP 16383px limits
+                    short_side = min(w, h)
+                    long_side = max(w, h)
+                    scale = min(1.0, short_cap / max(1, short_side), long_cap / max(1, long_side))
+                    if scale < 0.999:
+                        resized = rgb.resize(
+                            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                            Image.Resampling.LANCZOS,
+                        )
+                        rgb.close()
+                        rgb = resized
+                elif max(w, h) > max_side:
+                    rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+
+                buf = io.BytesIO()
+                media_type = "image/webp"
+                # WebP hard limit is 16383px per side; fall back to JPEG if huge or WebP encode fails
+                if max(rgb.size) <= 16000:
+                    try:
+                        rgb.save(buf, format="WEBP", quality=86, method=4)
+                    except Exception:
+                        buf = io.BytesIO()
+                        rgb.save(buf, format="JPEG", quality=90, optimize=False)
+                        media_type = "image/jpeg"
+                else:
                     rgb.save(buf, format="JPEG", quality=90, optimize=False)
                     media_type = "image/jpeg"
-            else:
-                rgb.save(buf, format="JPEG", quality=90, optimize=False)
-                media_type = "image/jpeg"
 
-            cur_uid = ctx.library_uid
-            headers = (
-                {"Cache-Control": "private, max-age=3600", "ETag": f'"{cur_uid}-p-{image_id}-{max_side}"'}
-                if (lib and lib == cur_uid)
-                else {"Cache-Control": "no-store, no-cache, must-revalidate"}
-            )
-            return Response(
-                content=buf.getvalue(),
-                media_type=media_type,
-                headers=headers,
-            )
+                cur_uid = ctx.library_uid
+                headers = (
+                    {"Cache-Control": "private, max-age=3600", "ETag": f'"{cur_uid}-p-{image_id}-{max_side}"'}
+                    if (lib and lib == cur_uid)
+                    else {"Cache-Control": "no-store, no-cache, must-revalidate"}
+                )
+                return Response(
+                    content=buf.getvalue(),
+                    media_type=media_type,
+                    headers=headers,
+                )
+            finally:
+                if rgb is not None:
+                    try:
+                        rgb.close()
+                    except Exception:
+                        pass
+                if transposed is not im:
+                    try:
+                        transposed.close()
+                    except Exception:
+                        pass
     except Exception:
         t = thumbs.get(image_id)
         if t:
             return Response(content=t, media_type="image/webp", headers={"Cache-Control": "no-store"})
         raise HTTPException(status_code=500, detail="解码预览图失败")
+    finally:
+        raw = b""
 
 
 @app.get("/api/images/{image_id}/original")
@@ -1086,26 +1170,44 @@ def get_image_original(
 
     # Non-browser native formats (TIFF/HEIC) or explicit high-res compat fallback (e.g. >16384px texture or CMYK)
     if compat or ext not in _BROWSER_NATIVE_EXTS:
+        raw = b""
         try:
             raw = src.read_bytes()
             with Image.open(io.BytesIO(raw)) as im:
                 im.seek(0)
-                rgb = ImageOps.exif_transpose(im).convert("RGB")
-                # Keep full high-res up to 12000px per side (safely inside Chromium's 16384px GPU texture cap)
-                max_compat_side = 12000
-                if max(rgb.size) > max_compat_side:
-                    rgb.thumbnail((max_compat_side, max_compat_side), Image.Resampling.LANCZOS)
-                buf = io.BytesIO()
-                rgb.save(buf, format="JPEG", quality=93, subsampling=0)
-                cur_uid = ctx.library_uid
-                headers = (
-                    {"Cache-Control": "private, max-age=3600"}
-                    if (lib and lib == cur_uid)
-                    else {"Cache-Control": "no-store"}
-                )
-                return Response(content=buf.getvalue(), media_type="image/jpeg", headers=headers)
+                transposed = ImageOps.exif_transpose(im)
+                rgb: Image.Image | None = None
+                try:
+                    rgb = transposed.convert("RGB")
+                    raw = b""
+                    # Keep full high-res up to 12000px per side (safely inside Chromium's 16384px GPU texture cap)
+                    max_compat_side = 12000
+                    if max(rgb.size) > max_compat_side:
+                        rgb.thumbnail((max_compat_side, max_compat_side), Image.Resampling.LANCZOS)
+                    buf = io.BytesIO()
+                    rgb.save(buf, format="JPEG", quality=93, subsampling=0)
+                    cur_uid = ctx.library_uid
+                    headers = (
+                        {"Cache-Control": "private, max-age=3600"}
+                        if (lib and lib == cur_uid)
+                        else {"Cache-Control": "no-store"}
+                    )
+                    return Response(content=buf.getvalue(), media_type="image/jpeg", headers=headers)
+                finally:
+                    if rgb is not None:
+                        try:
+                            rgb.close()
+                        except Exception:
+                            pass
+                    if transposed is not im:
+                        try:
+                            transposed.close()
+                        except Exception:
+                            pass
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"高清兼容原图解码失败: {exc}") from exc
+        finally:
+            raw = b""
 
     cur_uid = ctx.library_uid
     headers = (
@@ -1307,6 +1409,7 @@ def api_custom_zeroshot_tag(req: CustomZeroShotTagReq) -> dict[str, Any]:
         q_vec = siglip.encode_texts([req.prompt.strip()])[0]
     finally:
         siglip.close()
+        trim_process_memory(db, trim_working_set=True)
 
     import numpy as np
 
@@ -1469,6 +1572,7 @@ def api_batch_category_by_filter(req: BatchCategoryFilterReq) -> dict[str, Any]:
         only_duplicates=req.only_duplicates,
         only_extra_duplicates=req.only_extra_duplicates,
         preset=req.preset,
+        compress_mode=req.compress_mode,
         ocr_query=req.ocr_query,
     )
     if not ids:
@@ -1884,7 +1988,9 @@ def api_download_model(model_id: str, mirror: str | None = None) -> dict[str, An
 
 @app.get("/api/jobs/current")
 def api_job_current() -> dict[str, Any]:
-    return ctx.jobs.status()
+    st = ctx.jobs.status()
+    st["memory"] = get_process_memory_mb()
+    return st
 
 
 @app.post("/api/jobs/pause")
@@ -2256,6 +2362,7 @@ def _resolve_compress_target_ids(db: Database, req: CompressReq) -> list[int] | 
             only_duplicates=bool(gf.get("only_duplicates", False)),
             only_extra_duplicates=bool(gf.get("only_extra_duplicates", False)),
             preset=gf.get("preset"),
+            compress_mode=gf.get("compress_mode"),
             ocr_query=gf.get("ocr_query"),
         )
     return None
@@ -2266,7 +2373,7 @@ def _build_compress_options(db: Database, req: CompressReq, cfg: Any) -> Compres
     valid_st = [s for s in (req.user_statuses or []) if s in ("unreviewed", "keep", "ignore", "trash")]
     target_ids = _resolve_compress_target_ids(db, req)
     min_bytes = 0 if req.min_size_mb <= 0 else max(10_240, int(round(req.min_size_mb * 1024 * 1024)))
-    auto_cpu = max(4, min(16, (os.cpu_count() or 8) - 2))
+    auto_cpu = max(2, min(8, (os.cpu_count() or 8) - 2))
     spd = "balanced" if req.speed_preset == "balanced" else "fast"
     return CompressOptions(
         min_size_bytes=min_bytes,
@@ -2277,6 +2384,7 @@ def _build_compress_options(db: Database, req: CompressReq, cfg: Any) -> Compres
         max_long_edge=max(0, int(req.max_long_edge)),
         protect_long_strips=bool(req.protect_long_strips),
         skip_ai_meta=bool(req.skip_ai_meta),
+        skip_compressed=bool(req.skip_compressed),
         allow_lossless_fallback=bool(req.allow_lossless_fallback),
         compress_animated_gif=bool(req.compress_animated_gif),
         speed_preset=spd,
@@ -2284,8 +2392,28 @@ def _build_compress_options(db: Database, req: CompressReq, cfg: Any) -> Compres
         categories=[c for c in (req.categories or []) if c] or None,
         image_ids=target_ids,
         min_dim=max(0, int(req.min_dim)),
-        workers=max(4, min(16, max(int(getattr(cfg, "scan_workers", 6) or 6), auto_cpu))),
+        workers=max(2, min(8, min(int(getattr(cfg, "scan_workers", 6) or 6), auto_cpu) if getattr(cfg, "scan_workers", 0) else auto_cpu)),
     )
+
+
+@app.post("/api/compress/backfill-marks")
+def api_compress_backfill_marks(req: CompressBackfillReq) -> dict[str, Any]:
+    """Scan export_history & quarantine compress_batch manifests to backfill compressed marks & orig sizes."""
+    db, _, _ = ctx.ensure_ready()
+    cfg = load_config()
+    dirs: list[str] = []
+    if req.backup_dir and req.backup_dir.strip():
+        dirs.append(req.backup_dir.strip())
+    if cfg.default_quarantine_dir and cfg.default_quarantine_dir.strip():
+        dirs.append(cfg.default_quarantine_dir.strip())
+    res = backfill_compressed_marks(db, extra_backup_dirs=dirs)
+    saved_mb = res["total_saved_bytes"] / (1024.0 * 1024.0)
+    res["ok"] = True
+    res["message"] = (
+        f"扫描 {res['manifests_scanned']} 份压缩清单：新补标 {res['newly_marked']:,} 张（原有 {res['already_marked']:,} 张），"
+        f"当前库共标记已压缩 {res['total_compressed_in_db']:,} 张，累计省下 {saved_mb:.1f} MB"
+    )
+    return res
 
 
 @app.post("/api/compress/preview")
@@ -2323,6 +2451,7 @@ def api_compress_compare(req: CompressCompareReq) -> dict[str, Any]:
         max_long_edge=max(0, int(req.max_long_edge)),
         protect_long_strips=bool(req.protect_long_strips),
         skip_ai_meta=bool(req.skip_ai_meta),
+        skip_compressed=bool(req.skip_compressed),
         allow_lossless_fallback=bool(req.allow_lossless_fallback),
         compress_animated_gif=bool(req.compress_animated_gif),
         speed_preset="balanced" if req.speed_preset == "balanced" else "fast",

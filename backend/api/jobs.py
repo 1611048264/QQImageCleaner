@@ -12,8 +12,9 @@ LANES = ("gpu", "cpu", "download")
 
 
 class _LaneRunner:
-    def __init__(self, lane: str) -> None:
+    def __init__(self, lane: str, on_finished: Callable[[], None] | None = None) -> None:
         self.lane = lane
+        self._on_finished = on_finished
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -95,6 +96,12 @@ class _LaneRunner:
                         self._state["traceback"] = traceback.format_exc()[-1200:]
                         self._state["progress"]["message"] = f"出错: {exc}"
                         self._state["ended_at"] = time.time()
+                finally:
+                    if self._on_finished is not None:
+                        try:
+                            self._on_finished()
+                        except Exception:
+                            pass
 
             self._thread = threading.Thread(target=runner, name=f"job-{self.lane}-{kind}-{job_id}", daemon=True)
             self._thread.start()
@@ -130,8 +137,8 @@ class JobManager:
       - `download`: ONNX model downloads (can run in parallel with both GPU & CPU!)
     """
 
-    def __init__(self) -> None:
-        self._lanes: dict[str, _LaneRunner] = {name: _LaneRunner(name) for name in LANES}
+    def __init__(self, on_job_finished: Callable[[], None] | None = None) -> None:
+        self._lanes: dict[str, _LaneRunner] = {name: _LaneRunner(name, on_finished=on_job_finished) for name in LANES}
 
     def is_running(self, lane: str | None = None) -> bool:
         if lane:

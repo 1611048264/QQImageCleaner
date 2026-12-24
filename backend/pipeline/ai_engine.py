@@ -31,6 +31,7 @@ from sklearn.cluster import AgglomerativeClustering, MiniBatchKMeans
 from tokenizers import Tokenizer
 
 from backend.config import AppConfig, MODELS_DIR, resolve_engine_device
+from backend.memory_guard import trim_process_memory
 from backend.data_dicts.zh_tags import (
     AESTHETIC_NEG_PROMPTS,
     AESTHETIC_POS_PROMPTS,
@@ -147,6 +148,15 @@ def build_ort_session(
         opts.enable_mem_pattern = True
         opts.enable_mem_reuse = True
         opts.intra_op_num_threads = 2 if use_gpu else max(2, min(8, (os.cpu_count() or 4)))
+        if not use_gpu:
+            # Disable unbounded CPU BFCArena on CPU sessions so host RAM returns to OS immediately
+            opts.enable_cpu_mem_arena = False
+        else:
+            # Allow ORT to shrink unused CPU/GPU memory arena blocks between batches
+            try:
+                opts.add_session_config_entry("session.memory.enable_memory_arena_shrinkage", "cpu:0;gpu:0")
+            except Exception:
+                pass
         try:
             if disabled_opts:
                 return ort.InferenceSession(
@@ -249,14 +259,33 @@ def _extract_embedding_output(outputs: list[np.ndarray], out_names: list[str]) -
     return outputs[0].reshape(outputs[0].shape[0], -1).astype(np.float32)
 
 
-def _open_rgb_safe(path: str) -> Image.Image | None:
+def _open_rgb_safe(path: str, max_side: int | None = None) -> Image.Image | None:
+    raw = b""
     try:
         raw = Path(path).read_bytes()
         with Image.open(io.BytesIO(raw)) as img:
             img.seek(0)
-            return ImageOps.exif_transpose(img).convert("RGB")
+            if max_side and max(img.size) >= max_side * 2:
+                try:
+                    img.draft("RGB", (max_side * 2, max_side * 2))
+                except Exception:
+                    pass
+            transposed = ImageOps.exif_transpose(img)
+            try:
+                rgb = transposed.convert("RGB")
+            finally:
+                if transposed is not img:
+                    try:
+                        transposed.close()
+                    except Exception:
+                        pass
+            if max_side and max(rgb.size) > max_side:
+                rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            return rgb
     except Exception:
         return None
+    finally:
+        raw = b""
 
 
 def _iter_prefetched_batches(
@@ -264,19 +293,22 @@ def _iter_prefetched_batches(
     batch_size: int,
     workers: int,
     *,
+    max_side: int | None = None,
     stop_event: threading.Event | None = None,
     pause_event: threading.Event | None = None,
-    prefetch: int = 4,
+    prefetch: int = 2,
 ) -> Iterator[list[tuple[Any, Image.Image | None]]]:
     """
-    Producer-consumer async image decoder:
-    Decodes `prefetch` batches ahead on multi-core CPU while GPU runs continuously at ~95% util!
+    Bounded producer-consumer async image decoder:
+    Decodes `prefetch` batches ahead on multi-core CPU without letting full-res PIL images pile up in RAM.
     """
-    q: queue.Queue[list[tuple[Any, Image.Image | None]] | None] = queue.Queue(maxsize=max(2, prefetch))
+    q: queue.Queue[list[tuple[Any, Image.Image | None]] | None] = queue.Queue(maxsize=max(1, min(3, int(prefetch or 1))))
 
     def producer() -> None:
+        prev_cv = cv2.getNumThreads()
+        cv2.setNumThreads(1)
         try:
-            with ThreadPoolExecutor(max_workers=max(2, min(12, workers))) as pool:
+            with ThreadPoolExecutor(max_workers=max(2, min(8, workers))) as pool:
                 for start in range(0, len(rows), batch_size):
                     if stop_event and stop_event.is_set():
                         break
@@ -285,14 +317,24 @@ def _iter_prefetched_batches(
                             return
                         time.sleep(0.2)
                     chunk = rows[start : start + batch_size]
-                    decoded = list(pool.map(lambda r: (r, _open_rgb_safe(r["path"])), chunk))
+                    decoded = list(pool.map(lambda r: (r, _open_rgb_safe(r["path"], max_side=max_side)), chunk))
+                    placed = False
                     while not (stop_event and stop_event.is_set()):
                         try:
                             q.put(decoded, timeout=0.25)
+                            placed = True
                             break
                         except queue.Full:
                             continue
+                    if not placed:
+                        for _, im in decoded:
+                            if im is not None:
+                                try:
+                                    im.close()
+                                except Exception:
+                                    pass
         finally:
+            cv2.setNumThreads(prev_cv)
             while True:
                 try:
                     q.put(None, timeout=0.25)
@@ -300,7 +342,14 @@ def _iter_prefetched_batches(
                 except queue.Full:
                     if stop_event and stop_event.is_set():
                         try:
-                            q.get_nowait()
+                            stale = q.get_nowait()
+                            if stale:
+                                for _, im in stale:
+                                    if im is not None:
+                                        try:
+                                            im.close()
+                                        except Exception:
+                                            pass
                         except queue.Empty:
                             pass
 
@@ -312,9 +361,28 @@ def _iter_prefetched_batches(
             if item is None:
                 break
             if stop_event and stop_event.is_set():
+                for _, im in item:
+                    if im is not None:
+                        try:
+                            im.close()
+                        except Exception:
+                            pass
                 break
             yield item
     finally:
+        # Drain any queued images so PIL pixel buffers are released immediately on cancel/error
+        while True:
+            try:
+                stale = q.get_nowait()
+                if stale:
+                    for _, im in stale:
+                        if im is not None:
+                            try:
+                                im.close()
+                            except Exception:
+                                pass
+            except queue.Empty:
+                break
         t.join(timeout=2.0)
 
 
@@ -343,16 +411,28 @@ def _decode_fast_rgb_array(path: str, width: int = 0, height: int = 0) -> np.nda
         else:
             flag = cv2.IMREAD_COLOR
         bgr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), flag)
+        raw = b""
         if bgr is not None and bgr.size > 0:
-            if bgr.ndim == 2:
-                return cv2.cvtColor(bgr, cv2.COLOR_GRAY2RGB)
-            if bgr.shape[2] == 4:
-                return cv2.cvtColor(bgr, cv2.COLOR_BGRA2RGB)
-            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            try:
+                if bgr.ndim == 2:
+                    return cv2.cvtColor(bgr, cv2.COLOR_GRAY2RGB)
+                if bgr.shape[2] == 4:
+                    return cv2.cvtColor(bgr, cv2.COLOR_BGRA2RGB)
+                return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            finally:
+                del bgr
     except Exception:
-        pass
-    im = _open_rgb_safe(path)
-    return np.asarray(im, dtype=np.uint8) if im is not None else None
+        raw = b""
+    im = _open_rgb_safe(path, max_side=1280)
+    if im is None:
+        return None
+    try:
+        return np.asarray(im, dtype=np.uint8).copy()
+    finally:
+        try:
+            im.close()
+        except Exception:
+            pass
 
 
 def _prepare_wd14_u8_bgr(rgb: np.ndarray, size: int = 448) -> np.ndarray:
@@ -394,9 +474,9 @@ def _iter_prefetched_tensors(
       - Converts uint8 batches into contiguous target-dtype (FP16/FP32) NCHW/NHWC tensors OFF the GPU thread
       - Keeps 2 batches in-flight simultaneously so giant PNG stragglers never starve the GPU!
     """
-    q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=max(2, prefetch))
+    q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=max(1, min(3, int(prefetch or 2))))
     need_224 = need_siglip or need_dino5
-    max_workers = max(4, min(24, int(workers or 8)))
+    max_workers = max(4, min(12, int(workers or 8)))
 
     def worker_fn(r: Any) -> tuple[Any, np.ndarray | None, tuple[np.ndarray, ...] | None, np.ndarray | None]:
         try:
@@ -447,19 +527,27 @@ def _iter_prefetched_tensors(
         sig_tensor = None
         if need_siglip and g_list:
             g_u8 = np.stack(g_list, axis=0)  # (N, 224, 224, 3)
+            g_list.clear()
             sig_f32 = np.transpose(g_u8, (0, 3, 1, 2)).astype(np.float32) * (1.0 / 127.5) - 1.0
+            del g_u8
             sig_tensor = np.ascontiguousarray(sig_f32.astype(siglip_dtype, copy=False))
+            del sig_f32
 
         dino5_tensor = None
         if need_dino5 and d5_list:
             d5_u8 = np.stack(d5_list, axis=0)  # (5N, 224, 224, 3)
+            d5_list.clear()
             d5_f32 = (np.transpose(d5_u8, (0, 3, 1, 2)).astype(np.float32) - _DINO_MEAN_255) * _DINO_INV_STD_255
+            del d5_u8
             dino5_tensor = np.ascontiguousarray(d5_f32.astype(dino_dtype, copy=False)).reshape(len(valid_rows), 5, 3, 224, 224)
+            del d5_f32
 
         wd_tensor = None
         if need_wd14 and w_list:
             w_u8 = np.stack(w_list, axis=0)  # (N, 448, 448, 3) BGR
+            w_list.clear()
             wd_tensor = np.ascontiguousarray(w_u8.astype(wd14_dtype, copy=False))
+            del w_u8
 
         return {
             "rows": valid_rows,
@@ -471,10 +559,12 @@ def _iter_prefetched_tensors(
         }
 
     def producer() -> None:
+        prev_cv = cv2.getNumThreads()
+        cv2.setNumThreads(1)
         try:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 starts = list(range(0, len(rows), batch_size))
-                # Submit 1 batch ahead so workers overlap across batch boundaries without straggler stalls
+                # Keep at most 1 batch decoding ahead (instead of 2) so RAM stays bounded while GPU stays fed
                 pending_futs: list[list[Any]] = []
                 next_s_idx = 0
 
@@ -489,26 +579,33 @@ def _iter_prefetched_tensors(
                     return True
 
                 submit_next()
-                submit_next()
 
                 while pending_futs:
                     if stop_event and stop_event.is_set():
+                        for fl in pending_futs:
+                            for f in fl:
+                                f.cancel()
                         break
                     while pause_event and pause_event.is_set():
                         if stop_event and stop_event.is_set():
                             return
                         time.sleep(0.2)
                     cur_futs = pending_futs.pop(0)
-                    submit_next()
                     results = [f.result() for f in cur_futs]
+                    cur_futs.clear()
+                    # Wait for queue space before launching next batch so decoded arrays don't pile up in RAM
                     packed = pack_batch(results)
+                    results.clear()
+                    submit_next()
                     while not (stop_event and stop_event.is_set()):
                         try:
                             q.put(packed, timeout=0.25)
                             break
                         except queue.Full:
                             continue
+                    packed = {}
         finally:
+            cv2.setNumThreads(prev_cv)
             while True:
                 try:
                     q.put(None, timeout=0.25)
@@ -531,6 +628,11 @@ def _iter_prefetched_tensors(
                 break
             yield item
     finally:
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
         t.join(timeout=2.0)
 
 
@@ -708,6 +810,7 @@ class SigLIP2Engine:
     def close(self) -> None:
         self.vision_sess = None
         self.text_sess = None
+        self.tokenizer = None
         gc.collect()
 
 
@@ -750,7 +853,8 @@ class DINOv2Engine:
         )
 
     def close(self) -> None:
-        del self.sess
+        if getattr(self, "sess", None) is not None:
+            self.sess = None  # type: ignore[assignment]
         gc.collect()
 
 
@@ -860,7 +964,8 @@ class WD14TaggerEngine:
         return self._decode_probs(probs, general_thresh=general_thresh, char_thresh=char_thresh, max_tags=max_tags)
 
     def close(self) -> None:
-        del self.sess
+        if getattr(self, "sess", None) is not None:
+            self.sess = None  # type: ignore[assignment]
         gc.collect()
 
 
@@ -930,7 +1035,8 @@ class NSFW3DEngine:
         return self._decode_logits(logits)
 
     def close(self) -> None:
-        del self.sess
+        if getattr(self, "sess", None) is not None:
+            self.sess = None  # type: ignore[assignment]
         gc.collect()
 
 
@@ -1009,7 +1115,7 @@ def run_embed_pipeline(
             dino_dtype=(dino.input_dtype if dino is not None else np.float16),
             stop_event=stop_event,
             pause_event=pause_event,
-            prefetch=5,
+            prefetch=2,
         ):
             if stop_event and stop_event.is_set():
                 break
@@ -1054,6 +1160,9 @@ def run_embed_pipeline(
                     )
 
             done += batch["total_in_batch"]
+            batch.clear()
+            if batch_idx > 0 and batch_idx % 24 == 0:
+                trim_process_memory(db, trim_working_set=(batch_idx % 96 == 0))
             if on_progress:
                 spd = done / max(0.05, time.time() - t0)
                 on_progress(
@@ -1072,6 +1181,8 @@ def run_embed_pipeline(
         siglip.close()
         if dino is not None:
             dino.close()
+        del pending
+        trim_process_memory(db, trim_working_set=True)
 
     # Immediately run sub-second zero-shot tagging & aesthetic scoring
     tag_stats = {}
@@ -1252,10 +1363,13 @@ def run_siglip_zero_shot_tagging(
                     )
         if tag_rows:
             db.upsert_image_tags(tag_rows)
+        del ids, cat_scores, tag_scores, pos_s, neg_s, nsfw_s, img_updates, tag_rows
 
         if on_progress:
             on_progress({"stage": "zeroshot", "message": f"已完成零样本多标签与美学打分 ({end}/{total})", "done": end, "total": total})
 
+    meta_map.clear()
+    trim_process_memory(db, trim_working_set=True)
     return {"tagged": tagged_count}
 
 
@@ -1292,6 +1406,7 @@ def run_wd14_pipeline(
     dev_tag = session_device_label(engine.sess)
     bs = max(8, cfg.batch_size_tagger)
     done = 0
+    wd_batch_idx = 0
     t0 = time.time()
 
     rating_defs = [
@@ -1316,7 +1431,7 @@ def run_wd14_pipeline(
             wd14_dtype=engine.input_dtype,
             stop_event=stop_event,
             pause_event=pause_event,
-            prefetch=4,
+            prefetch=2,
         ):
             if stop_event and stop_event.is_set():
                 break
@@ -1379,6 +1494,10 @@ def run_wd14_pipeline(
                     db.upsert_image_tags(tag_rows)
 
             done += batch["total_in_batch"]
+            batch.clear()
+            wd_batch_idx += 1
+            if wd_batch_idx % 24 == 0:
+                trim_process_memory(db, trim_working_set=(wd_batch_idx % 96 == 0))
             if on_progress:
                 spd = done / max(0.05, time.time() - t0)
                 on_progress(
@@ -1394,6 +1513,8 @@ def run_wd14_pipeline(
                 time.sleep(cfg.thermal_throttle_ms / 1000.0)
     finally:
         engine.close()
+        del pending
+        trim_process_memory(db, trim_working_set=True)
 
     return {"processed": done, "elapsed_sec": round(time.time() - t0, 2)}
 
@@ -1443,6 +1564,7 @@ def run_nsfw3d_pipeline(
     bs = max(16, cfg.batch_size_tagger)
     manual_nsfw_ids = db.get_manual_nsfw_ids()
     done = 0
+    n3d_batch_idx = 0
     t0 = time.time()
     try:
         for batch in _iter_prefetched_tensors(
@@ -1453,7 +1575,7 @@ def run_nsfw3d_pipeline(
             siglip_dtype=engine.input_dtype,
             stop_event=stop_event,
             pause_event=pause_event,
-            prefetch=4,
+            prefetch=2,
         ):
             if stop_event and stop_event.is_set():
                 break
@@ -1486,6 +1608,10 @@ def run_nsfw3d_pipeline(
                 if tag_rows:
                     db.upsert_image_tags(tag_rows)
             done += batch["total_in_batch"]
+            batch.clear()
+            n3d_batch_idx += 1
+            if n3d_batch_idx % 24 == 0:
+                trim_process_memory(db, trim_working_set=(n3d_batch_idx % 96 == 0))
             if on_progress:
                 spd = done / max(0.05, time.time() - t0)
                 on_progress(
@@ -1499,6 +1625,8 @@ def run_nsfw3d_pipeline(
                 )
     finally:
         engine.close()
+        del pending
+        trim_process_memory(db, trim_working_set=True)
 
     return {"processed": done, "elapsed_sec": round(time.time() - t0, 2)}
 
@@ -1640,7 +1768,7 @@ def run_fused_ai_pipeline(
                 wd14_dtype=(wd14.input_dtype if wd14 is not None else np.float32),
                 stop_event=stop_event,
                 pause_event=pause_event,
-                prefetch=4,
+                prefetch=2,
             ):
                 if stop_event and stop_event.is_set():
                     break
@@ -1763,6 +1891,10 @@ def run_fused_ai_pipeline(
                             db.upsert_image_tags(tag_rows3d)
 
                 done += batch["total_in_batch"]
+                batch.clear()
+                wd14_results_map.clear()
+                if done > 0 and (done // max(1, bs)) % 24 == 0:
+                    trim_process_memory(db, trim_working_set=((done // max(1, bs)) % 96 == 0))
                 if on_progress:
                     spd = done / max(0.05, time.time() - t0)
                     on_progress(
@@ -1782,6 +1914,8 @@ def run_fused_ai_pipeline(
             for eng in (siglip, dino, wd14, nsfw3d):
                 if eng is not None:
                     eng.close()
+            pending.clear()
+            trim_process_memory(db, trim_working_set=True)
 
     # Post-pass: instant sub-second zero-shot Chinese tags/categories/aesthetics + clustering + optional OCR
     zs_stats = {}
@@ -2025,6 +2159,8 @@ def run_clustering_pipeline(
                 )
             )
     pairs.sort(key=lambda x: x[0])
+    del db_rows
+    id_to_idx.clear()
 
     total = len(pairs)
     if total < 2:
@@ -2058,7 +2194,9 @@ def run_clustering_pipeline(
         tw *= scale_aux
     vis_w = max(0.25, 1.0 - sw - tw)
     if sw > 1e-4 or tw > 1e-4:
-        blocks = [mat * np.float32(np.sqrt(vis_w))]
+        # Scale visual matrix in-place to avoid holding an extra multi-hundred-MB float32 copy
+        mat *= np.float32(np.sqrt(vis_w))
+        blocks = [mat]
         if sw > 1e-4:
             g_raw = build_geometry_features(
                 [p[3] for p in pairs],
@@ -2066,10 +2204,16 @@ def run_clustering_pipeline(
                 [p[5] for p in pairs],
             )
             blocks.append(l2_normalize_geometry(g_raw) * np.float32(np.sqrt(sw)))
+            del g_raw
         if tw > 1e-4:
             t_norm = build_clustering_time_features([p[6] for p in pairs])
             blocks.append(t_norm * np.float32(np.sqrt(tw)))
+            del t_norm
         mat = np.concatenate(blocks, axis=1)
+        blocks.clear()
+        del blocks
+    pairs.clear()
+    del sel_indices
 
     if within_category:
         cat_groups: dict[str, list[int]] = {}
@@ -2148,6 +2292,8 @@ def run_clustering_pipeline(
 
     elapsed = round(time.time() - t0, 2)
     valid_clustered = int(np.sum(final_labels >= 0))
+    del mat, final_labels, ids, cats
+    trim_process_memory(db, trim_working_set=True)
     feat_desc = (
         f"SigLIP {round((1.0 - dino_weight) * 100)}% + DINOv2 {round(dino_weight * 100)}%"
         if used_dino
@@ -2484,6 +2630,26 @@ def _extract_rapidocr_text(raw_out: Any) -> str:
     return ""
 
 
+def _close_rapidocr_engine(ocr_engine: Any) -> None:
+    """Explicitly drop RapidOCR's internal det/cls/rec ONNX Runtime sessions so RAM/VRAM is freed immediately."""
+    if ocr_engine is None:
+        return
+    for attr in ("text_det", "text_rec", "text_cls"):
+        sub = getattr(ocr_engine, attr, None)
+        if sub is None:
+            continue
+        for holder in (sub, getattr(sub, "infer", None), getattr(sub, "session", None)):
+            if holder is not None and hasattr(holder, "session"):
+                try:
+                    setattr(holder, "session", None)
+                except Exception:
+                    pass
+        try:
+            setattr(ocr_engine, attr, None)
+        except Exception:
+            pass
+
+
 def run_ocr_pipeline(
     db: Database,
     cfg: AppConfig,
@@ -2495,8 +2661,6 @@ def run_ocr_pipeline(
     on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Optional RapidOCR runner (supports CUDA/DirectML GPU or CPU toggle) -> updates SQLite FTS5."""
-    ocr_engine, active_dev = _build_rapidocr_engine(cfg, use_gpu=use_gpu)
-
     where = "corrupted = 0 AND (stage_flags & ?) = 0"
     if scope == "screenshots_and_docs":
         where += " AND primary_category IN ('screenshot_chat', 'screenshot_doc', 'ad_promo', 'meme', 'uncategorized')"
@@ -2508,7 +2672,9 @@ def run_ocr_pipeline(
 
     total = len(pending)
     if total == 0:
-        return {"processed": 0, "device": active_dev}
+        return {"processed": 0, "device": "CPU"}
+
+    ocr_engine, active_dev = _build_rapidocr_engine(cfg, use_gpu=use_gpu)
 
     tmap = db.ensure_tags(
         [
@@ -2528,63 +2694,98 @@ def run_ocr_pipeline(
     if on_progress:
         on_progress({"stage": "ocr", "message": f"[{active_dev}] 正在启动截图文字识别 ({total} 张)...", "done": 0, "total": total})
 
-    for decoded in _iter_prefetched_batches(
-        pending, 32, max(2, min(4, cfg.scan_workers)), stop_event=stop_event, pause_event=pause_event, prefetch=2
-    ):
-        if stop_event and stop_event.is_set():
-            break
-        for r, im in decoded:
+    try:
+        # Cap OCR batch=8, prefetch=1, max_side=2560 so 4K/long screenshots don't blow up RAM or det tensors
+        for decoded in _iter_prefetched_batches(
+            pending,
+            8,
+            max(2, min(4, cfg.scan_workers)),
+            max_side=2560,
+            stop_event=stop_event,
+            pause_event=pause_event,
+            prefetch=1,
+        ):
             if stop_event and stop_event.is_set():
+                for _, rem_im in decoded:
+                    if rem_im is not None:
+                        try:
+                            rem_im.close()
+                        except Exception:
+                            pass
                 break
-            while pause_event and pause_event.is_set():
+            for idx_in_b, (r, im) in enumerate(decoded):
                 if stop_event and stop_event.is_set():
+                    for _, rem_im in decoded[idx_in_b:]:
+                        if rem_im is not None:
+                            try:
+                                rem_im.close()
+                            except Exception:
+                                pass
                     break
-                time.sleep(0.25)
+                while pause_event and pause_event.is_set():
+                    if stop_event and stop_event.is_set():
+                        break
+                    time.sleep(0.25)
 
-            iid = int(r["id"])
-            text = ""
-            if im is not None:
-                arr = cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)
-                try:
-                    text = _extract_rapidocr_text(ocr_engine(arr))
-                except Exception:
-                    text = ""
+                iid = int(r["id"])
+                text = ""
+                if im is not None:
+                    arr = None
+                    try:
+                        arr = cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)
+                        text = _extract_rapidocr_text(ocr_engine(arr))
+                    except Exception:
+                        text = ""
+                    finally:
+                        del arr
+                        try:
+                            im.close()
+                        except Exception:
+                            pass
 
-            with db.write() as conn:
-                conn.execute(
-                    "UPDATE images SET ocr_text=?, stage_flags=stage_flags | ? WHERE id=?",
-                    (text[:4000], STAGE_OCR, iid),
-                )
-            fts_ids.append(iid)
-
-            if len(text) >= 60:
-                tag_rows.append((iid, tmap["ocr:text_heavy"], 0.95, "ocr"))
-            if money_re.search(text):
-                tag_rows.append((iid, tmap["ocr:money_order"], 0.95, "ocr"))
-            if code_re.search(text):
-                tag_rows.append((iid, tmap["ocr:code"], 0.92, "ocr"))
-
-            done += 1
-            if done % 25 == 0 or done == total:
-                db.sync_fts_batch(fts_ids)
-                fts_ids.clear()
-                if tag_rows:
-                    db.upsert_image_tags(tag_rows)
-                    tag_rows.clear()
-                if on_progress:
-                    spd = done / max(0.05, time.time() - t0)
-                    on_progress(
-                        {
-                            "stage": "ocr",
-                            "message": f"[{active_dev}] 正在提取截图文字 ({done}/{total})",
-                            "done": done,
-                            "total": total,
-                            "speed": round(spd, 1),
-                        }
+                with db.write() as conn:
+                    conn.execute(
+                        "UPDATE images SET ocr_text=?, stage_flags=stage_flags | ? WHERE id=?",
+                        (text[:4000], STAGE_OCR, iid),
                     )
+                fts_ids.append(iid)
 
-    if fts_ids:
-        db.sync_fts_batch(fts_ids)
-    if tag_rows:
-        db.upsert_image_tags(tag_rows)
+                if len(text) >= 60:
+                    tag_rows.append((iid, tmap["ocr:text_heavy"], 0.95, "ocr"))
+                if money_re.search(text):
+                    tag_rows.append((iid, tmap["ocr:money_order"], 0.95, "ocr"))
+                if code_re.search(text):
+                    tag_rows.append((iid, tmap["ocr:code"], 0.92, "ocr"))
+
+                done += 1
+                if done % 25 == 0 or done == total:
+                    db.sync_fts_batch(fts_ids)
+                    fts_ids.clear()
+                    if tag_rows:
+                        db.upsert_image_tags(tag_rows)
+                        tag_rows.clear()
+                    if done % 50 == 0:
+                        trim_process_memory(db, trim_working_set=(done % 200 == 0))
+                    if on_progress:
+                        spd = done / max(0.05, time.time() - t0)
+                        on_progress(
+                            {
+                                "stage": "ocr",
+                                "message": f"[{active_dev}] 正在提取截图文字 ({done}/{total})",
+                                "done": done,
+                                "total": total,
+                                "speed": round(spd, 1),
+                            }
+                        )
+            decoded.clear()
+    finally:
+        if fts_ids:
+            db.sync_fts_batch(fts_ids)
+        if tag_rows:
+            db.upsert_image_tags(tag_rows)
+        _close_rapidocr_engine(ocr_engine)
+        del ocr_engine
+        del pending
+        trim_process_memory(db, trim_working_set=True)
+
     return {"processed": done, "device": active_dev, "elapsed_sec": round(time.time() - t0, 2)}

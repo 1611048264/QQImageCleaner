@@ -62,6 +62,10 @@ export interface ImageItem {
   cluster_id: number;
   user_status: "unreviewed" | "keep" | "trash" | "ignore" | string;
   ocr_text: string;
+  compressed?: number;
+  orig_file_size?: number;
+  compressed_at?: number;
+  compress_note?: string;
   search_score?: number;
   cluster_sim?: number;
   tags?: TagItem[];
@@ -99,6 +103,10 @@ export interface LaneState {
 export interface JobState extends LaneState {
   any_running?: boolean;
   active_count?: number;
+  memory?: {
+    rss_mb: number;
+    private_mb: number;
+  };
   lanes?: {
     gpu: LaneState;
     cpu: LaneState;

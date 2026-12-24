@@ -14,6 +14,7 @@ Optional Resolution Capping (with Long-Strip Protection), and 100% Reversible Un
 from __future__ import annotations
 
 import ctypes
+import gc
 import io
 import json
 import os
@@ -32,6 +33,7 @@ import numpy as np
 from PIL import Image, ImageOps, PngImagePlugin
 
 from backend.config import AppConfig
+from backend.memory_guard import trim_process_memory
 from backend.pipeline.exporter import _prune_empty_dirs, _unique_dest
 from backend.pipeline.metrics import is_truly_animated_image
 from backend.storage.database import Database
@@ -42,6 +44,9 @@ ProgressCallback = Callable[[dict[str, Any]], None]
 
 _AI_META_KEYS = {"parameters", "prompt", "workflow", "Comment", "Software"}
 _HDR_MODES = {"I", "I;16", "I;16B", "I;16L", "I;16N", "F"}
+# Limit simultaneous gigantic (>16MP / >15MB) images or multi-frame animations in RAM to at most 2
+_HEAVY_IMAGE_SEM = threading.Semaphore(2)
+_MAX_ANIM_RGBA_BYTES = 320 * 1024 * 1024  # 320 MB hard cap per animated GIF decode
 
 
 @dataclass
@@ -54,6 +59,7 @@ class CompressOptions:
     max_long_edge: int = 0  # 0 = keep original resolution
     protect_long_strips: bool = True  # protect tall/wide screenshots when downscaling
     skip_ai_meta: bool = True
+    skip_compressed: bool = True  # Skip images already marked compressed=1 (prevents lossy re-compression)
     allow_lossless_fallback: bool = True
     compress_animated_gif: bool = False  # Optional: convert bloated GIF/APNG/WebP animations to Animated WebP
     speed_preset: str = "fast"  # fast (method=2, ~2.6x faster) | balanced (method=4, max ratio)
@@ -435,145 +441,160 @@ def _compress_animated_to_webp(
     if max(tgt_w, tgt_h) > 16383:
         base_info["reason"] = "exceeds_webp_max_dim"
         return base_info
+    if n_frames * tgt_w * tgt_h * 4 > _MAX_ANIM_RGBA_BYTES:
+        base_info["reason"] = "animated_too_many_frames"
+        return base_info
 
     frames: list[Image.Image] = []
     durations: list[int] = []
-    loop = int(im.info.get("loop", 0) or 0)
-    for fi in range(n_frames):
-        im.seek(fi)
-        dur = int(im.info.get("duration", 100) or 100)
-        if dur <= 0:
-            dur = 100
-        durations.append(dur)
-        fr = im.convert("RGBA")
-        if will_downscale:
-            fr = fr.resize((tgt_w, tgt_h), Image.Resampling.LANCZOS)
-        frames.append(fr)
+    ref_samples: list[np.ndarray] = []
+    ref_caches: list[_RefSSIMCache] = []
+    try:
+        loop = int(im.info.get("loop", 0) or 0)
+        for fi in range(n_frames):
+            im.seek(fi)
+            dur = int(im.info.get("duration", 100) or 100)
+            if dur <= 0:
+                dur = 100
+            durations.append(dur)
+            fr = im.convert("RGBA")
+            if will_downscale:
+                fr_rs = fr.resize((tgt_w, tgt_h), Image.Resampling.LANCZOS)
+                fr.close()
+                fr = fr_rs
+            frames.append(fr)
 
-    if not frames:
-        base_info["reason"] = "animated"
-        return base_info
+        if not frames:
+            base_info["reason"] = "animated"
+            return base_info
 
-    out_w, out_h = frames[0].size
-    base_info["new_width"] = out_w
-    base_info["new_height"] = out_h
-    base_info["downscaled"] = will_downscale
+        out_w, out_h = frames[0].size
+        base_info["new_width"] = out_w
+        base_info["new_height"] = out_h
+        base_info["downscaled"] = will_downscale
 
-    # Sample up to 5 evenly-spaced keyframes to evaluate SSIM/PSNR fast without decoding all 300 frames
-    sample_idxs = sorted({0, n_frames // 4, n_frames // 2, (3 * n_frames) // 4, n_frames - 1})
-    ref_samples = [np.asarray(frames[i], dtype=np.uint8) for i in sample_idxs]
+        sample_idxs = sorted({0, n_frames // 4, n_frames // 2, (3 * n_frames) // 4, n_frames - 1})
+        ref_samples = [np.asarray(frames[i], dtype=np.uint8) for i in sample_idxs]
 
-    max_allowed_bytes = int(orig_bytes * (1.0 - max(0.01, opts.min_saving_ratio)))
-    # Slightly relax SSIM floor for 256-color dithered GIFs (dither noise naturally smooths cleanly in WebP)
-    anim_ssim_gate = max(0.92, opts.min_ssim - 0.03)
-    anim_psnr_gate = max(30.0, opts.min_psnr - 4.0)
+        max_allowed_bytes = int(orig_bytes * (1.0 - max(0.01, opts.min_saving_ratio)))
+        anim_ssim_gate = max(0.92, opts.min_ssim - 0.03)
+        anim_psnr_gate = max(30.0, opts.min_psnr - 4.0)
 
-    best_bytes: bytes | None = None
-    best_metrics: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    best_label = ""
-    reject_reason = "saving_too_small"
-    fallback_cand: tuple[bytes, tuple[float, float, float], str] | None = None
+        best_bytes: bytes | None = None
+        best_metrics: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        best_label = ""
+        reject_reason = "saving_too_small"
+        fallback_cand: tuple[bytes, tuple[float, float, float], str] | None = None
 
-    anim_m = 2 if opts.speed_preset != "balanced" else 4
-    ref_caches = [_RefSSIMCache(r_arr) for r_arr in ref_samples]
+        anim_m = 2 if opts.speed_preset != "balanced" else 4
+        ref_caches = [_RefSSIMCache(r_arr) for r_arr in ref_samples]
 
-    for q in (78, 84, 90):
-        buf = io.BytesIO()
-        frames[0].save(
-            buf,
-            format="WEBP",
-            save_all=True,
-            append_images=frames[1:],
-            duration=durations,
-            loop=loop,
-            quality=q,
-            method=anim_m,
-        )
-        enc = buf.getvalue()
-        label = f"动态WebP Q{q} ({n_frames}帧)"
-        if len(enc) > max_allowed_bytes:
-            reject_reason = "saving_too_small"
-            if return_best_even_if_rejected and fallback_cand is None:
-                with Image.open(io.BytesIO(enc)) as dec:
-                    ss_list, mb_list, ps_list = [], [], []
-                    for r_arr, rc, si in zip(ref_samples, ref_caches, sample_idxs):
-                        dec.seek(min(si, getattr(dec, "n_frames", 1) - 1))
-                        c_arr = np.asarray(dec.convert("RGBA"), dtype=np.uint8)
-                        ms, mbs, ps = _eval_perceptual_quality(r_arr, c_arr, ref_cache=rc)
-                        ss_list.append(ms)
-                        mb_list.append(mbs)
-                        ps_list.append(ps)
-                    fallback_cand = (
-                        enc,
-                        (round(float(np.mean(ss_list)), 5), round(float(min(mb_list)), 5), round(float(np.mean(ps_list)), 2)),
-                        label,
-                    )
-            # Monotonic early-stop: higher quality will only be even larger!
-            break
-
-        with Image.open(io.BytesIO(enc)) as dec:
-            ss_list, mb_list, ps_list = [], [], []
-            for r_arr, rc, si in zip(ref_samples, ref_caches, sample_idxs):
-                dec.seek(min(si, getattr(dec, "n_frames", 1) - 1))
-                c_arr = np.asarray(dec.convert("RGBA"), dtype=np.uint8)
-                ms, mbs, ps = _eval_perceptual_quality(r_arr, c_arr, ref_cache=rc)
-                ss_list.append(ms)
-                mb_list.append(mbs)
-                ps_list.append(ps)
-        mean_s = round(float(np.mean(ss_list)), 5)
-        min_b = round(float(min(mb_list)), 5)
-        mean_p = round(float(np.mean(ps_list)), 2)
-
-        if mean_s >= anim_ssim_gate and mean_p >= anim_psnr_gate:
-            best_bytes = enc
-            best_metrics = (mean_s, min_b, mean_p)
-            best_label = label
-            break
-        reject_reason = "quality_below_gate"
-        best_metrics = (mean_s, min_b, mean_p)
-        if return_best_even_if_rejected:
-            fallback_cand = (enc, (mean_s, min_b, mean_p), label)
-
-    if best_bytes is None:
-        base_info["reason"] = reject_reason
-        base_info["ssim"] = best_metrics[0]
-        base_info["min_block_ssim"] = best_metrics[1]
-        base_info["psnr"] = best_metrics[2]
-        if return_best_even_if_rejected and fallback_cand is not None:
-            fb_b, fb_m, fb_l = fallback_cand
-            base_info.update(
-                {
-                    "new_bytes": len(fb_b),
-                    "saving_ratio": round((orig_bytes - len(fb_b)) / max(1, orig_bytes), 4),
-                    "ssim": fb_m[0],
-                    "min_block_ssim": fb_m[1],
-                    "psnr": fb_m[2],
-                    "used_format": "webp_animated",
-                    "used_ext": ".webp",
-                    "used_quality": f"{fb_l}（未过门禁）",
-                    "encoded_bytes": fb_b,
-                }
+        for q in (78, 84, 90):
+            buf = io.BytesIO()
+            frames[0].save(
+                buf,
+                format="WEBP",
+                save_all=True,
+                append_images=frames[1:],
+                duration=durations,
+                loop=loop,
+                quality=q,
+                method=anim_m,
             )
-        return base_info
+            enc = buf.getvalue()
+            buf.close()
+            label = f"动态WebP Q{q} ({n_frames}帧)"
+            if len(enc) > max_allowed_bytes:
+                reject_reason = "saving_too_small"
+                if return_best_even_if_rejected and fallback_cand is None:
+                    with Image.open(io.BytesIO(enc)) as dec:
+                        ss_list, mb_list, ps_list = [], [], []
+                        for r_arr, rc, si in zip(ref_samples, ref_caches, sample_idxs):
+                            dec.seek(min(si, getattr(dec, "n_frames", 1) - 1))
+                            c_arr = np.asarray(dec.convert("RGBA"), dtype=np.uint8)
+                            ms, mbs, ps = _eval_perceptual_quality(r_arr, c_arr, ref_cache=rc)
+                            ss_list.append(ms)
+                            mb_list.append(mbs)
+                            ps_list.append(ps)
+                        fallback_cand = (
+                            enc,
+                            (round(float(np.mean(ss_list)), 5), round(float(min(mb_list)), 5), round(float(np.mean(ps_list)), 2)),
+                            label,
+                        )
+                break
 
-    new_sz = len(best_bytes)
-    base_info.update(
-        {
-            "status": "ok",
-            "reason": "",
-            "new_bytes": new_sz,
-            "saving_ratio": round((orig_bytes - new_sz) / max(1, orig_bytes), 4),
-            "ssim": best_metrics[0],
-            "min_block_ssim": best_metrics[1],
-            "psnr": best_metrics[2],
-            "used_format": "webp_animated",
-            "used_ext": ".webp",
-            "used_quality": best_label,
-            "encoded_bytes": best_bytes,
-            "orig_stat": orig_stat,
-        }
-    )
-    return base_info
+            with Image.open(io.BytesIO(enc)) as dec:
+                ss_list, mb_list, ps_list = [], [], []
+                for r_arr, rc, si in zip(ref_samples, ref_caches, sample_idxs):
+                    dec.seek(min(si, getattr(dec, "n_frames", 1) - 1))
+                    c_arr = np.asarray(dec.convert("RGBA"), dtype=np.uint8)
+                    ms, mbs, ps = _eval_perceptual_quality(r_arr, c_arr, ref_cache=rc)
+                    ss_list.append(ms)
+                    mb_list.append(mbs)
+                    ps_list.append(ps)
+            mean_s = round(float(np.mean(ss_list)), 5)
+            min_b = round(float(min(mb_list)), 5)
+            mean_p = round(float(np.mean(ps_list)), 2)
+
+            if mean_s >= anim_ssim_gate and mean_p >= anim_psnr_gate:
+                best_bytes = enc
+                best_metrics = (mean_s, min_b, mean_p)
+                best_label = label
+                break
+            reject_reason = "quality_below_gate"
+            best_metrics = (mean_s, min_b, mean_p)
+            if return_best_even_if_rejected:
+                fallback_cand = (enc, (mean_s, min_b, mean_p), label)
+
+        if best_bytes is None:
+            base_info["reason"] = reject_reason
+            base_info["ssim"] = best_metrics[0]
+            base_info["min_block_ssim"] = best_metrics[1]
+            base_info["psnr"] = best_metrics[2]
+            if return_best_even_if_rejected and fallback_cand is not None:
+                fb_b, fb_m, fb_l = fallback_cand
+                base_info.update(
+                    {
+                        "new_bytes": len(fb_b),
+                        "saving_ratio": round((orig_bytes - len(fb_b)) / max(1, orig_bytes), 4),
+                        "ssim": fb_m[0],
+                        "min_block_ssim": fb_m[1],
+                        "psnr": fb_m[2],
+                        "used_format": "webp_animated",
+                        "used_ext": ".webp",
+                        "used_quality": f"{fb_l}（未过门禁）",
+                        "encoded_bytes": fb_b,
+                    }
+                )
+            return base_info
+
+        new_sz = len(best_bytes)
+        base_info.update(
+            {
+                "status": "ok",
+                "reason": "",
+                "new_bytes": new_sz,
+                "saving_ratio": round((orig_bytes - new_sz) / max(1, orig_bytes), 4),
+                "ssim": best_metrics[0],
+                "min_block_ssim": best_metrics[1],
+                "psnr": best_metrics[2],
+                "used_format": "webp_animated",
+                "used_ext": ".webp",
+                "used_quality": best_label,
+                "encoded_bytes": best_bytes,
+                "orig_stat": orig_stat,
+            }
+        )
+        return base_info
+    finally:
+        for fr in frames:
+            try:
+                fr.close()
+            except Exception:
+                pass
+        frames.clear()
+        ref_samples.clear()
+        ref_caches.clear()
 
 
 def evaluate_and_compress_one(
@@ -617,6 +638,16 @@ def evaluate_and_compress_one(
         base_info["reason"] = "missing_file"
         return base_info
 
+    # Throttle gigantic (>16MP or >15MB) images & animated GIFs so at most 2 heavy decodes occupy RAM simultaneously
+    is_heavy = (orig_w * orig_h > 16_000_000) or (int(row.get("file_size") or 0) > 15 * 1024 * 1024) or (
+        int(row.get("is_animated") or 0) == 1
+    )
+    if is_heavy:
+        _HEAVY_IMAGE_SEM.acquire()
+
+    work_im: Image.Image | None = None
+    ref_eval: np.ndarray | None = None
+    ref_cache: _RefSSIMCache | None = None
     try:
         st = src.stat()
         orig_bytes = int(st.st_size)
@@ -630,6 +661,10 @@ def evaluate_and_compress_one(
         if special_flag:
             base_info["reason"] = special_flag
             return base_info
+
+        orig_ext = (str(row.get("real_ext") or src.suffix or ".jpg")).lower()
+        if not orig_ext.startswith("."):
+            orig_ext = "." + orig_ext
 
         with Image.open(io.BytesIO(raw)) as im:
             truly_anim, _anim_frames = is_truly_animated_image(im)
@@ -645,7 +680,6 @@ def evaluate_and_compress_one(
                     )
                 base_info["reason"] = "animated"
                 return base_info
-            # For static multi-picture containers (e.g. camera MPO JPEGs), always read primary full-res frame 0
             if getattr(im, "n_frames", 1) > 1:
                 im.seek(0)
 
@@ -659,7 +693,6 @@ def evaluate_and_compress_one(
 
             has_alpha = _has_real_alpha(im)
             w_raw, h_raw = im.size
-            # Check display orientation if we might resize
             ex_orient = 1
             try:
                 ex_orient = int(im.getexif().get(274, 1))
@@ -671,11 +704,6 @@ def evaluate_and_compress_one(
             tgt_w, tgt_h, will_downscale = _compute_target_size(
                 disp_w, disp_h, opts.max_long_edge, opts.protect_long_strips
             )
-
-            # Determine effective target codec
-            orig_ext = (str(row.get("real_ext") or src.suffix or ".jpg")).lower()
-            if not orig_ext.startswith("."):
-                orig_ext = "." + orig_ext
 
             eff_fmt = opts.target_format
             if eff_fmt == "keep_format":
@@ -691,7 +719,6 @@ def evaluate_and_compress_one(
                 base_info["reason"] = "alpha_channel_jpeg"
                 return base_info
 
-            # WebP has a hard 16383px edge limit
             if eff_fmt in ("webp", "webp_lossless") and max(tgt_w, tgt_h) > 16383:
                 if has_alpha:
                     base_info["reason"] = "exceeds_webp_max_dim"
@@ -701,165 +728,181 @@ def evaluate_and_compress_one(
             transposed = False
             needs_orient_fix = ex_orient in (2, 3, 4, 5, 6, 7, 8)
             if will_downscale or needs_orient_fix:
-                work_im = ImageOps.exif_transpose(im)
+                tmp_tr = ImageOps.exif_transpose(im)
                 transposed = needs_orient_fix or will_downscale
-                work_im = work_im.convert("RGBA" if has_alpha else "RGB")
+                work_im = tmp_tr.convert("RGBA" if has_alpha else "RGB")
+                if tmp_tr is not im:
+                    tmp_tr.close()
                 if will_downscale:
-                    work_im = work_im.resize((tgt_w, tgt_h), Image.Resampling.LANCZOS)
+                    resized = work_im.resize((tgt_w, tgt_h), Image.Resampling.LANCZOS)
+                    work_im.close()
+                    work_im = resized
             else:
                 work_im = im.convert("RGBA" if has_alpha else "RGB")
 
             meta = _extract_metadata(im, transposed=transposed)
-            ref_eval: np.ndarray | None = None
-            ref_cache: _RefSSIMCache | None = None
-            out_w, out_h = work_im.size
-            base_info["new_width"] = out_w
-            base_info["new_height"] = out_h
-            base_info["downscaled"] = will_downscale
 
-            cat = str(row.get("primary_category") or "")
-            # Use 4:4:4 chroma for sharp lines/text/anime/screenshots, 4:2:0 or 4:4:4 for photos
-            jpeg_subsamp = 0 if cat in ("anime_art", "screenshot_chat", "screenshot_doc", "meme", "ad_promo") else 0
+        # Free raw input bytes & original PIL decoder immediately before encoding & SSIM evaluation!
+        del raw
 
-            min_block_gate = max(0.88, opts.min_ssim - 0.025)
-            max_allowed_bytes = int(orig_bytes * (1.0 - max(0.01, opts.min_saving_ratio)))
+        assert work_im is not None
+        out_w, out_h = work_im.size
+        base_info["new_width"] = out_w
+        base_info["new_height"] = out_h
+        base_info["downscaled"] = will_downscale
 
-            best_bytes: bytes | None = None
-            best_metrics: tuple[float, float, float] = (0.0, 0.0, 0.0)
-            best_q_label = ""
-            best_ext = ".webp" if eff_fmt in ("webp", "webp_lossless") else (".png" if eff_fmt == "png" else ".jpg")
-            reject_reason = "saving_too_small"
-            fallback_cand: tuple[bytes, tuple[float, float, float], str, str] | None = None
+        cat = str(row.get("primary_category") or "")
+        jpeg_subsamp = 0 if cat in ("anime_art", "screenshot_chat", "screenshot_doc", "meme", "ad_promo") else 0
 
-            def _ensure_ref() -> tuple[np.ndarray, _RefSSIMCache]:
-                nonlocal ref_eval, ref_cache
-                if ref_eval is None or ref_cache is None:
-                    ref_eval = np.asarray(work_im, dtype=np.uint8)
-                    ref_cache = _RefSSIMCache(ref_eval)
-                return ref_eval, ref_cache
+        min_block_gate = max(0.88, opts.min_ssim - 0.025)
+        max_allowed_bytes = int(orig_bytes * (1.0 - max(0.01, opts.min_saving_ratio)))
 
-            def _try_candidate(enc_fmt: str, q: int, lossless: bool, label: str, ext_out: str) -> str:
-                """Return 'ok' | 'too_big' | 'low_quality' so quality ladders can monotonically early-stop."""
-                nonlocal best_bytes, best_metrics, best_q_label, best_ext, reject_reason, fallback_cand
-                enc = _encode_candidate(
-                    work_im,
-                    enc_fmt,
-                    q,
-                    meta,
-                    lossless=lossless,
-                    subsampling=jpeg_subsamp,
-                    speed_preset=opts.speed_preset,
-                )
-                if len(enc) > max_allowed_bytes:
-                    reject_reason = "saving_too_small"
-                    if return_best_even_if_rejected and fallback_cand is None:
-                        if lossless or enc_fmt == "png":
-                            fallback_cand = (enc, (1.0, 1.0, 99.9), label, ext_out)
-                        else:
-                            r_arr, r_cache = _ensure_ref()
-                            with Image.open(io.BytesIO(enc)) as dec_f:
-                                cand_f = np.asarray(dec_f.convert(work_im.mode), dtype=np.uint8)
-                            fallback_cand = (
-                                enc,
-                                _eval_perceptual_quality(r_arr, cand_f, ref_cache=r_cache),
-                                label,
-                                ext_out,
-                            )
-                    return "too_big"
-                if lossless or enc_fmt == "png":
-                    best_bytes = enc
-                    best_metrics = (1.0, 1.0, 99.9)
-                    best_q_label = label
-                    best_ext = ext_out
-                    return "ok"
-                r_arr, r_cache = _ensure_ref()
-                with Image.open(io.BytesIO(enc)) as dec:
-                    cand_eval = np.asarray(dec.convert(work_im.mode), dtype=np.uint8)
-                # Fast-path PSNR short-circuit in batch mode (in compare mode we always compute exact SSIM to display)
-                psnr_cut = 0.0 if return_best_even_if_rejected else float(opts.min_psnr)
-                ms, mbs, psnr = _eval_perceptual_quality(
-                    r_arr, cand_eval, ref_cache=r_cache, min_psnr_shortcircuit=psnr_cut
-                )
-                if ms >= opts.min_ssim and mbs >= min_block_gate and psnr >= opts.min_psnr:
-                    best_bytes = enc
-                    best_metrics = (ms, mbs, psnr)
-                    best_q_label = label
-                    best_ext = ext_out
-                    return "ok"
-                reject_reason = "quality_below_gate"
-                best_metrics = (ms, mbs, psnr)
-                if return_best_even_if_rejected:
-                    fallback_cand = (enc, (ms, mbs, psnr), label, ext_out)
-                return "low_quality"
+        best_bytes: bytes | None = None
+        best_metrics: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        best_q_label = ""
+        best_ext = ".webp" if eff_fmt in ("webp", "webp_lossless") else (".png" if eff_fmt == "png" else ".jpg")
+        reject_reason = "saving_too_small"
+        fallback_cand: tuple[bytes, tuple[float, float, float], str, str] | None = None
 
-            if eff_fmt == "webp_lossless":
-                _try_candidate("webp", 100, True, "WebP无损", ".webp")
-            elif eff_fmt == "png":
-                _try_candidate("png", 100, True, "PNG无损优化", ".png")
-            elif eff_fmt == "webp":
-                passed = False
-                for q in (86, 91, 95, 98):
-                    st_c = _try_candidate("webp", q, False, f"WebP Q{q}", ".webp")
-                    if st_c == "ok":
-                        passed = True
-                        break
-                    if st_c == "too_big":
-                        # Higher quality is strictly larger -> early stop!
-                        break
-                # Lossless WebP on an unresized lossy JPEG is virtually always 2x-5x LARGER -> skip futile 7s encode!
-                area_ratio = (out_w * out_h) / max(1.0, float(disp_w * disp_h))
-                worth_lossless = (orig_ext not in (".jpg", ".jpeg")) or (will_downscale and area_ratio <= 0.40)
-                if not passed and opts.allow_lossless_fallback and worth_lossless:
-                    _try_candidate("webp", 100, True, "WebP无损兜底", ".webp")
-            elif eff_fmt == "jpeg":
-                for q in (88, 92, 95, 97):
-                    st_c = _try_candidate("jpeg", q, False, f"JPEG Q{q}", ".jpg")
-                    if st_c in ("ok", "too_big"):
-                        break
+        def _ensure_ref() -> tuple[np.ndarray, _RefSSIMCache]:
+            nonlocal ref_eval, ref_cache
+            if ref_eval is None or ref_cache is None:
+                assert work_im is not None
+                ref_eval = np.asarray(work_im, dtype=np.uint8)
+                ref_cache = _RefSSIMCache(ref_eval)
+            return ref_eval, ref_cache
 
-            if best_bytes is None:
-                base_info["reason"] = reject_reason
-                base_info["ssim"] = best_metrics[0]
-                base_info["min_block_ssim"] = best_metrics[1]
-                base_info["psnr"] = best_metrics[2]
-                if return_best_even_if_rejected and fallback_cand is not None:
-                    fb_bytes, fb_metrics, fb_label, fb_ext = fallback_cand
-                    base_info.update(
-                        {
-                            "new_bytes": len(fb_bytes),
-                            "saving_ratio": round((orig_bytes - len(fb_bytes)) / max(1, orig_bytes), 4),
-                            "ssim": fb_metrics[0],
-                            "min_block_ssim": fb_metrics[1],
-                            "psnr": fb_metrics[2],
-                            "used_format": eff_fmt,
-                            "used_ext": fb_ext,
-                            "used_quality": f"{fb_label}（未过门禁）",
-                            "encoded_bytes": fb_bytes,
-                        }
-                    )
-                return base_info
-
-            new_sz = len(best_bytes)
-            base_info.update(
-                {
-                    "status": "ok",
-                    "reason": "",
-                    "new_bytes": new_sz,
-                    "saving_ratio": round((orig_bytes - new_sz) / max(1, orig_bytes), 4),
-                    "ssim": best_metrics[0],
-                    "min_block_ssim": best_metrics[1],
-                    "psnr": best_metrics[2],
-                    "used_format": eff_fmt,
-                    "used_ext": best_ext,
-                    "used_quality": best_q_label,
-                    "encoded_bytes": best_bytes,
-                    "orig_stat": st,
-                }
+        def _try_candidate(enc_fmt: str, q: int, lossless: bool, label: str, ext_out: str) -> str:
+            nonlocal best_bytes, best_metrics, best_q_label, best_ext, reject_reason, fallback_cand
+            assert work_im is not None
+            enc = _encode_candidate(
+                work_im,
+                enc_fmt,
+                q,
+                meta,
+                lossless=lossless,
+                subsampling=jpeg_subsamp,
+                speed_preset=opts.speed_preset,
             )
+            if len(enc) > max_allowed_bytes:
+                reject_reason = "saving_too_small"
+                if return_best_even_if_rejected and fallback_cand is None:
+                    if lossless or enc_fmt == "png":
+                        fallback_cand = (enc, (1.0, 1.0, 99.9), label, ext_out)
+                    else:
+                        r_arr, r_cache = _ensure_ref()
+                        with Image.open(io.BytesIO(enc)) as dec_f:
+                            cand_f = np.asarray(dec_f.convert(work_im.mode), dtype=np.uint8)
+                        fallback_cand = (
+                            enc,
+                            _eval_perceptual_quality(r_arr, cand_f, ref_cache=r_cache),
+                            label,
+                            ext_out,
+                        )
+                        del cand_f
+                return "too_big"
+            if lossless or enc_fmt == "png":
+                best_bytes = enc
+                best_metrics = (1.0, 1.0, 99.9)
+                best_q_label = label
+                best_ext = ext_out
+                return "ok"
+            r_arr, r_cache = _ensure_ref()
+            with Image.open(io.BytesIO(enc)) as dec:
+                cand_eval = np.asarray(dec.convert(work_im.mode), dtype=np.uint8)
+            psnr_cut = 0.0 if return_best_even_if_rejected else float(opts.min_psnr)
+            ms, mbs, psnr = _eval_perceptual_quality(
+                r_arr, cand_eval, ref_cache=r_cache, min_psnr_shortcircuit=psnr_cut
+            )
+            del cand_eval
+            if ms >= opts.min_ssim and mbs >= min_block_gate and psnr >= opts.min_psnr:
+                best_bytes = enc
+                best_metrics = (ms, mbs, psnr)
+                best_q_label = label
+                best_ext = ext_out
+                return "ok"
+            reject_reason = "quality_below_gate"
+            best_metrics = (ms, mbs, psnr)
+            if return_best_even_if_rejected:
+                fallback_cand = (enc, (ms, mbs, psnr), label, ext_out)
+            return "low_quality"
+
+        if eff_fmt == "webp_lossless":
+            _try_candidate("webp", 100, True, "WebP无损", ".webp")
+        elif eff_fmt == "png":
+            _try_candidate("png", 100, True, "PNG无损优化", ".png")
+        elif eff_fmt == "webp":
+            passed = False
+            for q in (86, 91, 95, 98):
+                st_c = _try_candidate("webp", q, False, f"WebP Q{q}", ".webp")
+                if st_c == "ok":
+                    passed = True
+                    break
+                if st_c == "too_big":
+                    break
+            area_ratio = (out_w * out_h) / max(1.0, float(disp_w * disp_h))
+            worth_lossless = (orig_ext not in (".jpg", ".jpeg")) or (will_downscale and area_ratio <= 0.40)
+            if not passed and opts.allow_lossless_fallback and worth_lossless:
+                _try_candidate("webp", 100, True, "WebP无损兜底", ".webp")
+        elif eff_fmt == "jpeg":
+            for q in (88, 92, 95, 97):
+                st_c = _try_candidate("jpeg", q, False, f"JPEG Q{q}", ".jpg")
+                if st_c in ("ok", "too_big"):
+                    break
+
+        if best_bytes is None:
+            base_info["reason"] = reject_reason
+            base_info["ssim"] = best_metrics[0]
+            base_info["min_block_ssim"] = best_metrics[1]
+            base_info["psnr"] = best_metrics[2]
+            if return_best_even_if_rejected and fallback_cand is not None:
+                fb_bytes, fb_metrics, fb_label, fb_ext = fallback_cand
+                base_info.update(
+                    {
+                        "new_bytes": len(fb_bytes),
+                        "saving_ratio": round((orig_bytes - len(fb_bytes)) / max(1, orig_bytes), 4),
+                        "ssim": fb_metrics[0],
+                        "min_block_ssim": fb_metrics[1],
+                        "psnr": fb_metrics[2],
+                        "used_format": eff_fmt,
+                        "used_ext": fb_ext,
+                        "used_quality": f"{fb_label}（未过门禁）",
+                        "encoded_bytes": fb_bytes,
+                    }
+                )
             return base_info
+
+        new_sz = len(best_bytes)
+        base_info.update(
+            {
+                "status": "ok",
+                "reason": "",
+                "new_bytes": new_sz,
+                "saving_ratio": round((orig_bytes - new_sz) / max(1, orig_bytes), 4),
+                "ssim": best_metrics[0],
+                "min_block_ssim": best_metrics[1],
+                "psnr": best_metrics[2],
+                "used_format": eff_fmt,
+                "used_ext": best_ext,
+                "used_quality": best_q_label,
+                "encoded_bytes": best_bytes,
+                "orig_stat": st,
+            }
+        )
+        return base_info
     except Exception as exc:
         base_info["reason"] = f"error:{str(exc)[:80]}"
         return base_info
+    finally:
+        if work_im is not None:
+            try:
+                work_im.close()
+            except Exception:
+                pass
+        ref_eval = None
+        ref_cache = None
+        if is_heavy:
+            _HEAVY_IMAGE_SEM.release()
 
 
 def _query_candidates(db: Database, opts: CompressOptions) -> list[dict[str, Any]]:
@@ -884,6 +927,8 @@ def _query_candidates(db: Database, opts: CompressOptions) -> list[dict[str, Any
             extra_params.append(int(opts.min_dim))
         if opts.skip_ai_meta:
             extra_where.append("has_ai_meta = 0")
+        if opts.skip_compressed:
+            extra_where.append("compressed = 0")
         extra_sql = " AND ".join(extra_where)
         with db.read() as conn:
             for start in range(0, len(unique_ids), 900):
@@ -893,7 +938,8 @@ def _query_candidates(db: Database, opts: CompressOptions) -> list[dict[str, Any
                     f"""
                     SELECT id, path, filename, file_size, width, height, aspect_ratio,
                            real_ext, is_animated, has_ai_meta, primary_category,
-                           blake3_hash, info_score, bloat_ratio, waste_score
+                           blake3_hash, info_score, bloat_ratio, waste_score,
+                           compressed, orig_file_size, compressed_at, compress_note
                     FROM images
                     WHERE id IN ({ph}) AND {extra_sql}
                     """,
@@ -925,13 +971,16 @@ def _query_candidates(db: Database, opts: CompressOptions) -> list[dict[str, Any
 
     if opts.skip_ai_meta:
         where.append("has_ai_meta = 0")
+    if opts.skip_compressed:
+        where.append("compressed = 0")
 
     with db.read() as conn:
         rows = conn.execute(
             f"""
             SELECT id, path, filename, file_size, width, height, aspect_ratio,
                    real_ext, is_animated, has_ai_meta, primary_category,
-                   blake3_hash, info_score, bloat_ratio, waste_score
+                   blake3_hash, info_score, bloat_ratio, waste_score,
+                   compressed, orig_file_size, compressed_at, compress_note
             FROM images
             WHERE {' AND '.join(where)}
             ORDER BY file_size DESC, id ASC
@@ -985,16 +1034,22 @@ def preview_compress_sample(
         tail = candidates[top_n:]
         picked = head + random.sample(tail, min(lim - top_n, len(tail)))
 
-    auto_cpu = max(4, min(12, (os.cpu_count() or 8) - 2))
-    workers = max(1, min(12, max(opts.workers, auto_cpu), len(picked)))
+    auto_cpu = max(2, min(6, (os.cpu_count() or 8) - 2))
+    workers = max(1, min(6, max(opts.workers, auto_cpu), len(picked)))
     results: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(evaluate_and_compress_one, r, opts) for r in picked]
-        for f in as_completed(futs):
-            res = f.result()
-            res.pop("encoded_bytes", None)
-            res.pop("orig_stat", None)
-            results.append(res)
+    prev_cv_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(evaluate_and_compress_one, r, opts) for r in picked]
+            for f in as_completed(futs):
+                res = f.result()
+                res.pop("encoded_bytes", None)
+                res.pop("orig_stat", None)
+                results.append(res)
+    finally:
+        cv2.setNumThreads(prev_cv_threads)
+        gc.collect()
 
     results.sort(key=lambda x: (-int(x["orig_bytes"]), int(x["id"])))
 
@@ -1115,18 +1170,24 @@ def run_compress_batch_pipeline(
                     "items": manifest_items,
                 },
                 ensure_ascii=False,
-                indent=2,
+                separators=(",", ":"),
             ),
             encoding="utf-8",
         )
         os.replace(tmp, manifest_path)
 
-    auto_cpu = max(4, min(16, (os.cpu_count() or 8) - 2))
-    workers = max(1, min(16, max(opts.workers or 0, cfg.scan_workers or 0, auto_cpu)))
-    max_in_flight = max(workers + 2, workers * 2)
+    # Cap compression concurrency to <= 8 workers & tight sliding window (workers + 1)
+    # so peak RAM stays flat and bounded even on 24MP-50MP libraries!
+    auto_cpu = max(2, min(8, (os.cpu_count() or 8) - 2))
+    workers = max(1, min(8, opts.workers or cfg.scan_workers or auto_cpu))
+    max_in_flight = workers + 1
+
+    comp_tmap = db.ensure_tags([("attr:compressed", "已压缩瘦身", "attr")])
+    comp_tid = comp_tmap.get("attr:compressed")
 
     db_updates: list[tuple[Any, ...]] = []
     chunk_fts: list[int] = []
+    chunk_comp_tags: list[tuple[int, int, float, str]] = []
     last_flush_ts = time.time()
     last_prog_ts = 0.0
 
@@ -1140,14 +1201,17 @@ def run_compress_batch_pipeline(
                 UPDATE images
                 SET path=?, filename=?, real_ext=?, file_size=?,
                     width=?, height=?, aspect_ratio=?,
-                    blake3_hash=?, bloat_ratio=?, waste_score=?
+                    blake3_hash=?, bloat_ratio=?, waste_score=?,
+                    compressed=1, orig_file_size=?, compressed_at=?, compress_note=?
                 WHERE id=?
                 """,
                 db_updates,
             )
+        if chunk_comp_tags:
+            db.upsert_image_tags(chunk_comp_tags)
+            chunk_comp_tags.clear()
         if chunk_fts:
             db.sync_fts_batch(chunk_fts)
-            fts_ids.extend(chunk_fts)
             chunk_fts.clear()
         db_updates.clear()
         _flush_manifest()
@@ -1174,186 +1238,212 @@ def run_compress_batch_pipeline(
             }
         )
 
-    # Non-blocking sliding-window scheduler: a single giant 50MP image or GIF NEVER stalls other CPU cores!
+    # Non-blocking sliding-window scheduler with cv2.setNumThreads(1) to prevent OpenCV N*N thread-pool RAM bloat!
     cand_iter = iter(candidates)
     in_flight: dict[Future[dict[str, Any]], dict[str, Any]] = {}
     exhausted = False
+    prev_cv_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        while True:
-            # Handle pause cleanly without blocking already-completed flushes
-            while pause_event and pause_event.is_set():
-                _flush_db_and_manifest()
-                if stop_event and stop_event.is_set():
-                    break
-                time.sleep(0.2)
-
-            stopping = bool(stop_event and stop_event.is_set())
-            if not stopping and not exhausted:
-                while len(in_flight) < max_in_flight:
-                    try:
-                        nxt = next(cand_iter)
-                    except StopIteration:
-                        exhausted = True
-                        break
-                    in_flight[pool.submit(evaluate_and_compress_one, nxt, opts)] = nxt
-
-            if not in_flight:
-                break
-
-            completed, _ = wait(in_flight.keys(), timeout=0.4, return_when=FIRST_COMPLETED)
-            if not completed:
-                if stopping:
-                    for f in list(in_flight.keys()):
-                        f.cancel()
-                    in_flight = {f: r for f, r in in_flight.items() if not f.cancelled()}
-                continue
-
-            for fut in completed:
-                row = in_flight.pop(fut)
-                if fut.cancelled():
-                    continue
-                res = fut.result()
-                done += 1
-
-                if res["status"] != "ok" or not res.get("encoded_bytes"):
-                    skipped += 1
-                    rk = res.get("reason") or "skipped"
-                    skipped_reasons[rk] = skipped_reasons.get(rk, 0) + 1
-                    _emit_progress()
-                    continue
-
-                src = Path(row["path"])
-                if not src.exists():
-                    skipped += 1
-                    skipped_reasons["missing_file"] = skipped_reasons.get("missing_file", 0) + 1
-                    _emit_progress()
-                    continue
-
-                enc_bytes: bytes = res["encoded_bytes"]
-                orig_stat: os.stat_result = res["orig_stat"]
-                used_ext: str = res["used_ext"]
-
-                # Compute backup destination inside compress_batch_*
-                rel = Path(*src.parts[1:]) if len(src.parts) > 1 else Path(src.name)
-                backup_dest = _unique_dest(batch_dir / rel)
-                backup_dest.parent.mkdir(parents=True, exist_ok=True)
-
-                # Compute new path (same folder, same stem + new ext; never clobber an unrelated file or DB path)
-                desired_new = src.with_suffix(used_ext)
-                if desired_new.resolve() == src.resolve():
-                    new_path = src
-                else:
-                    new_path = _unique_dest(desired_new)
-                    with db.read() as conn:
-                        n_try = 1
-                        while conn.execute(
-                            "SELECT 1 FROM images WHERE path=? AND id!=? LIMIT 1",
-                            (str(new_path), int(row["id"])),
-                        ).fetchone():
-                            new_path = _unique_dest(
-                                desired_new.with_name(f"{desired_new.stem}_{n_try}{desired_new.suffix}")
-                            )
-                            n_try += 1
-
-                # Safe transactional swap:
-                # 1. Write compressed file to temp sibling first (ensures disk space & write succeed before touching original!)
-                tmp_out = new_path.with_name(f".{new_path.name}.qqv_tmp_{os.getpid()}_{row['id']}")
-                try:
-                    tmp_out.write_bytes(enc_bytes)
-                    _restore_file_timestamps(tmp_out, orig_stat)
-                    # 2. Move original safely into backup folder
-                    shutil.move(str(src), str(backup_dest))
-                    # 3. Atomically rename compressed temp file into final target path
-                    try:
-                        os.replace(tmp_out, new_path)
-                        _restore_file_timestamps(new_path, orig_stat)
-                    except Exception:
-                        # Rollback original back to src if final rename fails!
-                        if backup_dest.exists() and not src.exists():
-                            shutil.move(str(backup_dest), str(src))
-                        tmp_out.unlink(missing_ok=True)
-                        raise
-                except Exception as exc:
-                    tmp_out.unlink(missing_ok=True)
-                    skipped += 1
-                    skipped_reasons[f"io_error:{str(exc)[:40]}"] = skipped_reasons.get(f"io_error:{str(exc)[:40]}", 0) + 1
-                    _emit_progress()
-                    continue
-
-                new_sz = len(enc_bytes)
-                orig_sz = int(res["orig_bytes"])
-                new_w = int(res["new_width"])
-                new_h = int(res["new_height"])
-                new_ar = round(new_w / max(1, new_h), 4)
-                new_hash = blake3.blake3(enc_bytes).hexdigest()
-                new_bloat, new_waste = _recompute_bloat_and_waste(
-                    new_sz, new_w, new_h, float(row.get("info_score") or 50.0)
-                )
-
-                orig_snap = {
-                    "path": str(src),
-                    "filename": str(row["filename"]),
-                    "real_ext": str(row["real_ext"]),
-                    "file_size": orig_sz,
-                    "width": int(row["width"]),
-                    "height": int(row["height"]),
-                    "aspect_ratio": float(row.get("aspect_ratio") or 1.0),
-                    "blake3_hash": str(row.get("blake3_hash") or ""),
-                    "bloat_ratio": float(row.get("bloat_ratio") or 1.0),
-                    "waste_score": float(row.get("waste_score") or 0.0),
-                }
-                manifest_items.append(
-                    {
-                        "id": int(row["id"]),
-                        "orig_path": str(src),
-                        "new_path": str(new_path),
-                        "backup_path": str(backup_dest),
-                        "orig_db": orig_snap,
-                        "orig_bytes": orig_sz,
-                        "new_bytes": new_sz,
-                        "ssim": res["ssim"],
-                        "min_block_ssim": res["min_block_ssim"],
-                        "psnr": res["psnr"],
-                        "used_quality": res["used_quality"],
-                    }
-                )
-                db_updates.append(
-                    (
-                        str(new_path),
-                        new_path.name,
-                        used_ext,
-                        new_sz,
-                        new_w,
-                        new_h,
-                        new_ar,
-                        new_hash,
-                        new_bloat,
-                        new_waste,
-                        int(row["id"]),
-                    )
-                )
-                if new_path.name != row["filename"]:
-                    chunk_fts.append(int(row["id"]))
-
-                replaced += 1
-                orig_bytes_sum += orig_sz
-                new_bytes_sum += new_sz
-                ssim_sum += float(res["ssim"])
-                psnr_sum += float(res["psnr"])
-
-                if len(db_updates) >= 16 or (time.time() - last_flush_ts) >= 2.5:
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while True:
+                while pause_event and pause_event.is_set():
                     _flush_db_and_manifest()
-                _emit_progress()
+                    if stop_event and stop_event.is_set():
+                        break
+                    time.sleep(0.2)
 
-            if stop_event and stop_event.is_set():
-                for f in list(in_flight.keys()):
-                    f.cancel()
-                in_flight = {f: r for f, r in in_flight.items() if not f.cancelled()}
+                stopping = bool(stop_event and stop_event.is_set())
+                if not stopping and not exhausted:
+                    while len(in_flight) < max_in_flight:
+                        try:
+                            nxt = next(cand_iter)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        in_flight[pool.submit(evaluate_and_compress_one, nxt, opts)] = nxt
+
                 if not in_flight:
                     break
 
-    _flush_db_and_manifest()
+                completed, _ = wait(in_flight.keys(), timeout=0.4, return_when=FIRST_COMPLETED)
+                if not completed:
+                    if stopping:
+                        for f in list(in_flight.keys()):
+                            f.cancel()
+                        in_flight = {f: r for f, r in in_flight.items() if not f.cancelled()}
+                    continue
+
+                for fut in completed:
+                    row = in_flight.pop(fut)
+                    if fut.cancelled():
+                        continue
+                    res = fut.result()
+                    done += 1
+
+                    if res["status"] != "ok" or not res.get("encoded_bytes"):
+                        skipped += 1
+                        rk = res.get("reason") or "skipped"
+                        skipped_reasons[rk] = skipped_reasons.get(rk, 0) + 1
+                        res.clear()
+                        if done % 32 == 0:
+                            trim_process_memory(db, trim_working_set=True)
+                        _emit_progress()
+                        continue
+
+                    src = Path(row["path"])
+                    if not src.exists():
+                        skipped += 1
+                        skipped_reasons["missing_file"] = skipped_reasons.get("missing_file", 0) + 1
+                        res.clear()
+                        _emit_progress()
+                        continue
+
+                    enc_bytes: bytes = res.pop("encoded_bytes")
+                    orig_stat: os.stat_result = res.pop("orig_stat")
+                    used_ext: str = res["used_ext"]
+
+                    rel = Path(*src.parts[1:]) if len(src.parts) > 1 else Path(src.name)
+                    backup_dest = _unique_dest(batch_dir / rel)
+                    backup_dest.parent.mkdir(parents=True, exist_ok=True)
+
+                    desired_new = src.with_suffix(used_ext)
+                    if desired_new.resolve() == src.resolve():
+                        new_path = src
+                    else:
+                        new_path = _unique_dest(desired_new)
+                        with db.read() as conn:
+                            n_try = 1
+                            while conn.execute(
+                                "SELECT 1 FROM images WHERE path=? AND id!=? LIMIT 1",
+                                (str(new_path), int(row["id"])),
+                            ).fetchone():
+                                new_path = _unique_dest(
+                                    desired_new.with_name(f"{desired_new.stem}_{n_try}{desired_new.suffix}")
+                                )
+                                n_try += 1
+
+                    tmp_out = new_path.with_name(f".{new_path.name}.qqv_tmp_{os.getpid()}_{row['id']}")
+                    try:
+                        tmp_out.write_bytes(enc_bytes)
+                        _restore_file_timestamps(tmp_out, orig_stat)
+                        shutil.move(str(src), str(backup_dest))
+                        try:
+                            os.replace(tmp_out, new_path)
+                            _restore_file_timestamps(new_path, orig_stat)
+                        except Exception:
+                            if backup_dest.exists() and not src.exists():
+                                shutil.move(str(backup_dest), str(src))
+                            tmp_out.unlink(missing_ok=True)
+                            raise
+                    except Exception as exc:
+                        tmp_out.unlink(missing_ok=True)
+                        skipped += 1
+                        skipped_reasons[f"io_error:{str(exc)[:40]}"] = skipped_reasons.get(f"io_error:{str(exc)[:40]}", 0) + 1
+                        del enc_bytes
+                        _emit_progress()
+                        continue
+
+                    new_sz = len(enc_bytes)
+                    orig_sz = int(res["orig_bytes"])
+                    new_w = int(res["new_width"])
+                    new_h = int(res["new_height"])
+                    new_ar = round(new_w / max(1, new_h), 4)
+                    new_hash = blake3.blake3(enc_bytes).hexdigest()
+                    del enc_bytes
+                    new_bloat, new_waste = _recompute_bloat_and_waste(
+                        new_sz, new_w, new_h, float(row.get("info_score") or 50.0)
+                    )
+
+                    prev_compressed = int(row.get("compressed") or 0)
+                    prev_orig_sz = int(row.get("orig_file_size") or 0)
+                    prev_comp_at = float(row.get("compressed_at") or 0.0)
+                    prev_comp_note = str(row.get("compress_note") or "")
+                    # Preserve earliest pre-compression file size if an image is ever compressed a second time
+                    keep_orig_sz = prev_orig_sz if (prev_compressed == 1 and prev_orig_sz > 0) else orig_sz
+                    now_ts = time.time()
+                    comp_note = f"{res['used_quality']} · SSIM {float(res['ssim']):.4f}"
+                    if res.get("downscaled"):
+                        comp_note += f" · 缩至{new_w}×{new_h}"
+
+                    orig_snap = {
+                        "path": str(src),
+                        "filename": str(row["filename"]),
+                        "real_ext": str(row["real_ext"]),
+                        "file_size": orig_sz,
+                        "width": int(row["width"]),
+                        "height": int(row["height"]),
+                        "aspect_ratio": float(row.get("aspect_ratio") or 1.0),
+                        "blake3_hash": str(row.get("blake3_hash") or ""),
+                        "bloat_ratio": float(row.get("bloat_ratio") or 1.0),
+                        "waste_score": float(row.get("waste_score") or 0.0),
+                        "compressed": prev_compressed,
+                        "orig_file_size": prev_orig_sz,
+                        "compressed_at": prev_comp_at,
+                        "compress_note": prev_comp_note,
+                    }
+                    manifest_items.append(
+                        {
+                            "id": int(row["id"]),
+                            "orig_path": str(src),
+                            "new_path": str(new_path),
+                            "backup_path": str(backup_dest),
+                            "orig_db": orig_snap,
+                            "orig_bytes": orig_sz,
+                            "new_bytes": new_sz,
+                            "ssim": res["ssim"],
+                            "min_block_ssim": res["min_block_ssim"],
+                            "psnr": res["psnr"],
+                            "used_quality": res["used_quality"],
+                        }
+                    )
+                    db_updates.append(
+                        (
+                            str(new_path),
+                            new_path.name,
+                            used_ext,
+                            new_sz,
+                            new_w,
+                            new_h,
+                            new_ar,
+                            new_hash,
+                            new_bloat,
+                            new_waste,
+                            keep_orig_sz,
+                            now_ts,
+                            comp_note,
+                            int(row["id"]),
+                        )
+                    )
+                    if comp_tid is not None:
+                        chunk_comp_tags.append((int(row["id"]), comp_tid, 1.0, "compress"))
+                    if new_path.name != row["filename"]:
+                        chunk_fts.append(int(row["id"]))
+
+                    replaced += 1
+                    orig_bytes_sum += orig_sz
+                    new_bytes_sum += new_sz
+                    ssim_sum += float(res["ssim"])
+                    psnr_sum += float(res["psnr"])
+
+                    if len(db_updates) >= 16 or (time.time() - last_flush_ts) >= 2.5:
+                        _flush_db_and_manifest()
+                    if done % 32 == 0:
+                        trim_process_memory(db, trim_working_set=True)
+                    _emit_progress()
+
+                if stop_event and stop_event.is_set():
+                    for f in list(in_flight.keys()):
+                        f.cancel()
+                    in_flight = {f: r for f, r in in_flight.items() if not f.cancelled()}
+                    if not in_flight:
+                        break
+    finally:
+        cv2.setNumThreads(prev_cv_threads)
+        _flush_db_and_manifest()
+        trim_process_memory(db, trim_working_set=True)
+
     _emit_progress(force=True)
 
     saved_bytes = max(0, orig_bytes_sum - new_bytes_sum)
@@ -1453,6 +1543,7 @@ def undo_compress_batch(
     remaining_items: list[dict[str, Any]] = []
     db_updates: list[tuple[Any, ...]] = []
     fts_ids: list[int] = []
+    unmark_tag_ids: list[int] = []
 
     for item in items:
         orig_p = Path(item["orig_path"])
@@ -1494,6 +1585,10 @@ def undo_compress_batch(
             restored += 1
             snap = item.get("orig_db")
             if isinstance(snap, dict):
+                rest_comp = int(snap.get("compressed") or 0)
+                rest_orig_sz = int(snap.get("orig_file_size") or 0)
+                rest_comp_at = float(snap.get("compressed_at") or 0.0)
+                rest_comp_note = str(snap.get("compress_note") or "")
                 db_updates.append(
                     (
                         str(snap["path"]),
@@ -1506,9 +1601,15 @@ def undo_compress_batch(
                         str(snap["blake3_hash"]),
                         float(snap["bloat_ratio"]),
                         float(snap["waste_score"]),
+                        rest_comp,
+                        rest_orig_sz,
+                        rest_comp_at,
+                        rest_comp_note,
                         int(item["id"]),
                     )
                 )
+                if rest_comp == 0:
+                    unmark_tag_ids.append(int(item["id"]))
                 fts_ids.append(int(item["id"]))
         except Exception:
             failed += 1
@@ -1521,12 +1622,24 @@ def undo_compress_batch(
                 UPDATE images
                 SET path=?, filename=?, real_ext=?, file_size=?,
                     width=?, height=?, aspect_ratio=?,
-                    blake3_hash=?, bloat_ratio=?, waste_score=?
+                    blake3_hash=?, bloat_ratio=?, waste_score=?,
+                    compressed=?, orig_file_size=?, compressed_at=?, compress_note=?
                 WHERE id=?
                 """,
                 db_updates,
             )
             db_restored = len(db_updates) if cur.rowcount < 0 else cur.rowcount
+            if unmark_tag_ids:
+                tag_row = conn.execute("SELECT id FROM tags WHERE name='attr:compressed'").fetchone()
+                if tag_row is not None:
+                    ctid = int(tag_row["id"])
+                    for i in range(0, len(unmark_tag_ids), 500):
+                        chunk = unmark_tag_ids[i : i + 500]
+                        ph = ",".join("?" * len(chunk))
+                        conn.execute(
+                            f"DELETE FROM image_tags WHERE tag_id=? AND image_id IN ({ph})",
+                            [ctid, *chunk],
+                        )
         if fts_ids:
             db.sync_fts_batch(fts_ids)
 
@@ -1569,4 +1682,186 @@ def undo_compress_batch(
         "removed_from_history": removed_from_history,
         "dir_removed": dir_removed,
         "already_empty": restored == 0 and failed == 0,
+    }
+
+
+def backfill_compressed_marks(
+    db: Database,
+    *,
+    extra_backup_dirs: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Non-destructively recover & backfill `compressed=1`, `orig_file_size`, `compressed_at`,
+    `compress_note`, and `attr:compressed` tag for images compressed in earlier batches
+    by scanning `export_history` manifests + `compress_batch_*/undo_manifest.json` directories.
+    Never modifies any file on disk and preserves the earliest original size across multi-pass runs.
+    """
+    manifest_candidates: dict[str, Path] = {}
+
+    def _add_manifest(p: Path) -> None:
+        if not p.is_file():
+            return
+        try:
+            key = str(p.resolve()).lower()
+        except OSError:
+            key = str(p).lower()
+        manifest_candidates[key] = p
+
+    with db.read() as conn:
+        hist_rows = conn.execute(
+            "SELECT manifest_path, target_dir FROM export_history WHERE mode='compress' ORDER BY created_at ASC, id ASC"
+        ).fetchall()
+    for hr in hist_rows:
+        mp_s = str(hr["manifest_path"] or "").strip()
+        if mp_s:
+            _add_manifest(Path(mp_s))
+        td_s = str(hr["target_dir"] or "").strip()
+        if td_s:
+            _add_manifest(Path(td_s) / "undo_manifest.json")
+
+    for d_s in extra_backup_dirs or []:
+        d_clean = (d_s or "").strip()
+        if not d_clean:
+            continue
+        root = Path(d_clean)
+        if not root.is_dir():
+            continue
+        try:
+            for child in root.iterdir():
+                if child.is_dir() and child.name.startswith("compress_batch_"):
+                    _add_manifest(child / "undo_manifest.json")
+        except OSError:
+            continue
+
+    # Parse manifests oldest -> newest so earliest orig_bytes wins if an image was compressed twice
+    parsed: list[tuple[float, Path, dict[str, Any]]] = []
+    for mp in manifest_candidates.values():
+        try:
+            data = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if data.get("kind") != "compress" or not isinstance(data.get("items"), list):
+            continue
+        ts = float(data.get("created_at") or mp.stat().st_mtime)
+        parsed.append((ts, mp, data))
+    parsed.sort(key=lambda x: x[0])
+
+    # Load current DB image index (id -> info, lower_path -> id) for safe matching
+    with db.read() as conn:
+        db_rows = conn.execute(
+            "SELECT id, path, file_size, compressed, orig_file_size, compressed_at, compress_note FROM images"
+        ).fetchall()
+    by_id: dict[int, dict[str, Any]] = {}
+    by_path_low: dict[str, int] = {}
+    for r in db_rows:
+        d = dict(r)
+        iid = int(d["id"])
+        by_id[iid] = d
+        by_path_low[str(d["path"]).lower()] = iid
+
+    # Accumulate merged compression info per image_id
+    # value: [orig_bytes_earliest, latest_ts, latest_note]
+    merged: dict[int, list[Any]] = {}
+    matched_items = 0
+
+    for ts, _mp, data in parsed:
+        for it in data.get("items", []):
+            if not isinstance(it, dict):
+                continue
+            orig_bytes = int(it.get("orig_bytes") or (it.get("orig_db") or {}).get("file_size") or 0)
+            new_bytes = int(it.get("new_bytes") or 0)
+            if orig_bytes <= 0:
+                continue
+            orig_path_low = str(it.get("orig_path") or "").lower()
+            new_path_low = str(it.get("new_path") or "").lower()
+
+            target_id: int | None = None
+            raw_id = it.get("id")
+            if raw_id is not None and int(raw_id) in by_id:
+                cand = by_id[int(raw_id)]
+                cpath = str(cand["path"]).lower()
+                csize = int(cand["file_size"])
+                # Guard against matching an image that was already restored to its original file
+                is_still_orig = (cpath == orig_path_low and csize == orig_bytes and orig_bytes != new_bytes)
+                if not is_still_orig and (cpath == new_path_low or csize == new_bytes or cpath == orig_path_low):
+                    target_id = int(raw_id)
+            if target_id is None and new_path_low and new_path_low in by_path_low:
+                cand_id = by_path_low[new_path_low]
+                cand = by_id[cand_id]
+                csize = int(cand["file_size"])
+                if not (new_path_low == orig_path_low and csize == orig_bytes and orig_bytes != new_bytes):
+                    target_id = cand_id
+            if target_id is None:
+                continue
+
+            matched_items += 1
+            uq = str(it.get("used_quality") or "已压缩")
+            ssim_v = it.get("ssim")
+            note = f"{uq} · SSIM {float(ssim_v):.4f}" if isinstance(ssim_v, (int, float)) else uq
+
+            prev = merged.get(target_id)
+            if prev is None:
+                merged[target_id] = [orig_bytes, ts, note]
+            else:
+                # Keep earliest orig_bytes (first manifest), advance latest timestamp & note
+                prev[1] = max(float(prev[1]), ts)
+                prev[2] = note
+
+    newly_marked = 0
+    already_marked = 0
+    db_updates: list[tuple[int, float, str, int]] = []
+    tag_ids: list[int] = []
+
+    for iid, (orig_sz, cts, note) in merged.items():
+        cur = by_id[iid]
+        cur_comp = int(cur["compressed"] or 0)
+        cur_orig = int(cur["orig_file_size"] or 0)
+        final_orig = cur_orig if (cur_comp == 1 and cur_orig > 0) else int(orig_sz)
+        final_ts = float(cur["compressed_at"] or 0.0) or float(cts)
+        final_note = str(cur["compress_note"] or "") or str(note)
+
+        if cur_comp == 1 and cur_orig > 0:
+            already_marked += 1
+        else:
+            newly_marked += 1
+            db_updates.append((final_orig, final_ts, final_note, iid))
+        tag_ids.append(iid)
+
+    if db_updates:
+        with db.write() as conn:
+            conn.executemany(
+                """
+                UPDATE images
+                SET compressed=1, orig_file_size=?, compressed_at=?, compress_note=?
+                WHERE id=?
+                """,
+                db_updates,
+            )
+
+    if tag_ids:
+        tmap = db.ensure_tags([("attr:compressed", "已压缩瘦身", "attr")])
+        ctid = tmap.get("attr:compressed")
+        if ctid is not None:
+            db.upsert_image_tags([(iid, ctid, 1.0, "compress") for iid in tag_ids])
+
+    with db.read() as conn:
+        tot_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS cnt,
+                COALESCE(SUM(CASE WHEN orig_file_size > file_size THEN orig_file_size - file_size ELSE 0 END), 0) AS saved
+            FROM images
+            WHERE corrupted = 0 AND compressed = 1
+            """
+        ).fetchone()
+    total_comp = int(tot_row["cnt"]) if tot_row else 0
+    total_saved = int(tot_row["saved"]) if tot_row else 0
+
+    return {
+        "manifests_scanned": len(parsed),
+        "matched_items": matched_items,
+        "newly_marked": newly_marked,
+        "already_marked": already_marked,
+        "total_compressed_in_db": total_comp,
+        "total_saved_bytes": total_saved,
     }

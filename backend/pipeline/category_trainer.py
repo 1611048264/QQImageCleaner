@@ -25,6 +25,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.preprocessing import StandardScaler
 
+from backend.memory_guard import trim_process_memory
 from backend.pipeline.ai_engine import compute_cluster_member_similarities
 from backend.pipeline.geometry import GEOM_DIM, TIME_DIM, build_geometry_features, build_time_features
 from backend.storage.database import Database
@@ -258,13 +259,13 @@ def get_category_calibration_samples(
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 classes: list[str] = list(meta.get("classes") or [])
                 if len(classes) >= 2:
-                    data = np.load(npz_path)
-                    mean_arr = data["mean"].astype(np.float32)
-                    scale_arr = data["scale"].astype(np.float32)
-                    coef_arr = data["coef"].astype(np.float32)
-                    intercept_arr = data["intercept"].astype(np.float32)
-                    saved_has_geom = bool(int(data["use_geometry"])) if "use_geometry" in data.files else None
-                    saved_has_time = bool(int(data["use_mtime"])) if "use_mtime" in data.files else False
+                    with np.load(npz_path) as data:
+                        mean_arr = data["mean"].astype(np.float32)
+                        scale_arr = data["scale"].astype(np.float32)
+                        coef_arr = data["coef"].astype(np.float32)
+                        intercept_arr = data["intercept"].astype(np.float32)
+                        saved_has_geom = bool(int(data["use_geometry"])) if "use_geometry" in data.files else None
+                        saved_has_time = bool(int(data["use_mtime"])) if "use_mtime" in data.files else False
 
                     with db.read() as conn:
                         if cluster_id is not None and cluster_id >= 0:
@@ -689,7 +690,11 @@ def train_and_apply_category_classifier(
                             sub_ids,
                         )
                 db.upsert_image_tags(tag_rows)
+            del x_b, probs
 
+        targets.clear()
+        del all_rows
+    trim_process_memory(db, trim_working_set=True)
     return {
         "ok": True,
         "meta": meta,

@@ -30,6 +30,7 @@ from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.preprocessing import StandardScaler
 
 from backend.config import AppConfig, resolve_engine_device
+from backend.memory_guard import trim_process_memory
 from backend.pipeline.ai_engine import DINOv2Engine, SigLIP2Engine
 from backend.pipeline.geometry import GEOM_DIM, TIME_DIM, build_geometry_features, build_time_features
 from backend.pipeline.models_registry import is_model_ready
@@ -530,6 +531,7 @@ def run_sample_search(
             q_vec = siglip.encode_texts([text_query.strip()])[0]
         finally:
             siglip.close()
+            trim_process_memory(db, trim_working_set=True)
 
         hits_dict = vectors.search_siglip(q_vec, top_k=max(200, min(2000, top_k)))
         if not hits_dict:
@@ -606,22 +608,31 @@ def run_sample_search(
             "elapsed_sec": round(time.time() - t0, 2),
         }
 
-    siglip = SigLIP2Engine(
-        device=resolve_engine_device(cfg, cfg.siglip_vision_use_gpu),
-        text_device=resolve_engine_device(cfg, cfg.siglip_text_use_gpu),
-    )
-    try:
-        q_sig = siglip.encode_images(sample_imgs)
-    finally:
-        siglip.close()
-
     q_dino = None
-    if is_model_ready("dinov2"):
-        dino = DINOv2Engine(device=resolve_engine_device(cfg, cfg.dinov2_use_gpu))
+    try:
+        siglip = SigLIP2Engine(
+            device=resolve_engine_device(cfg, cfg.siglip_vision_use_gpu),
+            text_device=resolve_engine_device(cfg, cfg.siglip_text_use_gpu),
+        )
         try:
-            q_dino = dino.encode_images(sample_imgs)
+            q_sig = siglip.encode_images(sample_imgs)
         finally:
-            dino.close()
+            siglip.close()
+
+        if is_model_ready("dinov2"):
+            dino = DINOv2Engine(device=resolve_engine_device(cfg, cfg.dinov2_use_gpu))
+            try:
+                q_dino = dino.encode_images(sample_imgs)
+            finally:
+                dino.close()
+    finally:
+        for simg in sample_imgs:
+            try:
+                simg.close()
+            except Exception:
+                pass
+        sample_imgs.clear()
+        trim_process_memory(db, trim_working_set=True)
 
     recall_k = min(max(top_k * 4, 4000), vectors.count)
     raw_hits = vectors.search_sample_multimodal(q_sig, q_dino, top_k=recall_k)
@@ -754,13 +765,13 @@ def apply_feature_model_to_library(
         sc_use_geom = bool(tr_meta.get("use_geometry"))
         sc_use_time = bool(tr_meta.get("use_mtime"))
     elif model_path.exists():
-        loaded = np.load(model_path)
-        mean_arr = loaded["mean"]
-        scale_arr = loaded["scale"]
-        coef_arr = loaded["coef"]
-        intercept_arr = loaded["intercept"]
-        sc_use_geom = bool(int(loaded["use_geometry"])) if "use_geometry" in loaded.files else None
-        sc_use_time = bool(int(loaded["use_mtime"])) if "use_mtime" in loaded.files else False
+        with np.load(model_path) as loaded:
+            mean_arr = loaded["mean"].copy()
+            scale_arr = loaded["scale"].copy()
+            coef_arr = loaded["coef"].copy()
+            intercept_arr = loaded["intercept"].copy()
+            sc_use_geom = bool(int(loaded["use_geometry"])) if "use_geometry" in loaded.files else None
+            sc_use_time = bool(int(loaded["use_mtime"])) if "use_mtime" in loaded.files else False
     else:
         raise ValueError("请先标注至少 2 张 👍 正样本和 2 张 👎 负样本并训练专属特征模型，才能执行全库批量应用")
 
@@ -802,10 +813,13 @@ def apply_feature_model_to_library(
     if target_status in ("keep", "trash", "unreviewed", "ignore") and matched_ids:
         updated = db.batch_update_status(matched_ids, target_status)
 
+    scanned_cnt = int(len(id_arr))
+    del id_arr, probs
+    trim_process_memory(db, trim_working_set=True)
     elapsed = round(time.time() - t0, 2)
     return {
         "ok": True,
-        "scanned": int(len(id_arr)),
+        "scanned": scanned_cnt,
         "matched": len(matched_ids),
         "tagged": tagged,
         "updated": updated,

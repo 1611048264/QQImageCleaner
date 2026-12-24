@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import threading
 from pathlib import Path
@@ -110,6 +111,7 @@ class VectorStore:
                 except Exception:
                     pass
         arrs.clear()
+        gc.collect()
 
     def _open_memmaps(self, mode: str) -> None:
         p_sig, p_dino, p_tile, p_ids = self._paths()
@@ -145,7 +147,9 @@ class VectorStore:
             self._dino[:old_count] = old_dino
             self._tiles[:old_count] = old_tiles
             self._ids[:old_count] = old_ids
+            del old_sig, old_dino, old_tiles, old_ids
             self.flush()
+            gc.collect()
 
         self._save_meta()
 
@@ -224,7 +228,7 @@ class VectorStore:
             if self.count == 0 or self._siglip is None or self._ids is None:
                 return {}
             q = _l2_normalize(query_vec.reshape(1, -1))[0]  # (D,) float32
-            chunk_size = 65536
+            chunk_size = 32768
             all_scores = np.empty(self.count, dtype=np.float32)
             for s in range(0, self.count, chunk_size):
                 e = min(s + chunk_size, self.count)
@@ -385,7 +389,7 @@ class VectorStore:
                     )
                 ids = np.array(self._ids[idx_arr], copy=True)
 
-            chunk_size = 65536
+            chunk_size = 32768
             if not use_dino:
                 mat = np.empty((n, self.siglip_dim), dtype=np.float32)
                 for s in range(0, n, chunk_size):

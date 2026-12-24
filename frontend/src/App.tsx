@@ -16,6 +16,7 @@ import {
   Trash2,
   RotateCcw,
   Check,
+  Activity,
 } from "lucide-react";
 import { apiFetch, getActiveLibraryCacheKey, setActiveLibraryCacheKey, setStoredToken } from "./api";
 import { DashboardPage } from "./pages/DashboardPage";
@@ -56,7 +57,24 @@ export const App: React.FC = () => {
   const [newProjName, setNewProjName] = useState<string>("");
   const [projBusy, setProjBusy] = useState<boolean>(false);
   const [projectEpoch, setProjectEpoch] = useState<number>(0);
+  const [pyMemMb, setPyMemMb] = useState<number | null>(null);
+  const [trimmingMem, setTrimmingMem] = useState<boolean>(false);
   const projMenuRef = useRef<HTMLDivElement>(null);
+
+  const handleTrimMemory = async () => {
+    if (trimmingMem) return;
+    setTrimmingMem(true);
+    try {
+      const res = await apiFetch<any>("/api/system/trim-memory", { method: "POST" });
+      if (typeof res?.after_rss_mb === "number") {
+        setPyMemMb(res.after_rss_mb);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setTrimmingMem(false);
+    }
+  };
 
   const loadProjectList = async () => {
     try {
@@ -69,6 +87,9 @@ export const App: React.FC = () => {
       setPinnedProject(!!info?.pinned_project);
       if (Array.isArray(info?.projects) && info.projects.length > 0) {
         setProjects(info.projects);
+      }
+      if (typeof info?.memory?.rss_mb === "number") {
+        setPyMemMb(info.memory.rss_mb);
       }
     } catch {
       // ignore
@@ -180,6 +201,9 @@ export const App: React.FC = () => {
     try {
       const st = await apiFetch<JobState>("/api/jobs/current");
       setJob(st);
+      if (typeof st?.memory?.rss_mb === "number") {
+        setPyMemMb(st.memory.rss_mb);
+      }
       const cpuResUid = st?.lanes?.cpu?.result?.library_uid;
       if (
         st?.lanes?.cpu?.kind === "rebuild_thumbs" &&
@@ -348,6 +372,33 @@ export const App: React.FC = () => {
                 {activeCount > 1 ? `[${activeCount} 轨并行] ` : ""}
                 {job.progress?.message || job.kind}
               </span>
+            </button>
+          )}
+
+          {/* Global Live Python RAM Indicator + 1-Click Release */}
+          {pyMemMb !== null && (
+            <button
+              type="button"
+              onClick={handleTrimMemory}
+              disabled={trimmingMem}
+              title="Python 后端实时内存占用（点击立即清理闲置连接/缓存并释放内存给系统）"
+              className={`hidden items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition sm:flex disabled:opacity-60 ${
+                pyMemMb >= 4096
+                  ? "border-rose-500/50 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                  : pyMemMb >= 2048
+                  ? "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                  : "border-zinc-700/80 bg-zinc-900 text-zinc-300 hover:border-indigo-500/50 hover:text-white"
+              }`}
+            >
+              <Activity className={`h-3 w-3 ${trimmingMem ? "animate-spin text-indigo-400" : "text-emerald-400"}`} />
+              <span>
+                {trimmingMem
+                  ? "释放中…"
+                  : pyMemMb >= 1024
+                  ? `${(pyMemMb / 1024).toFixed(2)} GB`
+                  : `${Math.round(pyMemMb)} MB`}
+              </span>
+              {!trimmingMem && <span className="text-[10px] text-zinc-400">· 释放</span>}
             </button>
           )}
 

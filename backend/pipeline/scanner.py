@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import gc
 import io
 import os
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable
 
+import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
 from backend.config import AppConfig
+from backend.memory_guard import trim_process_memory
 from backend.pipeline.metrics import ImageAnalysisResult, analyze_image_file, hamming_distance64
 from backend.pipeline.ntqq import normalize_ntqq_stem, parse_ntqq_path_info
 from backend.storage.database import STAGE_SCANNED, Database
@@ -134,6 +137,7 @@ def run_scan_pipeline(
             for row in conn.execute("SELECT path, file_size FROM images").fetchall()
         }
 
+    discovered_count = len(candidates)
     to_process: list[Path] = []
     skipped_existing = 0
     for p in candidates:
@@ -142,6 +146,9 @@ def run_scan_pipeline(
             skipped_existing += 1
             continue
         to_process.append(p)
+    # Free full-library path dict & candidate list immediately before starting image decoding
+    existing_paths.clear()
+    candidates.clear()
 
     # Register scan roots
     now = time.time()
@@ -153,7 +160,7 @@ def run_scan_pipeline(
                 VALUES (?, 'ntqq_or_folder', ?, ?)
                 ON CONFLICT(path) DO UPDATE SET total_files=excluded.total_files, last_scan_at=excluded.last_scan_at
                 """,
-                (rd, len(candidates), now),
+                (rd, discovered_count, now),
             )
 
     total = len(to_process)
@@ -221,57 +228,83 @@ def run_scan_pipeline(
         if fts_ids:
             db.sync_fts_batch(fts_ids)
 
-    workers = max(1, min(cfg.scan_workers, 24))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        chunk_submit = 1000
-        for start in range(0, total, chunk_submit):
-            if stop_event and stop_event.is_set():
-                break
-            while pause_event and pause_event.is_set():
+    # Cap scan threads at 12 and disable nested OpenCV worker pools (prevents 12x16=192 OpenCV arenas!)
+    workers = max(1, min(cfg.scan_workers, 12))
+    max_in_flight = max(16, workers * 3)
+    prev_cv_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            idx_submit = 0
+            in_flight: set[Future[ImageAnalysisResult]] = set()
+            while idx_submit < total or in_flight:
                 if stop_event and stop_event.is_set():
+                    for f in in_flight:
+                        f.cancel()
                     break
-                time.sleep(0.25)
+                while pause_event and pause_event.is_set():
+                    if stop_event and stop_event.is_set():
+                        break
+                    time.sleep(0.25)
+                if stop_event and stop_event.is_set():
+                    for f in in_flight:
+                        f.cancel()
+                    break
 
-            sub = to_process[start : start + chunk_submit]
-            futs = [
-                pool.submit(
-                    analyze_image_file,
-                    p,
-                    tiny_dim=cfg.tiny_dim_threshold,
-                    tiny_size=cfg.tiny_size_threshold,
-                    thumb_max_side=cfg.thumb_max_side,
-                    thumb_quality=cfg.thumb_quality,
-                )
-                for p in sub
-            ]
-            for fut in as_completed(futs):
-                if stop_event and stop_event.is_set():
-                    break
-                try:
-                    batch_results.append(fut.result())
-                except Exception:
-                    corrupted += 1
-                processed += 1
-                if len(batch_results) >= flush_size:
-                    flush_batch(batch_results)
-                    batch_results.clear()
-                    if on_progress:
-                        elapsed = max(0.01, time.time() - t0)
-                        on_progress(
-                            {
-                                "stage": "scan",
-                                "message": f"正在扫描分析图片 ({processed}/{total})",
-                                "done": processed,
-                                "total": total,
-                                "speed": round(processed / elapsed, 1),
-                                "skipped_thumbs": skipped_thumbs,
-                                "skipped_existing": skipped_existing,
-                            }
+                while idx_submit < total and len(in_flight) < max_in_flight:
+                    if stop_event and stop_event.is_set():
+                        break
+                    p = to_process[idx_submit]
+                    idx_submit += 1
+                    in_flight.add(
+                        pool.submit(
+                            analyze_image_file,
+                            p,
+                            tiny_dim=cfg.tiny_dim_threshold,
+                            tiny_size=cfg.tiny_size_threshold,
+                            thumb_max_side=cfg.thumb_max_side,
+                            thumb_quality=cfg.thumb_quality,
                         )
+                    )
+
+                if not in_flight:
+                    break
+                done_set, _ = wait(in_flight, timeout=0.5, return_when=FIRST_COMPLETED)
+                for fut in done_set:
+                    in_flight.discard(fut)
+                    if stop_event and stop_event.is_set():
+                        continue
+                    try:
+                        batch_results.append(fut.result())
+                    except Exception:
+                        corrupted += 1
+                    processed += 1
+                    if len(batch_results) >= flush_size:
+                        flush_batch(batch_results)
+                        batch_results.clear()
+                        if processed % 2000 == 0:
+                            trim_process_memory(db, trim_working_set=False)
+                        if on_progress:
+                            elapsed = max(0.01, time.time() - t0)
+                            on_progress(
+                                {
+                                    "stage": "scan",
+                                    "message": f"正在扫描分析图片 ({processed}/{total})",
+                                    "done": processed,
+                                    "total": total,
+                                    "speed": round(processed / elapsed, 1),
+                                    "skipped_thumbs": skipped_thumbs,
+                                    "skipped_existing": skipped_existing,
+                                }
+                            )
+    finally:
+        cv2.setNumThreads(prev_cv_threads)
+        to_process.clear()
 
     if batch_results:
         flush_batch(batch_results)
         batch_results.clear()
+    trim_process_memory(db, trim_working_set=True)
 
     dedup_stats = {"groups": 0, "duplicate_files": 0}
     if not (stop_event and stop_event.is_set()):
@@ -283,7 +316,7 @@ def run_scan_pipeline(
 
     elapsed = round(time.time() - t0, 2)
     return {
-        "discovered": len(candidates),
+        "discovered": discovered_count,
         "skipped_thumbs": skipped_thumbs,
         "skipped_existing": skipped_existing,
         "newly_inserted": inserted,
@@ -303,11 +336,13 @@ def _load_tiny_rgb16(thumbs: ThumbStore, image_id: int, cache: OrderedDict[int, 
     if raw:
         try:
             with Image.open(io.BytesIO(raw)) as im:
-                arr = np.asarray(im.convert("RGB").resize((16, 16), Image.Resampling.BILINEAR), dtype=np.int16)
+                with im.convert("RGB") as rgb_im:
+                    with rgb_im.resize((16, 16), Image.Resampling.BILINEAR) as small_im:
+                        arr = np.asarray(small_im, dtype=np.int16).copy()
         except Exception:
             arr = None
     cache[image_id] = arr
-    if len(cache) > 50000:
+    if len(cache) > 16384:
         cache.popitem(last=False)
     return arr
 
@@ -481,6 +516,8 @@ def run_dedup_grouping(
                     bucket = bands[b].setdefault(key, [])
                     if len(bucket) < 128:
                         bucket.append(rep)
+        rgb_cache.clear()
+        bands.clear()
     else:
         final_groups = exact_groups
 
@@ -538,6 +575,13 @@ def run_dedup_grouping(
     if high_freq_ids:
         db.upsert_image_tags([(iid, hf_tid, 0.95, "rule") for iid in high_freq_ids])
 
+    updates.clear()
+    high_freq_ids.clear()
+    final_groups.clear()
+    exact_groups.clear()
+    by_blake.clear()
+    del rows
+    trim_process_memory(db, trim_working_set=True)
     return {"groups": dup_group_counter, "duplicate_files": extra_dups}
 
 
@@ -639,17 +683,40 @@ def run_prune_missing_pipeline(
 
 
 def _build_single_thumb(path_str: str, max_side: int, quality: int) -> bytes | None:
+    raw = b""
     try:
         raw = Path(path_str).read_bytes()
         with Image.open(io.BytesIO(raw)) as im:
             im.seek(0)
-            rgb = ImageOps.exif_transpose(im).convert("RGB")
-            rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            rgb.save(buf, format="WEBP", quality=quality, method=4)
-            return buf.getvalue()
+            if max(im.size) >= max_side * 2:
+                try:
+                    im.draft("RGB", (max_side * 2, max_side * 2))
+                except Exception:
+                    pass
+            transposed: Image.Image | None = None
+            rgb: Image.Image | None = None
+            try:
+                transposed = ImageOps.exif_transpose(im)
+                rgb = transposed.convert("RGB")
+                rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                rgb.save(buf, format="WEBP", quality=quality, method=4)
+                return buf.getvalue()
+            finally:
+                if rgb is not None:
+                    try:
+                        rgb.close()
+                    except Exception:
+                        pass
+                if transposed is not None and transposed is not im:
+                    try:
+                        transposed.close()
+                    except Exception:
+                        pass
     except Exception:
         return None
+    finally:
+        raw = b""
 
 
 def run_rebuild_thumbs_pipeline(
@@ -671,37 +738,46 @@ def run_rebuild_thumbs_pipeline(
     rebuilt = 0
     failed = 0
     done = 0
-    workers = max(2, min(16, int(cfg.scan_workers or 8)))
+    workers = max(2, min(12, int(cfg.scan_workers or 8)))
     max_side = int(cfg.thumb_max_side or 256)
     quality = int(cfg.thumb_quality or 78)
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for s in range(0, total, 200):
-            if stop_event and stop_event.is_set():
-                break
-            chunk = rows[s : s + 200]
-            results = list(pool.map(lambda r: (int(r["id"]), _build_single_thumb(r["path"], max_side, quality)), chunk))
-            pairs: list[tuple[int, bytes]] = []
-            for iid, data in results:
-                if data:
-                    pairs.append((iid, data))
-                    rebuilt += 1
-                else:
-                    failed += 1
-            if pairs:
-                thumbs.put_many(pairs)
-            done += len(chunk)
-            if on_progress:
-                spd = done / max(0.05, time.time() - t0)
-                on_progress(
-                    {
-                        "stage": "rebuild_thumbs",
-                        "message": f"正在从原图重建缩略图缓存 ({done:,}/{total:,})",
-                        "done": done,
-                        "total": total,
-                        "speed": round(spd, 1),
-                    }
-                )
+    prev_cv_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for s in range(0, total, 128):
+                if stop_event and stop_event.is_set():
+                    break
+                chunk = rows[s : s + 128]
+                results = list(pool.map(lambda r: (int(r["id"]), _build_single_thumb(r["path"], max_side, quality)), chunk))
+                pairs: list[tuple[int, bytes]] = []
+                for iid, data in results:
+                    if data:
+                        pairs.append((iid, data))
+                        rebuilt += 1
+                    else:
+                        failed += 1
+                if pairs:
+                    thumbs.put_many(pairs)
+                done += len(chunk)
+                if done % 1024 == 0:
+                    trim_process_memory(db, trim_working_set=False)
+                if on_progress:
+                    spd = done / max(0.05, time.time() - t0)
+                    on_progress(
+                        {
+                            "stage": "rebuild_thumbs",
+                            "message": f"正在从原图重建缩略图缓存 ({done:,}/{total:,})",
+                            "done": done,
+                            "total": total,
+                            "speed": round(spd, 1),
+                        }
+                    )
+    finally:
+        cv2.setNumThreads(prev_cv_threads)
+        del rows
+        trim_process_memory(db, trim_working_set=True)
 
     elapsed = round(time.time() - t0, 2)
     return {
