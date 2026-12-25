@@ -6,8 +6,6 @@ import {
   Crosshair,
   Cpu,
   Archive,
-  Eye,
-  EyeOff,
   Lock,
   ShieldCheck,
   Database,
@@ -51,8 +49,6 @@ export const App: React.FC = () => {
   }));
   const tabWindowScrollRef = useRef<Record<string, number>>({});
   const [galleryBackToClusters, setGalleryBackToClusters] = useState<string | null>(null);
-  const [privacyMode, setPrivacyMode] = useState<boolean>(true);
-  const [nsfwPinRequired, setNsfwPinRequired] = useState<boolean>(false);
   const [authRequired, setAuthRequired] = useState<boolean>(false);
   const [authed, setAuthed] = useState<boolean>(true);
   const [bootReady, setBootReady] = useState<boolean>(false);
@@ -202,8 +198,6 @@ export const App: React.FC = () => {
       if (st?.active_project) setActiveProject(st.active_project);
       setAuthRequired(!!st.auth_required);
       setAuthed(!!st.authenticated);
-      setNsfwPinRequired(!!st.nsfw_pin_required);
-      setPrivacyMode(st.default_privacy_mode !== false);
     } catch {
       // ignore
     } finally {
@@ -280,34 +274,6 @@ export const App: React.FC = () => {
     const savedY = tabWindowScrollRef.current[tab] || 0;
     window.scrollTo(0, savedY);
   }, [tab]);
-
-  // Global Boss Key (P) toggles Privacy Mode immediately!
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.key.toLowerCase() === "p") {
-        togglePrivacyMode();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [privacyMode, nsfwPinRequired]);
-
-  const togglePrivacyMode = async () => {
-    if (privacyMode && nsfwPinRequired) {
-      const pin = window.prompt("请输入私密专区解锁口令：");
-      if (pin === null) return;
-      try {
-        await apiFetch("/api/auth/verify-nsfw-pin", { method: "POST", body: JSON.stringify({ pin }) });
-        setPrivacyMode(false);
-      } catch (e: any) {
-        alert(e.message);
-      }
-      return;
-    }
-    setPrivacyMode((v) => !v);
-  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -544,20 +510,6 @@ export const App: React.FC = () => {
               </div>
             )}
           </div>
-
-          {/* Boss Key / NSFW Privacy Mode Toggle */}
-          <button
-            onClick={togglePrivacyMode}
-            title="快捷键 P：一键模糊/显示 R15/R18 NSFW 图片"
-            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-              privacyMode
-                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                : "border-pink-500/50 bg-pink-600/20 text-pink-200 hover:bg-pink-600/30"
-            }`}
-          >
-            {privacyMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-            <span>{privacyMode ? "隐私遮罩中 (P)" : "NSFW 无码已解锁"}</span>
-          </button>
         </div>
       </header>
 
@@ -572,7 +524,6 @@ export const App: React.FC = () => {
             <DashboardPage
               key={`dash-${projectEpoch}`}
               active={tab === "dashboard"}
-              privacyMode={privacyMode}
               onJumpTab={(t) => navigateTab(t)}
               onJumpGallery={(f) => {
                 setGalleryInitFilters(f);
@@ -587,7 +538,6 @@ export const App: React.FC = () => {
             <GalleryPage
               key={`gal-${projectEpoch}`}
               active={tab === "gallery"}
-              privacyMode={privacyMode}
               initialFilters={galleryInitFilters}
               onConsumeInitialFilters={() => setGalleryInitFilters(null)}
               backToClustersLabel={galleryBackToClusters}
@@ -604,7 +554,6 @@ export const App: React.FC = () => {
             <ClustersPage
               key={`cl-${projectEpoch}`}
               active={tab === "clusters"}
-              privacyMode={privacyMode}
               job={job}
               onRefreshJob={pollJob}
               onOpenClusterInGallery={(cid) => {
@@ -625,7 +574,6 @@ export const App: React.FC = () => {
             <SampleLabPage
               key={`smp-${projectEpoch}`}
               active={tab === "samples"}
-              privacyMode={privacyMode}
               onJumpGalleryWithTag={(tagName) => {
                 setGalleryInitFilters({ include_tags: [tagName] });
                 setGalleryBackToClusters(null);
@@ -640,7 +588,6 @@ export const App: React.FC = () => {
               key={`pip-${projectEpoch}`}
               active={tab === "pipeline"}
               job={job}
-              privacyMode={privacyMode}
               onRefreshJob={pollJob}
             />
           </div>

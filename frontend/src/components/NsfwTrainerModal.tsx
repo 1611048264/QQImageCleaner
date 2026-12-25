@@ -2,8 +2,6 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Brain,
   CheckCircle2,
-  Eye,
-  EyeOff,
   Maximize2,
   RefreshCw,
   ShieldCheck,
@@ -13,11 +11,10 @@ import {
 } from "lucide-react";
 import { apiFetch, thumbUrl } from "../api";
 import { LightboxModal } from "./LightboxModal";
-import { CATEGORY_LABELS, isNsfwRating, NSFW_RATING_LABELS } from "../types";
+import { CATEGORY_LABELS, NSFW_RATING_LABELS } from "../types";
 
 interface Props {
   open: boolean;
-  privacyMode: boolean;
   onClose: () => void;
   onTrained?: () => void;
   onOpenImage?: (id: number) => void;
@@ -39,7 +36,6 @@ const RATING_BUTTONS: Array<{
 
 export const NsfwTrainerModal: React.FC<Props> = ({
   open,
-  privacyMode,
   onClose,
   onTrained,
 }) => {
@@ -50,7 +46,6 @@ export const NsfwTrainerModal: React.FC<Props> = ({
   const [batchNum, setBatchNum] = useState<number>(1);
   const [queueHint, setQueueHint] = useState<string>("");
   const [loadingSamples, setLoadingSamples] = useState(false);
-  const [localUnblur, setLocalUnblur] = useState(!privacyMode);
   const [previewIdx, setPreviewIdx] = useState<number | null>(null);
   const [previewOverrideId, setPreviewOverrideId] = useState<number | null>(null);
   const seenIdsRef = useRef<number[]>([]);
@@ -68,10 +63,6 @@ export const NsfwTrainerModal: React.FC<Props> = ({
   const [training, setTraining] = useState(false);
   const [trainResult, setTrainResult] = useState<any>(null);
   const [trainError, setTrainError] = useState("");
-
-  useEffect(() => {
-    setLocalUnblur(!privacyMode);
-  }, [privacyMode]);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -253,18 +244,6 @@ export const NsfwTrainerModal: React.FC<Props> = ({
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setLocalUnblur((v) => !v)}
-              className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs ${
-                localUnblur
-                  ? "border-pink-500/50 bg-pink-600/20 text-pink-200"
-                  : "border-zinc-700 bg-zinc-900 text-zinc-300"
-              }`}
-            >
-              {localUnblur ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-              {localUnblur ? "本窗口无码预览中" : "本窗口遮罩中"}
-            </button>
             <button
               onClick={onClose}
               className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
@@ -493,7 +472,6 @@ export const NsfwTrainerModal: React.FC<Props> = ({
           ) : (
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
               {samples.map((it, idx) => {
-                const blur = !localUnblur && isNsfwRating(it.nsfw_rating);
                 const rMeta = NSFW_RATING_LABELS[it.nsfw_rating] || NSFW_RATING_LABELS.general;
                 const openDetail = () => {
                   setPreviewOverrideId(null);
@@ -514,13 +492,8 @@ export const NsfwTrainerModal: React.FC<Props> = ({
                       <img
                         src={thumbUrl(it.id)}
                         loading="lazy"
-                        className={`h-full w-full object-cover transition duration-150 ${
-                          blur ? "blur-xl brightness-50" : "group-hover:scale-105"
-                        }`}
+                        className="h-full w-full object-cover transition duration-150 group-hover:scale-105"
                       />
-                      {blur && (
-                        <EyeOff className="pointer-events-none absolute left-1/2 top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 text-rose-300" />
-                      )}
                       <span
                         className={`pointer-events-none absolute left-1.5 top-1.5 rounded border px-1.5 py-0.5 text-[9px] font-medium ${rMeta.color}`}
                       >

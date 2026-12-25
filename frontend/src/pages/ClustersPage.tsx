@@ -8,7 +8,6 @@ import {
   ArrowRight,
   ChevronLeft,
   ChevronRight,
-  EyeOff,
   ArrowUpDown,
   RefreshCw,
   SlidersHorizontal,
@@ -26,13 +25,11 @@ import {
   formatBytes,
   formatMtime,
   formatMtimeRange,
-  isNsfwRating,
   JobState,
 } from "../types";
 
 interface Props {
   active: boolean;
-  privacyMode: boolean;
   job?: JobState;
   onRefreshJob?: () => void;
   onOpenClusterInGallery: (clusterId: number) => void;
@@ -174,7 +171,6 @@ function readInitialViewState(): SavedViewState {
 
 export const ClustersPage: React.FC<Props> = ({
   active,
-  privacyMode,
   job,
   onRefreshJob,
   onOpenClusterInGallery,
@@ -366,7 +362,7 @@ export const ClustersPage: React.FC<Props> = ({
         const params = new URLSearchParams({
           page: String(page),
           page_size: String(pageSize),
-          hide_nsfw: String(privacyMode),
+          hide_nsfw: "false",
           sort_by: sortBy,
           sort_dir: sortDir,
           preview_limit: String(previewLimit),
@@ -395,7 +391,7 @@ export const ClustersPage: React.FC<Props> = ({
         }
       }
     },
-    [mode, page, pageSize, privacyMode, sortBy, sortDir, previewLimit, category, minSize, setPage]
+    [mode, page, pageSize, sortBy, sortDir, previewLimit, category, minSize, setPage]
   );
 
   // Fetch when query parameters change (while visible)
@@ -403,7 +399,7 @@ export const ClustersPage: React.FC<Props> = ({
     if (!active) return;
     const isSameModeData = data.mode === mode && data.items.length > 0;
     load(isSameModeData);
-  }, [mode, page, pageSize, privacyMode, sortBy, sortDir, previewLimit, category, minSize]);
+  }, [mode, page, pageSize, sortBy, sortDir, previewLimit, category, minSize]);
 
   // Auto-refresh list once a re-clustering job finishes
   const lastClusterDoneIdRef = useRef<string | null>(null);
@@ -515,7 +511,7 @@ export const ClustersPage: React.FC<Props> = ({
     setNeighborsLoading(true);
     try {
       const res = await apiFetch(
-        `/api/clusters/${clusterItem.cluster_id}/neighbors?limit=16&hide_nsfw=${privacyMode}&min_size=${minSize}`
+        `/api/clusters/${clusterItem.cluster_id}/neighbors?limit=16&hide_nsfw=false&min_size=${minSize}`
       );
       setNeighbors(res.neighbors || []);
     } catch (e: any) {
@@ -550,7 +546,7 @@ export const ClustersPage: React.FC<Props> = ({
       load(true);
       // Reload remaining neighbors for the updated target cluster
       const refreshed = await apiFetch(
-        `/api/clusters/${neighborTarget.cluster_id}/neighbors?limit=16&hide_nsfw=${privacyMode}&min_size=${minSize}`
+        `/api/clusters/${neighborTarget.cluster_id}/neighbors?limit=16&hide_nsfw=false&min_size=${minSize}`
       );
       setNeighbors(refreshed.neighbors || []);
       setNeighborTarget((prev: any) => (prev ? { ...prev, count: (prev.count || 0) + (res.moved || 0) } : prev));
@@ -576,7 +572,7 @@ export const ClustersPage: React.FC<Props> = ({
       load(true);
       if (neighborTarget) {
         const refreshed = await apiFetch(
-          `/api/clusters/${neighborTarget.cluster_id}/neighbors?limit=16&hide_nsfw=${privacyMode}&min_size=${minSize}`
+          `/api/clusters/${neighborTarget.cluster_id}/neighbors?limit=16&hide_nsfw=false&min_size=${minSize}`
         );
         setNeighbors(refreshed.neighbors || []);
       }
@@ -1169,35 +1165,26 @@ export const ClustersPage: React.FC<Props> = ({
                                   </span>
                                 </div>
                                 <div className="grid grid-cols-4 gap-1.5">
-                                  {(g.members || []).map((m: any) => {
-                                    const blur = privacyMode && isNsfwRating(m.nsfw_rating);
-                                    return (
-                                      <div
-                                        key={m.id}
-                                        onClick={() => setLightboxId(m.id)}
-                                        className="cursor-pointer overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 transition hover:border-indigo-500"
-                                        title="点击放大查看详情"
-                                      >
-                                        <div className="relative h-20 w-full">
-                                          <RetryThumb
-                                            id={m.id}
-                                            className={`h-full w-full object-cover ${blur ? "blur-xl brightness-50" : ""}`}
-                                          />
-                                          {blur && (
-                                            <EyeOff className="absolute left-1/2 top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 text-rose-300" />
-                                          )}
+                                  {(g.members || []).map((m: any) => (
+                                    <div
+                                      key={m.id}
+                                      onClick={() => setLightboxId(m.id)}
+                                      className="cursor-pointer overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 transition hover:border-indigo-500"
+                                      title="点击放大查看详情"
+                                    >
+                                      <div className="relative h-20 w-full">
+                                        <RetryThumb id={m.id} className="h-full w-full object-cover" />
+                                      </div>
+                                      <div className="p-1 text-[10px]">
+                                        <div className={m.is_primary_in_dup ? "font-semibold text-emerald-400" : "text-rose-400"}>
+                                          {m.is_primary_in_dup ? "★ 保留主图" : "重复副本"}
                                         </div>
-                                        <div className="p-1 text-[10px]">
-                                          <div className={m.is_primary_in_dup ? "font-semibold text-emerald-400" : "text-rose-400"}>
-                                            {m.is_primary_in_dup ? "★ 保留主图" : "重复副本"}
-                                          </div>
-                                          <div className="truncate text-zinc-400">
-                                            {m.width}×{m.height} · {formatBytes(m.file_size)}
-                                          </div>
+                                        <div className="truncate text-zinc-400">
+                                          {m.width}×{m.height} · {formatBytes(m.file_size)}
                                         </div>
                                       </div>
-                                    );
-                                  })}
+                                    </div>
+                                  ))}
                                 </div>
                                 <div className="mt-3 flex gap-2">
                                   <button
@@ -1458,7 +1445,6 @@ export const ClustersPage: React.FC<Props> = ({
 
       <CategoryTrainerModal
         open={catTrainerOpen}
-        privacyMode={privacyMode}
         initialClusterId={catTrainerClusterId}
         onClose={() => setCatTrainerOpen(false)}
         onTrained={() => load(true)}

@@ -1613,7 +1613,7 @@ def api_clusters(
     page_size: int = 36,
     min_size: int = 2,
     category: str = "all",
-    hide_nsfw: bool = True,
+    hide_nsfw: bool = False,
     sort_by: str = "count",
     sort_dir: str = "desc",
     preview_limit: int = 9,
@@ -1636,7 +1636,7 @@ def api_cluster_neighbors(
     cluster_id: int,
     limit: int = 12,
     dino_weight: float | None = None,
-    hide_nsfw: bool = True,
+    hide_nsfw: bool = False,
     min_size: int = 2,
 ) -> dict[str, Any]:
     db, _, vectors = ctx.ensure_ready()
@@ -1842,7 +1842,7 @@ def api_category_trainer_train(req: CategoryTrainReq = CategoryTrainReq()) -> di
 def api_duplicates(
     page: int = 1,
     page_size: int = 36,
-    hide_nsfw: bool = True,
+    hide_nsfw: bool = False,
     sort_by: str = "reclaimable_bytes",
     sort_dir: str = "desc",
     preview_limit: int = 8,

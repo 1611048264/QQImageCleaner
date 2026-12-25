@@ -2378,7 +2378,7 @@ def find_similar_clusters(
     *,
     limit: int = 12,
     dino_weight: float = 0.45,
-    hide_nsfw: bool = True,
+    hide_nsfw: bool = False,
     min_size: int = 2,
 ) -> dict[str, Any]:
     """Find top visually similar clusters to `cluster_id` using fused SigLIP2+DINOv2 centroid cosine similarity."""

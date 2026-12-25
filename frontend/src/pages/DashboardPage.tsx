@@ -16,12 +16,11 @@ import { CATEGORY_LABELS, FORMAT_LABELS, formatBytes, NSFW_MEDIUM_LABELS, NSFW_R
 
 interface Props {
   active?: boolean;
-  privacyMode: boolean;
   onJumpGallery: (filters: Record<string, any>) => void;
   onJumpTab: (tab: string) => void;
 }
 
-export const DashboardPage: React.FC<Props> = ({ active = true, privacyMode, onJumpGallery, onJumpTab }) => {
+export const DashboardPage: React.FC<Props> = ({ active = true, onJumpGallery, onJumpTab }) => {
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const prevActiveRef = useRef<boolean>(active);
@@ -136,7 +135,7 @@ export const DashboardPage: React.FC<Props> = ({ active = true, privacyMode, onJ
     {
       key: "nsfw_hd",
       title: "NSFW 高清精选专区",
-      desc: privacyMode ? "隐私模式已开启（点击顶部「隐私开关」解锁无码预览）" : "独立隔离的 R15/R18 高清图片，支持按 2D/3D 与美观度保留",
+      desc: "独立隔离的 R15/R18 高清图片，支持按 2D/3D 与美观度保留",
       count: p.nsfw_hd_count || 0,
       bytes: p.nsfw_hd_bytes || 0,
       icon: ShieldAlert,

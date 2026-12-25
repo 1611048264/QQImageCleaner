@@ -3,7 +3,6 @@ import {
   Brain,
   CheckCircle2,
   CheckSquare,
-  EyeOff,
   RefreshCw,
   Sparkles,
   Square,
@@ -11,11 +10,10 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch, thumbUrl } from "../api";
-import { CATEGORY_LABELS, EDITABLE_CATEGORIES, isNsfwRating } from "../types";
+import { CATEGORY_LABELS, EDITABLE_CATEGORIES } from "../types";
 
 interface Props {
   open: boolean;
-  privacyMode: boolean;
   initialClusterId?: number | null;
   onClose: () => void;
   onTrained?: () => void;
@@ -45,7 +43,6 @@ const SHORT_CAT_LABELS: Record<string, string> = {
 
 export const CategoryTrainerModal: React.FC<Props> = ({
   open,
-  privacyMode,
   initialClusterId = null,
   onClose,
   onTrained,
@@ -626,7 +623,6 @@ export const CategoryTrainerModal: React.FC<Props> = ({
           ) : (
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
               {samples.map((it) => {
-                const blur = privacyMode && isNsfwRating(it.nsfw_rating);
                 const isSel = selectedIds.has(it.id);
                 const lowSim = typeof it.cluster_sim === "number" && it.cluster_sim < 0.7;
                 return (
@@ -646,13 +642,8 @@ export const CategoryTrainerModal: React.FC<Props> = ({
                         loading="lazy"
                         onClick={() => toggleSelect(it.id)}
                         title="单击选中用于批量纠偏或移出本簇"
-                        className={`h-full w-full cursor-pointer object-cover ${
-                          blur ? "blur-xl brightness-50" : ""
-                        }`}
+                        className="h-full w-full cursor-pointer object-cover"
                       />
-                      {blur && (
-                        <EyeOff className="pointer-events-none absolute left-1/2 top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 text-rose-300" />
-                      )}
                       <button
                         type="button"
                         onClick={(e) => {

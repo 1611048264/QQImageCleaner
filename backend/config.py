@@ -25,9 +25,9 @@ class AppConfig(BaseModel):
     access_password: str = Field(
         default="", description="Optional login password when accessed remotely"
     )
-    nsfw_pin: str = Field(default="", description="Optional PIN to unlock NSFW vault view")
+    nsfw_pin: str = Field(default="", description="Deprecated optional PIN (unused)")
     default_privacy_mode: bool = Field(
-        default=True, description="Blur/hide questionable & explicit items on initial load"
+        default=False, description="Deprecated privacy mask default (disabled)"
     )
 
     # Active Project / Workspace inside ./data/<project_name>

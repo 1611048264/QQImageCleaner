@@ -23,7 +23,6 @@ import { JobState, LaneState } from "../types";
 interface Props {
   active?: boolean;
   job: JobState;
-  privacyMode: boolean;
   onRefreshJob: () => void;
 }
 
@@ -38,7 +37,7 @@ function readPipelinePrefs(): Record<string, any> {
   }
 }
 
-export const PipelinePage: React.FC<Props> = ({ active = true, job, privacyMode, onRefreshJob }) => {
+export const PipelinePage: React.FC<Props> = ({ active = true, job, onRefreshJob }) => {
   const initPrefs = useRef<Record<string, any>>(readPipelinePrefs()).current;
   const prevActiveRef = useRef<boolean>(active);
   const configLoadedRef = useRef<boolean>(false);
@@ -804,21 +803,12 @@ export const PipelinePage: React.FC<Props> = ({ active = true, job, privacyMode,
             <Settings className="h-4 w-4 text-indigo-400" /> 远端安全密码 & 8G 显存调优
           </div>
           <div className="grid grid-cols-2 gap-2.5">
-            <label className="space-y-1">
+            <label className="space-y-1 col-span-2">
               <span className="text-zinc-400">远程网页访问密码 (留空不加密)</span>
               <input
                 type="password"
                 value={configDraft.access_password || ""}
                 onChange={(e) => setConfigDraft({ ...configDraft, access_password: e.target.value })}
-                className="w-full rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-zinc-400">NSFW 私密专区解锁口令</span>
-              <input
-                type="password"
-                value={configDraft.nsfw_pin || ""}
-                onChange={(e) => setConfigDraft({ ...configDraft, nsfw_pin: e.target.value })}
                 className="w-full rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
               />
             </label>
@@ -894,7 +884,6 @@ export const PipelinePage: React.FC<Props> = ({ active = true, job, privacyMode,
 
       <NsfwTrainerModal
         open={nsfwTrainerOpen}
-        privacyMode={privacyMode}
         onClose={() => setNsfwTrainerOpen(false)}
       />
     </div>

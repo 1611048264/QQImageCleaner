@@ -10,7 +10,6 @@ import {
   Sparkles,
   Check,
   Scissors,
-  EyeOff,
   ChevronLeft,
   ChevronRight,
   Brain,
@@ -19,11 +18,10 @@ import {
 } from "lucide-react";
 import { apiFetch, sampleItemImgUrl, thumbUrl } from "../api";
 import { LightboxModal } from "../components/LightboxModal";
-import { formatBytes, isNsfwRating, SampleItem, SampleProject, STATUS_LABELS } from "../types";
+import { formatBytes, SampleItem, SampleProject, STATUS_LABELS } from "../types";
 
 interface Props {
   active?: boolean;
-  privacyMode: boolean;
   onJumpGalleryWithTag?: (tagName: string) => void;
 }
 
@@ -138,7 +136,7 @@ function readSamplePrefs(): Record<string, any> {
   }
 }
 
-export const SampleLabPage: React.FC<Props> = ({ active = true, privacyMode, onJumpGalleryWithTag }) => {
+export const SampleLabPage: React.FC<Props> = ({ active = true, onJumpGalleryWithTag }) => {
   const initPrefs = useRef<Record<string, any>>(readSamplePrefs()).current;
   const prevActiveRef = useRef<boolean>(active);
   const [projects, setProjects] = useState<SampleProject[]>([]);
@@ -875,32 +873,27 @@ export const SampleLabPage: React.FC<Props> = ({ active = true, privacyMode, onJ
               </div>
 
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
-                {pagedResults.map((r) => {
-                  const blur = privacyMode && isNsfwRating(r.nsfw_rating);
-                  return (
+                {pagedResults.map((r) => (
+                  <div
+                    key={r.id}
+                    className={`overflow-hidden rounded-xl border bg-zinc-950 ${
+                      r.sample_label === 1
+                        ? "border-emerald-500 ring-1 ring-emerald-500/40"
+                        : r.sample_label === -1
+                        ? "border-rose-500 opacity-60"
+                        : "border-zinc-800"
+                    }`}
+                  >
                     <div
-                      key={r.id}
-                      className={`overflow-hidden rounded-xl border bg-zinc-950 ${
-                        r.sample_label === 1
-                          ? "border-emerald-500 ring-1 ring-emerald-500/40"
-                          : r.sample_label === -1
-                          ? "border-rose-500 opacity-60"
-                          : "border-zinc-800"
-                      }`}
+                      onClick={() => setLightboxId(r.id)}
+                      className="relative h-36 cursor-pointer bg-zinc-900"
+                      title="点击放大查看详情"
                     >
-                      <div
-                        onClick={() => setLightboxId(r.id)}
-                        className="relative h-36 cursor-pointer bg-zinc-900"
-                        title="点击放大查看详情"
-                      >
-                        <img
-                          src={thumbUrl(r.id)}
-                          loading="lazy"
-                          className={`h-full w-full object-cover ${blur ? "blur-xl brightness-50" : ""}`}
-                        />
-                        {blur && (
-                          <EyeOff className="absolute left-1/2 top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 text-rose-300" />
-                        )}
+                      <img
+                        src={thumbUrl(r.id)}
+                        loading="lazy"
+                        className="h-full w-full object-cover"
+                      />
                         <span className="absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
                           {(r.match_score * 100).toFixed(1)}%
                         </span>
@@ -970,8 +963,7 @@ export const SampleLabPage: React.FC<Props> = ({ active = true, privacyMode, onJ
                         </div>
                       </div>
                     </div>
-                  );
-                })}
+                  ))}
               </div>
 
               {totalPages > 1 && (

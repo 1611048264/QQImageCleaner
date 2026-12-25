@@ -6,7 +6,6 @@ import {
   Trash2,
   RotateCcw,
   Tag,
-  EyeOff,
   SlidersHorizontal,
   Sparkles,
   Plus,
@@ -44,7 +43,6 @@ import {
 
 interface Props {
   active?: boolean;
-  privacyMode: boolean;
   initialFilters?: Record<string, any> | null;
   onConsumeInitialFilters?: () => void;
   backToClustersLabel?: string | null;
@@ -57,7 +55,6 @@ const GALLERY_PAGE_SIZE_OPTIONS = [60, 120, 240, 500, 1000, 2000] as const;
 
 export const GalleryPage: React.FC<Props> = ({
   active = true,
-  privacyMode,
   initialFilters,
   onConsumeInitialFilters,
   backToClustersLabel,
@@ -1893,7 +1890,6 @@ export const GalleryPage: React.FC<Props> = ({
                     {rowItems.map((img, cIdx) => {
                       const flatIdx = vRow.index * cols + cIdx;
                       const isSel = selected.has(img.id);
-                      const nsfwBlur = privacyMode && isNsfwRating(img.nsfw_rating);
                       const statusMeta = STATUS_LABELS[img.user_status] || STATUS_LABELS.unreviewed;
                       const ratingMeta = NSFW_RATING_LABELS[img.nsfw_rating];
 
@@ -1921,16 +1917,8 @@ export const GalleryPage: React.FC<Props> = ({
                               src={thumbUrl(img.id)}
                               alt={img.filename}
                               loading="lazy"
-                              className={`h-full w-full object-cover transition duration-200 ${
-                                nsfwBlur ? "scale-110 blur-2xl brightness-50" : "group-hover:scale-105"
-                              }`}
+                              className="h-full w-full object-cover transition duration-200 group-hover:scale-105"
                             />
-                            {nsfwBlur && (
-                              <div className="absolute inset-0 flex flex-col items-center justify-center text-xs text-rose-200/90">
-                                <EyeOff className="h-5 w-5" />
-                                <span className="mt-1 font-medium">{ratingMeta?.label || "NSFW"}</span>
-                              </div>
-                            )}
 
                             {/* Top Badges */}
                             <div className="absolute left-1.5 top-1.5 flex flex-wrap gap-1">
@@ -2200,7 +2188,6 @@ export const GalleryPage: React.FC<Props> = ({
 
       <NsfwTrainerModal
         open={nsfwTrainerOpen}
-        privacyMode={privacyMode}
         onClose={() => setNsfwTrainerOpen(false)}
         onTrained={() => fetchImages()}
         onOpenImage={(id) => setLightboxOverrideId(id)}
@@ -2208,7 +2195,6 @@ export const GalleryPage: React.FC<Props> = ({
 
       <CategoryTrainerModal
         open={catTrainerOpen}
-        privacyMode={privacyMode}
         initialClusterId={catTrainerClusterId}
         onClose={() => setCatTrainerOpen(false)}
         onTrained={() => fetchImages()}
