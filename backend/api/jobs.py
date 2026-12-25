@@ -75,13 +75,25 @@ class _LaneRunner:
             def runner() -> None:
                 try:
                     res = fn(self._stop_event, self._pause_event, on_progress)
+                    res_msg = str(res.get("message") or "").strip() if isinstance(res, dict) else ""
                     with self._lock:
+                        prev_msg = str(self._state["progress"].get("message") or "").strip()
                         if self._stop_event.is_set():
                             self._state["status"] = "cancelled"
-                            self._state["progress"]["message"] = "任务已手动停止（已完成部分已安全保存）"
+                            if res_msg:
+                                self._state["progress"]["message"] = (
+                                    res_msg if ("停止" in res_msg or "取消" in res_msg) else f"已手动停止 · {res_msg}"
+                                )
+                            elif prev_msg and prev_msg != "正在启动任务...":
+                                self._state["progress"]["message"] = f"已手动停止 · {prev_msg}"
+                            else:
+                                self._state["progress"]["message"] = "任务已手动停止（已完成部分已安全保存）"
                         else:
                             self._state["status"] = "done"
-                            self._state["progress"]["message"] = "任务已完成"
+                            if res_msg:
+                                self._state["progress"]["message"] = res_msg
+                            elif not prev_msg or prev_msg == "正在启动任务...":
+                                self._state["progress"]["message"] = "任务已完成"
                         self._state["result"] = res
                         self._state["ended_at"] = time.time()
                 except InterruptedError:

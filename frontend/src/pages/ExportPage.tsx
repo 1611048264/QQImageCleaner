@@ -1251,11 +1251,26 @@ export const ExportPage: React.FC<Props> = ({
             skipReasonFilter === "all"
               ? skipSamples
               : skipSamples.filter((it) => it.reason === skipReasonFilter);
+          const statReplaced = Number(cpuLane.result?.replaced ?? cpuLane.progress?.replaced ?? 0);
+          const statSkipped = Number(cpuLane.result?.skipped ?? cpuLane.progress?.skipped ?? 0);
+          const statOrigBytes = Number(cpuLane.result?.orig_bytes ?? cpuLane.progress?.orig_bytes ?? 0);
+          const statNewBytes = Number(cpuLane.result?.new_bytes ?? cpuLane.progress?.new_bytes ?? 0);
+          const statSavedBytes = Number(
+            cpuLane.result?.saved_bytes ?? cpuLane.progress?.saved_bytes ?? Math.max(0, statOrigBytes - statNewBytes)
+          );
+          const statSavedPct = statOrigBytes > 0 ? ((statSavedBytes / statOrigBytes) * 100).toFixed(1) : "";
+          const statAvgSsim = Number(cpuLane.result?.avg_ssim ?? 0);
+          const statAvgPsnr = Number(cpuLane.result?.avg_psnr ?? 0);
+          const statElapsed = Number(cpuLane.result?.elapsed_sec ?? 0);
+          const headlineMsg =
+            (cpuLane.status === "done" || cpuLane.status === "cancelled") && cpuLane.result?.message
+              ? cpuLane.result.message
+              : cpuLane.progress?.message || cpuLane.result?.message || cpuLane.status;
 
           return (
           <div className="space-y-2.5 rounded-lg border border-sky-500/35 bg-sky-950/20 p-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-medium text-sky-200">{cpuLane.progress?.message || cpuLane.status}</span>
+              <span className="font-medium text-sky-200">{headlineMsg}</span>
               <div className="flex items-center gap-1.5">
                 {cpuLane.status === "running" && (
                   <button
@@ -1303,6 +1318,37 @@ export const ExportPage: React.FC<Props> = ({
                     width: `${Math.min(100, Math.round(((cpuLane.progress?.done || 0) / Math.max(1, cpuLane.progress?.total || 1)) * 100))}%`,
                   }}
                 />
+              </div>
+            )}
+
+            {/* Persistent Saved-Space & Compression Result Summary Bar (visible during AND after completion!) */}
+            {(statReplaced > 0 || statSkipped > 0 || cpuLane.status === "done" || cpuLane.status === "cancelled") && (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-3 py-2 text-[11px]">
+                <span className="text-zinc-300">
+                  已替换 <b className="font-mono text-white">{statReplaced.toLocaleString()}</b> 张 · 跳过{" "}
+                  <b className="font-mono text-amber-300">{statSkipped.toLocaleString()}</b> 张
+                </span>
+                <span className="text-emerald-200">
+                  共节省空间：
+                  <b className="font-mono text-sm font-bold text-emerald-300">{formatBytes(statSavedBytes)}</b>
+                  {statSavedPct && (
+                    <span className="ml-1 font-mono text-emerald-400">(-{statSavedPct}%)</span>
+                  )}
+                </span>
+                {statOrigBytes > 0 && statReplaced > 0 && (
+                  <span className="font-mono text-[10px] text-zinc-400">
+                    ({formatBytes(statOrigBytes)} → {formatBytes(statNewBytes)})
+                  </span>
+                )}
+                {statReplaced > 0 && statAvgSsim > 0 && (
+                  <span className="font-mono text-[10px] text-sky-300">
+                    均 SSIM {statAvgSsim.toFixed(4)}
+                    {statAvgPsnr > 0 ? ` · PSNR ${statAvgPsnr.toFixed(1)} dB` : ""}
+                  </span>
+                )}
+                {statElapsed > 0 && (
+                  <span className="font-mono text-[10px] text-zinc-400">耗时 {statElapsed}s</span>
+                )}
               </div>
             )}
 
@@ -1739,7 +1785,12 @@ export const ExportPage: React.FC<Props> = ({
             {history.map((h) => (
               <div key={h.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2">
                 <div>
-                  <span className="font-medium text-zinc-200">{HISTORY_MODE_LABELS[h.mode] || h.mode}</span> · {h.item_count} 张 ({formatBytes(h.total_bytes)})
+                  <span className="font-medium text-zinc-200">{HISTORY_MODE_LABELS[h.mode] || h.mode}</span> · {h.item_count} 张{" "}
+                  {h.mode === "compress" ? (
+                    <span className="font-mono font-medium text-emerald-300">(已省 {formatBytes(h.total_bytes)})</span>
+                  ) : (
+                    <span>({formatBytes(h.total_bytes)})</span>
+                  )}
                   {h.created_at > 86400 && (
                     <span className="ml-2 font-mono text-[10px] text-zinc-500">{formatMtime(h.created_at)}</span>
                   )}

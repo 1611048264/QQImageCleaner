@@ -1350,7 +1350,12 @@ def run_compress_batch_pipeline(
         if not force and (now - last_prog_ts) < 0.35 and done < total:
             return
         last_prog_ts = now
-        saved_mb = (orig_bytes_sum - new_bytes_sum) / (1024.0 * 1024.0)
+        saved_bytes_now = max(0, orig_bytes_sum - new_bytes_sum)
+        saved_str = (
+            f"{saved_bytes_now / (1024.0 ** 3):.2f} GB"
+            if saved_bytes_now >= 1024 ** 3
+            else f"{saved_bytes_now / (1024.0 * 1024.0):.1f} MB"
+        )
         spd = done / max(0.05, now - t0)
         avg_s = (ssim_sum / replaced) if replaced > 0 else 1.0
         top_skip_hint = ""
@@ -1361,13 +1366,15 @@ def run_compress_batch_pipeline(
         on_progress(
             {
                 "stage": "compress",
-                "message": f"画质门禁瘦身中 ({done:,}/{total:,})：已替换 {replaced:,} · 跳过 {skipped:,}{top_skip_hint} · 已省 {saved_mb:.1f} MB · 均SSIM {avg_s:.4f}",
+                "message": f"画质门禁瘦身中 ({done:,}/{total:,})：已替换 {replaced:,} · 跳过 {skipped:,}{top_skip_hint} · 已省 {saved_str} · 均SSIM {avg_s:.4f}",
                 "done": done,
                 "total": total,
                 "speed": round(spd, 1),
                 "replaced": replaced,
                 "skipped": skipped,
-                "saved_bytes": max(0, orig_bytes_sum - new_bytes_sum),
+                "orig_bytes": orig_bytes_sum,
+                "new_bytes": new_bytes_sum,
+                "saved_bytes": saved_bytes_now,
                 "skipped_reasons": dict(skipped_reasons),
                 "skipped_samples": list(skipped_samples),
                 "auto_tagged_counts": dict(auto_tagged_counts),
@@ -1650,10 +1657,18 @@ def run_compress_batch_pipeline(
         tag_parts.append(f"AI图 {auto_tagged_counts['ai_meta']:,}")
     tag_suffix = f" · 自动打标（{' / '.join(tag_parts)}）" if tag_parts else ""
 
+    saved_final_str = (
+        f"{saved_bytes / (1024.0 ** 3):.2f} GB ({saved_bytes / (1024.0 * 1024.0):.1f} MB)"
+        if saved_bytes >= 1024 ** 3
+        else f"{saved_bytes / (1024.0 * 1024.0):.1f} MB"
+    )
+    was_stopped = bool(stop_event and stop_event.is_set())
+    title_prefix = "批量瘦身已手动停止" if was_stopped else "批量瘦身完成"
+
     msg = (
-        f"批量瘦身完成 ({elapsed}s)：替换 {replaced:,} 张 / 跳过 {skipped:,} 张，共释放 {saved_bytes / (1024 * 1024):.1f} MB（均 SSIM {avg_ssim:.4f} / PSNR {avg_psnr:.1f} dB）{tag_suffix}"
+        f"{title_prefix} ({elapsed}s)：替换 {replaced:,} 张 / 跳过 {skipped:,} 张，共释放 {saved_final_str}（均 SSIM {avg_ssim:.4f} / PSNR {avg_psnr:.1f} dB）{tag_suffix}"
         if replaced > 0
-        else f"批量瘦身完成 ({elapsed}s)：评估 {done:,} 张，均未达标或收益不足，全部保留原图未改动{tag_suffix}"
+        else f"{title_prefix} ({elapsed}s)：评估 {done:,} 张，均未达标或收益不足，全部保留原图未改动{tag_suffix}"
     )
     if on_progress:
         on_progress(
@@ -1664,6 +1679,8 @@ def run_compress_batch_pipeline(
                 "total": total,
                 "replaced": replaced,
                 "skipped": skipped,
+                "orig_bytes": orig_bytes_sum,
+                "new_bytes": new_bytes_sum,
                 "saved_bytes": saved_bytes,
                 "skipped_reasons": dict(skipped_reasons),
                 "skipped_samples": list(skipped_samples),

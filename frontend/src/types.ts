@@ -111,6 +111,8 @@ export interface LaneState {
     speed_mb_s?: number;
     replaced?: number;
     skipped?: number;
+    orig_bytes?: number;
+    new_bytes?: number;
     saved_bytes?: number;
     skipped_reasons?: Record<string, number>;
     skipped_samples?: Array<{
