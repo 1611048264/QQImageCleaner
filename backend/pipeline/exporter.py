@@ -57,6 +57,7 @@ def export_kept_images(
     write_eagle_json: bool = True,
     separate_nsfw: bool = True,
     only_primary_dup: bool = True,
+    include_paired_videos: bool = True,
 ) -> dict[str, Any]:
     """
     Export curated images into strictly separated SFW and NSFW archive trees,
@@ -96,8 +97,10 @@ def export_kept_images(
 
     exported_sfw = 0
     exported_nsfw = 0
+    exported_videos = 0
     missing_src = 0
     total_bytes = 0
+    exported_video_srcs: set[str] = set()
     manifest_records: list[dict[str, Any]] = []
 
     for r in rows:
@@ -134,6 +137,23 @@ def export_kept_images(
         actual_mode = _transfer_file(src, dest, mode=transfer_mode)
         total_bytes += int(r["file_size"])
 
+        # Optionally transfer paired original video file right beside the exported cover image
+        paired_video_dest_str = ""
+        paired_video_src_str = str(r["paired_video_path"] or "") if "paired_video_path" in r.keys() else ""
+        if include_paired_videos and paired_video_src_str:
+            vsrc = Path(paired_video_src_str)
+            vkey = str(vsrc).lower()
+            if vsrc.is_file() and vkey not in exported_video_srcs:
+                exported_video_srcs.add(vkey)
+                vdest = _unique_dest(dest.with_suffix(vsrc.suffix or ".mp4"))
+                try:
+                    _transfer_file(vsrc, vdest, mode=transfer_mode)
+                    paired_video_dest_str = str(vdest)
+                    exported_videos += 1
+                    total_bytes += int(vsrc.stat().st_size)
+                except Exception:
+                    pass
+
         tag_list_zh = [t["zh_name"] or t["name"] for t in img_tags]
         tag_list_en = [t["name"] for t in img_tags]
 
@@ -145,6 +165,8 @@ def export_kept_images(
                 "id": img_id,
                 "src": str(src),
                 "dest": str(dest),
+                "paired_video_src": paired_video_src_str if paired_video_dest_str else "",
+                "paired_video_dest": paired_video_dest_str,
                 "mode": actual_mode,
                 "is_nsfw": is_nsfw,
                 "nsfw_rating": rating,
@@ -205,6 +227,7 @@ def export_kept_images(
     return {
         "exported_sfw": exported_sfw,
         "exported_nsfw": exported_nsfw,
+        "exported_videos": exported_videos,
         "missing_src": missing_src,
         "total_bytes": total_bytes,
         "manifest_path": str(manifest_path),
@@ -216,6 +239,7 @@ def quarantine_trash_images(
     *,
     quarantine_dir: str,
     dry_run: bool = False,
+    include_paired_videos: bool = True,
 ) -> dict[str, Any]:
     """
     Safely move `user_status='trash'` files into a timestamped quarantine folder
@@ -254,19 +278,43 @@ def quarantine_trash_images(
                 )
 
     if dry_run:
-        existing_cnt = sum(1 for r in rows if Path(r["path"]).exists())
-        total_b = sum(int(r["file_size"]) for r in rows if Path(r["path"]).exists())
+        existing_cnt = 0
+        total_b = 0
+        seen_vids: set[str] = set()
+        vid_cnt = 0
+        vid_b = 0
+        for r in rows:
+            if Path(r["path"]).exists():
+                existing_cnt += 1
+                total_b += int(r["file_size"])
+            if include_paired_videos and "paired_video_path" in r.keys():
+                vp_s = str(r["paired_video_path"] or "")
+                if vp_s and vp_s.lower() not in seen_vids:
+                    vp = Path(vp_s)
+                    if vp.is_file():
+                        seen_vids.add(vp_s.lower())
+                        vid_cnt += 1
+                        try:
+                            vid_b += int(vp.stat().st_size)
+                        except OSError:
+                            vid_b += int(r["paired_video_size"] or 0)
         return {
             "dry_run": True,
             "would_move": existing_cnt,
-            "reclaimable_bytes": total_b,
+            "reclaimable_bytes": total_b + vid_b,
+            "reclaimable_image_bytes": total_b,
+            "would_move_videos": vid_cnt,
+            "reclaimable_video_bytes": vid_b,
             "target_dir": str(batch_dir),
         }
 
     batch_dir.mkdir(parents=True, exist_ok=True)
     moved_records: list[dict[str, Any]] = []
     moved_ids: list[int] = []
+    moved_video_srcs: set[str] = set()
+    moved_videos_count = 0
     total_bytes = 0
+    video_bytes = 0
     errors = 0
 
     for r in rows:
@@ -281,15 +329,34 @@ def quarantine_trash_images(
             shutil.move(str(src), str(dest))
             img_id = int(r["id"])
             row_dict = dict(r)
-            moved_records.append(
-                {
-                    "id": img_id,
-                    "src": str(src),
-                    "dest": str(dest),
-                    "db_row": row_dict,
-                    "tags": tags_by_img.get(img_id, []),
-                }
-            )
+            paired_vid_rec: dict[str, str] | None = None
+            if include_paired_videos and row_dict.get("paired_video_path"):
+                vsrc = Path(str(row_dict["paired_video_path"]))
+                vkey = str(vsrc).lower()
+                if vsrc.is_file() and vkey not in moved_video_srcs:
+                    vrel = Path(*vsrc.parts[1:]) if len(vsrc.parts) > 1 else Path(vsrc.name)
+                    vdest = _unique_dest(batch_dir / vrel)
+                    vdest.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        vsz = int(vsrc.stat().st_size)
+                        shutil.move(str(vsrc), str(vdest))
+                        moved_video_srcs.add(vkey)
+                        moved_videos_count += 1
+                        video_bytes += vsz
+                        total_bytes += vsz
+                        paired_vid_rec = {"src": str(vsrc), "dest": str(vdest)}
+                    except Exception:
+                        errors += 1
+            rec_item: dict[str, Any] = {
+                "id": img_id,
+                "src": str(src),
+                "dest": str(dest),
+                "db_row": row_dict,
+                "tags": tags_by_img.get(img_id, []),
+            }
+            if paired_vid_rec is not None:
+                rec_item["paired_video"] = paired_vid_rec
+            moved_records.append(rec_item)
             moved_ids.append(img_id)
             total_bytes += int(r["file_size"])
         except Exception:
@@ -332,7 +399,9 @@ def quarantine_trash_images(
     return {
         "dry_run": False,
         "moved_count": len(moved_records),
+        "moved_videos": moved_videos_count,
         "reclaimed_bytes": total_bytes,
+        "reclaimed_video_bytes": video_bytes,
         "errors": errors,
         "manifest_path": str(manifest_path),
     }
@@ -414,6 +483,7 @@ def undo_quarantine_batch(
     data = json.loads(mpath.read_text(encoding="utf-8"))
     items = data.get("items", [])
     restored = 0
+    restored_videos = 0
     failed = 0
     remaining_items: list[dict[str, Any]] = []
     restored_items: list[dict[str, Any]] = []
@@ -421,16 +491,36 @@ def undo_quarantine_batch(
     for item in items:
         src = Path(item["src"])
         dest = Path(item["dest"])
-        if not dest.exists():
-            # Already restored previously or manually moved out
-            continue
-        try:
-            src.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(dest), str(src))
-            restored += 1
+        img_moved_back = False
+        item_failed = False
+
+        if dest.exists():
+            try:
+                src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dest), str(src))
+                restored += 1
+                img_moved_back = True
+            except Exception:
+                failed += 1
+                item_failed = True
+
+        # Also restore linked paired video file if it was quarantined alongside the image
+        pv = item.get("paired_video")
+        if isinstance(pv, dict) and pv.get("src") and pv.get("dest"):
+            vsrc = Path(str(pv["src"]))
+            vdest = Path(str(pv["dest"]))
+            if vdest.exists():
+                try:
+                    vsrc.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(vdest), str(vsrc))
+                    restored_videos += 1
+                except Exception:
+                    failed += 1
+                    item_failed = True
+
+        if img_moved_back:
             restored_items.append(item)
-        except Exception:
-            failed += 1
+        if item_failed:
             remaining_items.append(item)
 
     # Restore snapshotted SQLite rows (resetting user_status -> 'unreviewed') if present
@@ -522,9 +612,10 @@ def undo_quarantine_batch(
 
     return {
         "restored": restored,
+        "restored_videos": restored_videos,
         "db_restored": db_restored,
         "failed": failed,
         "removed_from_history": removed_from_history,
         "dir_removed": dir_removed,
-        "already_empty": restored == 0 and failed == 0,
+        "already_empty": restored == 0 and restored_videos == 0 and failed == 0,
     }

@@ -77,7 +77,9 @@ def parse_ntqq_path_info(file_path: Path) -> tuple[str, str]:
             break
 
     source_type = "other"
-    if "ori" in parts_lower:
+    if "video" in parts_lower or "videos" in parts_lower or "shortvideo" in parts_lower:
+        source_type = "video_cover"
+    elif "ori" in parts_lower:
         source_type = "ori"
     elif "thumb" in parts_lower:
         source_type = "thumb"
@@ -208,8 +210,18 @@ def auto_detect_ntqq_dirs() -> list[dict[str, Any]]:
                     "ntqq_emoji",
                     qq_num,
                 )
+                ntqq_video = qq_dir / "nt_qq" / "nt_data" / "Video"
+                if ntqq_video.exists() and ntqq_video.is_dir():
+                    v_months = [d.name for d in ntqq_video.iterdir() if d.is_dir() and MONTH_RE.match(d.name)]
+                    register(
+                        ntqq_video,
+                        f"新版 NTQQ ({qq_num}) · Video 视频目录 ({len(v_months)} 个月 · 封面自动配对原视频)",
+                        "ntqq_video",
+                        qq_num,
+                        sorted(v_months, reverse=True)[:12],
+                    )
 
-                # 2. Legacy QQ Image subdirectories (Group2, C2C, Group)
+                # 2. Legacy QQ Image & Video subdirectories (Group2, C2C, Group, Video)
                 legacy_img = qq_dir / "Image"
                 if legacy_img.exists() and legacy_img.is_dir():
                     g2 = legacy_img / "Group2"
@@ -220,6 +232,14 @@ def auto_detect_ntqq_dirs() -> list[dict[str, Any]]:
                     register(grp, f"旧版 QQ ({qq_num}) · Image\\Group (早期群图)", "legacy_group", qq_num)
                     if not (g2.exists() or c2c.exists() or grp.exists()):
                         register(legacy_img, f"旧版 QQ ({qq_num}) · Image", "legacy_qq", qq_num)
+                legacy_vid = qq_dir / "Video"
+                if legacy_vid.exists() and legacy_vid.is_dir():
+                    register(
+                        legacy_vid,
+                        f"旧版 QQ ({qq_num}) · Video 视频目录 (封面自动配对原视频)",
+                        "legacy_video",
+                        qq_num,
+                    )
         except PermissionError:
             continue
 

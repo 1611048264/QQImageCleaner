@@ -132,6 +132,12 @@ export const ExportPage: React.FC<Props> = ({
   const [writeEagleJson, setWriteEagleJson] = useState<boolean>(() =>
     typeof initPrefs.writeEagleJson === "boolean" ? initPrefs.writeEagleJson : true
   );
+  const [exportIncludeVideos, setExportIncludeVideos] = useState<boolean>(() =>
+    typeof initPrefs.exportIncludeVideos === "boolean" ? initPrefs.exportIncludeVideos : true
+  );
+  const [quarantineIncludeVideos, setQuarantineIncludeVideos] = useState<boolean>(() =>
+    typeof initPrefs.quarantineIncludeVideos === "boolean" ? initPrefs.quarantineIncludeVideos : true
+  );
   const [exportResult, setExportResult] = useState<any>(null);
 
   const [quarantineDir, setQuarantineDir] = useState(() => localStorage.getItem("qqvault_quarantine_dir") || "");
@@ -220,6 +226,8 @@ export const ExportPage: React.FC<Props> = ({
           separateNsfw,
           writeTagTxt,
           writeEagleJson,
+          exportIncludeVideos,
+          quarantineIncludeVideos,
           compMinSizeMb: compressTarget ? (savedMinSizeBeforeTargetRef.current ?? compMinSizeMb) : compMinSizeMb,
           compFormat,
           compKeepExt,
@@ -249,6 +257,8 @@ export const ExportPage: React.FC<Props> = ({
     separateNsfw,
     writeTagTxt,
     writeEagleJson,
+    exportIncludeVideos,
+    quarantineIncludeVideos,
     compressTarget,
     compMinSizeMb,
     compFormat,
@@ -407,6 +417,7 @@ export const ExportPage: React.FC<Props> = ({
           separate_nsfw: separateNsfw,
           write_tag_txt: writeTagTxt,
           write_eagle_json: writeEagleJson,
+          include_paired_videos: exportIncludeVideos,
         }),
       });
       setExportResult(res);
@@ -423,14 +434,19 @@ export const ExportPage: React.FC<Props> = ({
       alert("请先选择隔离区目录");
       return;
     }
-    if (!dryRun && !window.confirm("确认将所有标记为【待删】的图片移入隔离区吗？\n（可随时点击撤销恢复原路径，不会立即永久删除）")) {
+    const vidWarn = quarantineIncludeVideos ? "（同时将关联的配对原视频一并移入隔离区）" : "（仅移动图片本身，不动配对视频）";
+    if (!dryRun && !window.confirm(`确认将所有标记为【待删】的图片移入隔离区吗？${vidWarn}\n（可随时点击撤销恢复原路径，不会立即永久删除）`)) {
       return;
     }
     setBusy(true);
     try {
       const res = await apiFetch("/api/export/quarantine", {
         method: "POST",
-        body: JSON.stringify({ quarantine_dir: quarantineDir, dry_run: dryRun }),
+        body: JSON.stringify({
+          quarantine_dir: quarantineDir,
+          dry_run: dryRun,
+          include_paired_videos: quarantineIncludeVideos,
+        }),
       });
       setDryRunResult(res);
       if (!dryRun) loadHistory();
@@ -608,8 +624,9 @@ export const ExportPage: React.FC<Props> = ({
       } else if (isComp) {
         alert(`已恢复 ${res.restored} 张原始大图回原位（失败 ${res.failed}），数据库体积/尺寸记录已还原，空备份目录已清理。`);
       } else {
+        const vidHint = res.restored_videos > 0 ? ` + 配对视频 ${res.restored_videos} 个` : "";
         const dbHint = res.db_restored > 0 ? `，同步恢复图库记录 ${res.db_restored} 条（状态已重置为未审）` : "";
-        alert(`已恢复 ${res.restored} 个文件（失败 ${res.failed}）${dbHint}`);
+        alert(`已恢复 ${res.restored} 个图片文件${vidHint}（失败 ${res.failed}）${dbHint}`);
       }
     } catch (e: any) {
       alert(e.message);
@@ -733,6 +750,15 @@ export const ExportPage: React.FC<Props> = ({
             <input type="checkbox" checked={writeEagleJson} onChange={(e) => setWriteEagleJson(e.target.checked)} className="accent-indigo-500" />
             生成 Eagle/Billfish 兼容标签导入清单 JSON
           </label>
+          <label className="flex items-center gap-1.5" title="若保留的封面图关联了同目录/Ori 下的配对原视频（如 QQ 视频 .mp4 / Live Photo .mov），导出时自动将原视频一并归档到同位置">
+            <input
+              type="checkbox"
+              checked={exportIncludeVideos}
+              onChange={(e) => setExportIncludeVideos(e.target.checked)}
+              className="accent-cyan-500"
+            />
+            <span className="text-cyan-200">同步导出配对的原视频文件（.mp4 / .mov 等）</span>
+          </label>
         </div>
 
         <button
@@ -747,7 +773,8 @@ export const ExportPage: React.FC<Props> = ({
           <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-950/30 p-3 text-xs text-emerald-200">
             <CheckCircle2 className="h-4 w-4 shrink-0" />
             <span>
-              导出成功！普通图 {exportResult.exported_sfw} 张，NSFW 私密图 {exportResult.exported_nsfw} 张，共 {formatBytes(exportResult.total_bytes)}。清单：{exportResult.manifest_path}
+              导出成功！普通图 {exportResult.exported_sfw} 张，NSFW 私密图 {exportResult.exported_nsfw} 张
+              {exportResult.exported_videos > 0 ? `，同步导出配对原视频 ${exportResult.exported_videos} 个` : ""}，共 {formatBytes(exportResult.total_bytes)}。清单：{exportResult.manifest_path}
             </span>
           </div>
         )}
@@ -795,17 +822,46 @@ export const ExportPage: React.FC<Props> = ({
           </button>
         </div>
 
+        <label
+          className="flex cursor-pointer items-center gap-1.5 text-xs text-zinc-300"
+          title="若标记「待删」的封面图关联了配对的原视频文件（如 QQ Video 下的 .mp4），一并移入隔离区并记录到撤销清单，点撤销时连图带视频一起恢复原位"
+        >
+          <input
+            type="checkbox"
+            checked={quarantineIncludeVideos}
+            onChange={(e) => setQuarantineIncludeVideos(e.target.checked)}
+            className="accent-cyan-500"
+          />
+          <span className={quarantineIncludeVideos ? "text-cyan-200" : ""}>
+            同步隔离配对的原视频文件（支持一键撤销连带恢复）
+          </span>
+        </label>
+
         {dryRunResult && (
           <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs text-zinc-300">
             {dryRunResult.dry_run ? (
               <span>
-                预演结果：将移动 <b className="text-rose-300">{dryRunResult.would_move}</b> 张待删图片，预计释放{" "}
-                <b className="text-emerald-300">{formatBytes(dryRunResult.reclaimable_bytes)}</b> 空间。
+                预演结果：将移动 <b className="text-rose-300">{dryRunResult.would_move}</b> 张待删图片
+                {dryRunResult.would_move_videos > 0 && (
+                  <>
+                    {" "}
+                    + <b className="text-cyan-300">{dryRunResult.would_move_videos}</b> 个配对原视频 (
+                    {formatBytes(dryRunResult.reclaimable_video_bytes || 0)})
+                  </>
+                )}
+                ，预计共释放 <b className="text-emerald-300">{formatBytes(dryRunResult.reclaimable_bytes)}</b> 空间。
               </span>
             ) : (
               <span>
-                已安全移入隔离区 <b className="text-rose-300">{dryRunResult.moved_count}</b> 张（释放{" "}
-                <b className="text-emerald-300">{formatBytes(dryRunResult.reclaimed_bytes)}</b>）。确认无误后手动清空该目录即可彻底释放磁盘！
+                已安全移入隔离区 <b className="text-rose-300">{dryRunResult.moved_count}</b> 张图片
+                {dryRunResult.moved_videos > 0 && (
+                  <>
+                    {" "}
+                    + <b className="text-cyan-300">{dryRunResult.moved_videos}</b> 个配对原视频 (
+                    {formatBytes(dryRunResult.reclaimed_video_bytes || 0)})
+                  </>
+                )}
+                （共释放 <b className="text-emerald-300">{formatBytes(dryRunResult.reclaimed_bytes)}</b>）。确认无误后手动清空该目录即可彻底释放磁盘！
               </span>
             )}
           </div>

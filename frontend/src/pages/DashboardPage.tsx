@@ -181,6 +181,16 @@ export const DashboardPage: React.FC<Props> = ({ active = true, onJumpGallery, o
           </div>
           <div className="mt-2 text-2xl font-bold text-white">{(s.total_count || 0).toLocaleString()} 张</div>
           <div className="mt-1 text-xs text-zinc-400">总占用 {formatBytes(s.total_bytes || 0)} · 坏图 {s.corrupted_count || 0}</div>
+          {(s.paired_video_count || 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => onJumpGallery({ include_tags: ["attr:has_paired_video"], sort_by: "paired_video_size" })}
+              className="mt-1.5 inline-flex items-center gap-1 rounded bg-cyan-500/15 px-2 py-0.5 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/30"
+              title="点击前往图库查看所有已关联原视频的封面图（按视频体积倒序）"
+            >
+              🎬 关联原视频 {Number(s.paired_video_count).toLocaleString()} 个 ({formatBytes(s.paired_video_bytes || 0)}) →
+            </button>
+          )}
         </div>
 
         <div className="rounded-xl border border-emerald-500/20 bg-emerald-950/15 p-4">

@@ -66,6 +66,11 @@ export interface ImageItem {
   orig_file_size?: number;
   compressed_at?: number;
   compress_note?: string;
+  paired_video_path?: string;
+  paired_video_size?: number;
+  paired_video_exists?: boolean;
+  paired_video_name?: string;
+  paired_video_ext?: string;
   search_score?: number;
   cluster_sim?: number;
   tags?: TagItem[];
@@ -76,6 +81,7 @@ export const SOURCE_TYPE_LABELS: Record<string, string> = {
   ori: "NTQQ原图",
   thumb: "NTQQ缩略图",
   emoji: "NTQQ表情",
+  video_cover: "QQ视频目录",
   legacy_group2: "旧版群图Group2",
   legacy_group: "旧版群图Group",
   legacy_c2c: "旧版私聊C2C",

@@ -47,6 +47,8 @@ export const PipelinePage: React.FC<Props> = ({ active = true, job, onRefreshJob
   );
   const [pickerOpen, setPickerOpen] = useState(false);
   const [nsfwTrainerOpen, setNsfwTrainerOpen] = useState(false);
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [pairMsg, setPairMsg] = useState("");
   const [models, setModels] = useState<any[]>([]);
   const [hfMirror, setHfMirror] = useState("https://hf-mirror.com");
   const [sysInfo, setSysInfo] = useState<any>(null);
@@ -369,7 +371,31 @@ export const PipelinePage: React.FC<Props> = ({ active = true, job, onRefreshJob
           >
             重建缩略图缓存
           </button>
+          <button
+            disabled={cpuBusy || pairingBusy}
+            onClick={async () => {
+              setPairingBusy(true);
+              setPairMsg("");
+              try {
+                const res = await apiFetch("/api/videos/rescan-pairs", { method: "POST" });
+                setPairMsg(res.message || "视频配对刷新完成");
+              } catch (e: any) {
+                alert(e.message);
+              } finally {
+                setPairingBusy(false);
+              }
+            }}
+            className="rounded-lg border border-cyan-500/40 bg-cyan-600/15 px-3 py-2 text-xs text-cyan-200 hover:bg-cyan-600/30 disabled:opacity-40"
+            title="秒级扫描已有图片同目录及 QQ Video/Ori 目录，自动将封面图与对应 .mp4/.mov 原视频配对并打标 #关联原视频 与 #仅视频封面(无原片)"
+          >
+            {pairingBusy ? "正在配对原视频..." : "🎬 补全/刷新图文视频配对"}
+          </button>
         </div>
+        {pairMsg && (
+          <div className="mt-2 rounded-lg border border-cyan-500/35 bg-cyan-950/30 px-3 py-2 text-xs text-cyan-200">
+            ✓ {pairMsg}
+          </div>
+        )}
       </div>
 
       {/* Step 2: One-Pass Fused All-in-One GPU Pipeline + Individual Stage Controls */}

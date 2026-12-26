@@ -28,7 +28,7 @@ import {
   ChevronUp,
   Eye,
 } from "lucide-react";
-import { apiFetch, embeddedVideoUrl, hdrGainmapUrl, originalUrl, previewUrl, thumbUrl } from "../api";
+import { apiFetch, embeddedVideoUrl, hdrGainmapUrl, originalUrl, pairedVideoUrl, previewUrl, thumbUrl } from "../api";
 import {
   CATEGORY_LABELS,
   EDITABLE_CATEGORIES,
@@ -106,6 +106,7 @@ export const LightboxModal: React.FC<Props> = ({
   const [embeddedErr, setEmbeddedErr] = useState<string>("");
   const [copiedField, setCopiedField] = useState<string>("");
   const [showRawAi, setShowRawAi] = useState<boolean>(false);
+  const [pairedVideoErr, setPairedVideoErr] = useState<boolean>(false);
   const embedReqSeqRef = useRef<number>(0);
 
   const loadFeatureProjects = async (preferredId?: number) => {
@@ -178,6 +179,7 @@ export const LightboxModal: React.FC<Props> = ({
       setZoomScale(1);
       setPan({ x: 0, y: 0 });
       setFeatureStatusMsg("");
+      setPairedVideoErr(false);
       load(imageId);
       loadEmbeddedMeta(imageId);
     } else {
@@ -770,6 +772,11 @@ export const LightboxModal: React.FC<Props> = ({
                   </span>
                 );
               })()}
+              {detail.paired_video_path && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-cyan-500/45 bg-cyan-500/15 px-2 py-0.5 text-[11px] font-medium text-cyan-200">
+                  <Film className="h-3 w-3" /> 关联视频 {detail.paired_video_size ? formatBytes(detail.paired_video_size) : ""}
+                </span>
+              )}
               {embeddedMeta?.motion_photo?.detected && (
                 <span className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[11px] font-medium text-violet-200">
                   <Film className="h-3 w-3" /> 实况 MP4
@@ -791,6 +798,74 @@ export const LightboxModal: React.FC<Props> = ({
               {detail.nsfw_manual ? " · ✓人工" : ""}
             </span>
           </div>
+
+          {/* Paired Original Video Player Card (QQ Video Cover <-> MP4 / Live Photo HEIC <-> MOV) */}
+          {detail.paired_video_path && (
+            <div className="mt-2.5 space-y-2 rounded-lg border border-cyan-500/40 bg-cyan-950/20 p-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5 font-semibold text-cyan-200">
+                  <Film className="h-3.5 w-3.5 text-cyan-400" />
+                  配对原视频
+                  {(detail.paired_video_size || 0) > 0 && (
+                    <span className="font-mono text-[11px] text-cyan-300">
+                      ({formatBytes(detail.paired_video_size || 0)})
+                    </span>
+                  )}
+                </span>
+                {detail.paired_video_exists !== false && (
+                  <div className="flex items-center gap-1">
+                    <a
+                      href={pairedVideoUrl(detail.id)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-0.5 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-cyan-200 hover:bg-zinc-700"
+                    >
+                      <ExternalLink className="h-3 w-3" /> 新标签
+                    </a>
+                    <a
+                      href={pairedVideoUrl(detail.id, { download: true })}
+                      className="inline-flex items-center gap-0.5 rounded bg-cyan-600/85 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-cyan-500"
+                    >
+                      <Download className="h-3 w-3" /> 下载视频
+                    </a>
+                  </div>
+                )}
+              </div>
+
+              {detail.paired_video_exists === false ? (
+                <div className="rounded bg-rose-950/40 px-2 py-1.5 text-[11px] text-rose-300">
+                  配对的原视频文件已不在磁盘上（可能已被移动或删除）。
+                </div>
+              ) : pairedVideoErr ? (
+                <div className="rounded border border-amber-500/35 bg-amber-950/30 p-2 text-[11px] text-amber-200">
+                  浏览器暂不支持直接解码该视频编码（{detail.paired_video_ext || "非 MP4/WebM"} 或特殊 HEVC/音轨），请点上方「下载视频」或复制路径用本地播放器打开。
+                </div>
+              ) : (
+                <video
+                  key={`pv-${detail.id}-${detail.paired_video_path}`}
+                  src={pairedVideoUrl(detail.id)}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  onError={() => setPairedVideoErr(true)}
+                  className="max-h-60 w-full rounded border border-cyan-500/25 bg-black"
+                />
+              )}
+
+              <div className="flex items-start justify-between gap-1.5 rounded bg-zinc-950/80 px-2 py-1 text-[10px]">
+                <span className="min-w-0 flex-1 break-all font-mono text-zinc-400" title={detail.paired_video_path}>
+                  {detail.paired_video_path}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => copyTextField("paired_vid_path", detail.paired_video_path || "")}
+                  className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[9px] text-zinc-300 hover:bg-zinc-700"
+                >
+                  {copiedField === "paired_vid_path" ? "已复制" : "复制路径"}
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Compression Skip / Trial Context Banner when opened from ExportPage */}
           {skipContext && (
@@ -1538,6 +1613,10 @@ export const LightboxModal: React.FC<Props> = ({
                         ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
                         : t.name === "quality:high_density" || t.name === "quality:ultra_detail" || t.name === "quality:compact_dense"
                         ? "border-amber-400/50 bg-amber-500/15 text-amber-200 font-medium"
+                        : t.name === "attr:has_paired_video"
+                        ? "border-cyan-400/50 bg-cyan-500/15 text-cyan-200 font-medium"
+                        : t.name === "attr:video_cover_orphan"
+                        ? "border-zinc-500/50 bg-zinc-800 text-zinc-300"
                         : t.name === "attr:motion_photo" || t.name === "attr:hdr_gainmap" || t.name === "attr:ai_generated"
                         ? "border-violet-400/50 bg-violet-500/15 text-violet-200"
                         : "border-zinc-700 bg-zinc-900 text-zinc-300"

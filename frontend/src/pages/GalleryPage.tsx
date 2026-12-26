@@ -934,6 +934,8 @@ export const GalleryPage: React.FC<Props> = ({
               {(
                 [
                   ["quality:high_density", "★ 真高信息量(难压)", "bg-amber-600 text-white", "text-amber-300"],
+                  ["attr:has_paired_video", "🎬 关联原视频", "bg-cyan-600 text-white", "text-cyan-300"],
+                  ["attr:video_cover_orphan", "🎞️ 仅封面(无原片)", "bg-zinc-600 text-white", "text-zinc-300"],
                   ["attr:motion_photo", "🎬 实况动态照", "bg-violet-600 text-white", "text-violet-300"],
                   ["attr:hdr_gainmap", "☀️ HDR增益图", "bg-orange-600 text-white", "text-orange-300"],
                   ["attr:ai_generated", "🤖 含AI绘图参数", "bg-fuchsia-600 text-white", "text-fuchsia-300"],
@@ -1828,6 +1830,7 @@ export const GalleryPage: React.FC<Props> = ({
               <option value="aesthetic_score">美观度（好看优先）</option>
               <option value="info_score">信息量分</option>
               <option value="file_size">文件体积（当前）</option>
+              <option value="paired_video_size">配对原视频体积（大视频优先）</option>
               <option value="orig_file_size">压缩前体积（原始大小）</option>
               <option value="saved_bytes">压缩节省体积（省最多优先）</option>
               <option value="real_ext">按真实图片格式分组</option>
@@ -1942,6 +1945,14 @@ export const GalleryPage: React.FC<Props> = ({
                                   title="与当前相似簇中心向量的余弦相似度（越低越可能是混入异类）"
                                 >
                                   似 {(img.cluster_sim * 100).toFixed(0)}%
+                                </span>
+                              )}
+                              {img.paired_video_path && (
+                                <span
+                                  className="rounded bg-cyan-600/90 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white"
+                                  title={`已关联原视频：${img.paired_video_path} (${formatBytes(img.paired_video_size || 0)})`}
+                                >
+                                  🎬 {formatBytes(img.paired_video_size || 0)}
                                 </span>
                               )}
                               {img.compressed === 1 && (() => {

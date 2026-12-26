@@ -20,12 +20,14 @@ from backend.config import AppConfig
 from backend.memory_guard import trim_process_memory
 from backend.pipeline.metrics import ImageAnalysisResult, analyze_image_file, hamming_distance64
 from backend.pipeline.ntqq import normalize_ntqq_stem, parse_ntqq_path_info
+from backend.pipeline.video_pairing import pair_images_with_videos
 from backend.storage.database import STAGE_SCANNED, Database
 from backend.storage.thumb_store import ThumbStore
 
 SKIP_EXTENSIONS = {
     ".db", ".db-wal", ".db-shm", ".sqlite", ".json", ".xml", ".txt", ".log",
     ".ini", ".cfg", ".dat", ".gft", ".m4a", ".mp4", ".mov", ".avi", ".mkv",
+    ".webm", ".m4v", ".flv", ".ts", ".wmv", ".3gp", ".rmvb",
     ".mp3", ".amr", ".silk", ".wav", ".zip", ".rar", ".7z", ".exe", ".dll",
     ".tmp", ".bak", ".lnk", ".url",
 }
@@ -307,14 +309,23 @@ def run_scan_pipeline(
     trim_process_memory(db, trim_working_set=True)
 
     dedup_stats = {"groups": 0, "duplicate_files": 0}
+    video_pair_stats: dict[str, Any] = {"paired_count": 0, "paired_total_bytes": 0, "orphan_cover_count": 0}
     if not (stop_event and stop_event.is_set()):
         if on_progress:
             on_progress({"stage": "dedup", "message": "正在执行精确哈希 + 精准感知哈希去重分组...", "done": total, "total": total})
         dedup_stats = run_dedup_grouping(
             db, thumbs=thumbs, hamming_threshold=cfg.phash_hamming_threshold, on_progress=on_progress
         )
+        if on_progress:
+            on_progress({"stage": "video_pair", "message": "正在自动配对目录内的原视频与封面图...", "done": total, "total": total})
+        video_pair_stats = pair_images_with_videos(db, extra_roots=root_dirs)
 
     elapsed = round(time.time() - t0, 2)
+    vp_note = (
+        f" · 关联原视频 {video_pair_stats['paired_count']:,} 个"
+        if video_pair_stats.get("paired_count", 0) > 0
+        else ""
+    )
     return {
         "discovered": discovered_count,
         "skipped_thumbs": skipped_thumbs,
@@ -322,7 +333,9 @@ def run_scan_pipeline(
         "newly_inserted": inserted,
         "corrupted": corrupted,
         "dedup": dedup_stats,
+        "video_pairing": video_pair_stats,
         "elapsed_sec": elapsed,
+        "message": f"扫描完成 ({elapsed}s)：新增 {inserted:,} 张（已存在跳过 {skipped_existing:,} · 跳过缩略图 {skipped_thumbs:,}）{vp_note}",
     }
 
 

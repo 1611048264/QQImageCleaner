@@ -282,6 +282,8 @@ class Database:
                 ("orig_file_size", "INTEGER NOT NULL DEFAULT 0"),
                 ("compressed_at", "REAL NOT NULL DEFAULT 0"),
                 ("compress_note", "TEXT NOT NULL DEFAULT ''"),
+                ("paired_video_path", "TEXT NOT NULL DEFAULT ''"),
+                ("paired_video_size", "INTEGER NOT NULL DEFAULT 0"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -289,6 +291,7 @@ class Database:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_images_compressed ON images(compressed)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_images_orig_size ON images(orig_file_size DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_images_real_ext ON images(real_ext)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_images_paired_video_size ON images(paired_video_size DESC)")
             # Auto-heal static high-res camera MPO JPEGs / TIFFs previously mis-flagged as animated due to n_frames > 1
             conn.execute(
                 """
@@ -456,6 +459,7 @@ class Database:
         formats: list[str] | None = None,
         ext_mismatch: bool = False,
         compress_mode: str | None = None,  # all | compressed | uncompressed
+        video_pair_mode: str | None = None,  # all | paired | orphan_cover | none
         ocr_query: str | None = None,
         preset: str | None = None,
         candidate_scores: dict[int, float] | None = None,
@@ -626,6 +630,14 @@ class Database:
             where.append("i.compressed = 1")
         elif compress_mode == "uncompressed":
             where.append("i.compressed = 0")
+        if video_pair_mode == "paired":
+            where.append("i.paired_video_path != ''")
+        elif video_pair_mode == "orphan_cover":
+            where.append(
+                "i.paired_video_path = '' AND EXISTS (SELECT 1 FROM image_tags it JOIN tags t ON t.id = it.tag_id WHERE it.image_id = i.id AND t.name = 'attr:video_cover_orphan')"
+            )
+        elif video_pair_mode == "none":
+            where.append("i.paired_video_path = ''")
 
         # Tag boolean filtering
         if include_tags:
@@ -690,6 +702,7 @@ class Database:
             "info_score": "i.info_score",
             "aesthetic_score": "i.aesthetic_score",
             "file_size": "i.file_size",
+            "paired_video_size": "i.paired_video_size",
             "orig_file_size": orig_size_expr,
             "saved_bytes": saved_bytes_expr,
             "compressed_at": "i.compressed_at",
@@ -861,6 +874,16 @@ class Database:
                 (image_id,),
             ).fetchone()
             item["category_manual"] = cat_man_row is not None
+            vp_str = str(item.get("paired_video_path") or "")
+            if vp_str:
+                vp_obj = Path(vp_str)
+                item["paired_video_exists"] = vp_obj.is_file()
+                item["paired_video_name"] = vp_obj.name
+                item["paired_video_ext"] = vp_obj.suffix.lower()
+            else:
+                item["paired_video_exists"] = False
+                item["paired_video_name"] = ""
+                item["paired_video_ext"] = ""
             return item
 
     def get_manual_nsfw_ids(self) -> set[int]:
@@ -1253,6 +1276,7 @@ class Database:
         ext_mismatch: bool = False,
         preset: str | None = None,
         compress_mode: str | None = None,
+        video_pair_mode: str | None = None,
         ocr_query: str | None = None,
     ) -> list[int]:
         """Return all alive image IDs matching Gallery filters (used for bulk dimension/filter classification)."""
@@ -1293,6 +1317,7 @@ class Database:
             ext_mismatch=ext_mismatch,
             preset=preset,
             compress_mode=compress_mode,
+            video_pair_mode=video_pair_mode,
             ocr_query=ocr_query,
             ids_only=True,
         )
@@ -1370,7 +1395,9 @@ class Database:
                     SUM(CASE WHEN (stage_flags & ?) != 0 THEN 1 ELSE 0 END) AS wd14_count,
                     SUM(CASE WHEN (stage_flags & ?) != 0 THEN 1 ELSE 0 END) AS nsfw3d_count,
                     SUM(CASE WHEN (stage_flags & ?) != 0 THEN 1 ELSE 0 END) AS ocr_count,
-                    SUM(CASE WHEN cluster_id >= 0 THEN 1 ELSE 0 END) AS clustered_count
+                    SUM(CASE WHEN cluster_id >= 0 THEN 1 ELSE 0 END) AS clustered_count,
+                    SUM(CASE WHEN paired_video_path != '' AND corrupted=0 THEN 1 ELSE 0 END) AS paired_video_count,
+                    COALESCE(SUM(CASE WHEN paired_video_path != '' AND corrupted=0 THEN paired_video_size ELSE 0 END), 0) AS paired_video_bytes
                 FROM images
                 """,
                 (STAGE_EMBEDDED, STAGE_WD14, STAGE_NSFW3D, STAGE_OCR),

@@ -20,7 +20,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
@@ -91,6 +91,7 @@ from backend.pipeline.exporter import (
 )
 from backend.pipeline.models_registry import download_model, is_model_ready, list_models_status
 from backend.pipeline.ntqq import auto_detect_ntqq_dirs, browse_remote_dirs
+from backend.pipeline.video_pairing import VIDEO_MIME_MAP, pair_images_with_videos
 from backend.pipeline.nsfw_trainer import (
     get_calibration_samples,
     get_nsfw_trainer_status,
@@ -433,6 +434,7 @@ class ImageQueryReq(BaseModel):
     formats: list[str] | None = None
     ext_mismatch: bool = False
     compress_mode: str | None = None  # all | compressed | uncompressed
+    video_pair_mode: str | None = None  # all | paired | orphan_cover | none
     ocr_query: str | None = None
     semantic_query: str | None = None
     semantic_top_k: int = 600
@@ -623,6 +625,7 @@ class BatchCategoryFilterReq(BaseModel):
     ext_mismatch: bool = False
     preset: str | None = None
     compress_mode: str | None = None
+    video_pair_mode: str | None = None
     ocr_query: str | None = None
 
 
@@ -663,11 +666,13 @@ class ExportKeepReq(BaseModel):
     write_eagle_json: bool = True
     separate_nsfw: bool = True
     only_primary_dup: bool = True
+    include_paired_videos: bool = True
 
 
 class QuarantineReq(BaseModel):
     quarantine_dir: str
     dry_run: bool = True
+    include_paired_videos: bool = True
 
 
 class UndoReq(BaseModel):
@@ -971,6 +976,7 @@ def query_images(req: ImageQueryReq) -> dict[str, Any]:
         formats=req.formats,
         ext_mismatch=req.ext_mismatch,
         compress_mode=req.compress_mode,
+        video_pair_mode=req.video_pair_mode,
         ocr_query=req.ocr_query,
         preset=req.preset,
         candidate_scores=candidate_scores,
@@ -1399,6 +1405,93 @@ def get_image_hdr_gainmap(
     )
 
 
+def _iter_file_range(path: Path, start: int, length: int, chunk_size: int = 1024 * 1024):
+    with open(path, "rb") as f:
+        f.seek(start)
+        remaining = length
+        while remaining > 0:
+            data = f.read(min(chunk_size, remaining))
+            if not data:
+                break
+            remaining -= len(data)
+            yield data
+
+
+@app.get("/api/images/{image_id}/paired-video")
+def get_image_paired_video(
+    image_id: int,
+    request: Request,
+    download: bool = Query(default=False),
+) -> Response:
+    """Stream (chunked HTTP Range 206, zero large RAM buffer) or download the paired original video file."""
+    db, _, _ = ctx.ensure_ready()
+    detail = db.get_image_detail(image_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="图片不存在")
+    vp_str = str(detail.get("paired_video_path") or "")
+    if not vp_str:
+        raise HTTPException(status_code=404, detail="该图片没有关联的配对原视频")
+    vpath = Path(vp_str)
+    if not vpath.is_file():
+        raise HTTPException(status_code=404, detail="配对原视频文件已不存在于磁盘")
+
+    ext = vpath.suffix.lower()
+    media_type = VIDEO_MIME_MAP.get(ext) or mimetypes.guess_type(vpath.name)[0] or "application/octet-stream"
+    size = int(vpath.stat().st_size)
+    encoded_name = urllib.parse.quote(vpath.name)
+    disp = f'attachment; filename="video_{image_id}{ext or ".mp4"}"; filename*=UTF-8\'\'{encoded_name}' if download else "inline"
+
+    range_hdr = request.headers.get("range")
+    if range_hdr and not download and range_hdr.lower().startswith("bytes="):
+        spec = range_hdr[6:].split(",", 1)[0].strip()
+        start_s, _, end_s = spec.partition("-")
+        try:
+            if start_s == "":
+                suffix_len = int(end_s)
+                start = max(0, size - suffix_len)
+                end = size - 1
+            else:
+                start = max(0, int(start_s))
+                end = min(size - 1, int(end_s)) if end_s else (size - 1)
+        except ValueError:
+            start, end = 0, size - 1
+        if start >= size or start > end:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+        length = end - start + 1
+        return StreamingResponse(
+            _iter_file_range(vpath, start, length),
+            status_code=206,
+            media_type=media_type,
+            headers={
+                "Content-Range": f"bytes {start}-{end}/{size}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(length),
+                "Content-Disposition": disp,
+                "Cache-Control": "private, max-age=3600",
+            },
+        )
+
+    return StreamingResponse(
+        _iter_file_range(vpath, 0, size),
+        status_code=200,
+        media_type=media_type,
+        headers={
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(size),
+            "Content-Disposition": disp,
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
+
+
+@app.post("/api/videos/rescan-pairs")
+def api_rescan_video_pairs() -> dict[str, Any]:
+    """Scan existing image folders and sibling QQ Video/Ori folders to pair covers with original video files."""
+    db, _, _ = ctx.ensure_ready()
+    res = pair_images_with_videos(db)
+    return {"ok": True, **res}
+
+
 @app.post("/api/images/batch-status")
 def api_batch_status(req: BatchStatusReq) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
@@ -1751,6 +1844,7 @@ def api_batch_category_by_filter(req: BatchCategoryFilterReq) -> dict[str, Any]:
         ext_mismatch=req.ext_mismatch,
         preset=req.preset,
         compress_mode=req.compress_mode,
+        video_pair_mode=req.video_pair_mode,
         ocr_query=req.ocr_query,
     )
     if not ids:
@@ -2492,6 +2586,7 @@ def api_export_keep(req: ExportKeepReq) -> dict[str, Any]:
         write_eagle_json=req.write_eagle_json,
         separate_nsfw=req.separate_nsfw,
         only_primary_dup=req.only_primary_dup,
+        include_paired_videos=req.include_paired_videos,
     )
 
 
@@ -2501,7 +2596,12 @@ def api_quarantine(req: QuarantineReq) -> dict[str, Any]:
     if not req.quarantine_dir.strip():
         raise HTTPException(status_code=400, detail="请指定隔离区目录")
     update_config({"default_quarantine_dir": req.quarantine_dir.strip()})
-    return quarantine_trash_images(db, quarantine_dir=req.quarantine_dir, dry_run=req.dry_run)
+    return quarantine_trash_images(
+        db,
+        quarantine_dir=req.quarantine_dir,
+        dry_run=req.dry_run,
+        include_paired_videos=req.include_paired_videos,
+    )
 
 
 def _resolve_compress_target_ids(db: Database, req: CompressReq) -> list[int] | None:
@@ -2544,6 +2644,7 @@ def _resolve_compress_target_ids(db: Database, req: CompressReq) -> list[int] | 
             ext_mismatch=bool(gf.get("ext_mismatch", False)),
             preset=gf.get("preset"),
             compress_mode=gf.get("compress_mode"),
+            video_pair_mode=gf.get("video_pair_mode"),
             ocr_query=gf.get("ocr_query"),
         )
     return None

@@ -83,6 +83,12 @@ export function hdrGainmapUrl(id: number, opts?: { download?: boolean }): string
   return buildMediaUrl(`/api/images/${id}/hdr-gainmap`, extra);
 }
 
+export function pairedVideoUrl(id: number, opts?: { download?: boolean }): string {
+  const extra: Record<string, string> = {};
+  if (opts?.download) extra.download = "true";
+  return buildMediaUrl(`/api/images/${id}/paired-video`, extra);
+}
+
 export function sampleItemImgUrl(itemId: number): string {
   return buildMediaUrl(`/api/samples/items/${itemId}/image`);
 }
