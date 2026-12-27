@@ -362,6 +362,7 @@ export const GalleryPage: React.FC<Props> = ({
     if (userStatus !== "all") parts.push(`状态:${STATUS_LABELS[userStatus]?.label || userStatus}`);
     if (categories.length) parts.push(`大类:${categories.map((c) => CATEGORY_LABELS[c] || c).join("/")}`);
     if (includeTags.length) parts.push(`含Tag:${includeTags.slice(0, 3).join(",")}`);
+    if (excludeTags.length) parts.push(`排除Tag:${excludeTags.slice(0, 3).join(",")}`);
     if (minSizeKb !== "") parts.push(`≥${minSizeKb}KB`);
     if (maxSizeKb !== "") parts.push(`≤${maxSizeKb}KB`);
     if (minWidth !== "" || maxWidth !== "" || minHeight !== "" || maxHeight !== "") parts.push("自定义尺寸");
@@ -390,6 +391,7 @@ export const GalleryPage: React.FC<Props> = ({
     if (userStatus !== "all") parts.push(`状态:${STATUS_LABELS[userStatus]?.label || userStatus}`);
     if (categories.length) parts.push(`大类:${categories.map((c) => CATEGORY_LABELS[c] || c).join("/")}`);
     if (includeTags.length) parts.push(`含Tag:${includeTags.slice(0, 3).join(",")}`);
+    if (excludeTags.length) parts.push(`排除Tag:${excludeTags.slice(0, 3).join(",")}`);
     if (minSizeKb !== "") parts.push(`≥${minSizeKb}KB`);
     if (maxSizeKb !== "") parts.push(`≤${maxSizeKb}KB`);
     if (minWidth !== "" || maxWidth !== "" || minHeight !== "" || maxHeight !== "") parts.push("自定义尺寸");
@@ -1062,9 +1064,11 @@ export const GalleryPage: React.FC<Props> = ({
               </button>
             ))}
           </div>
-          {/* Quick Special Media & High-Information Density Tag Pills */}
+          {/* Quick Special Media & High-Information Density Tag Pills (3-State: Include -> Exclude -> Clear, Right-click = Exclude) */}
           <div className="mt-2 space-y-1">
-            <div className="text-[10px] text-zinc-500">品质 & 特殊介质快筛（Tag）：</div>
+            <div className="flex items-center justify-between text-[10px] text-zinc-500">
+              <span>品质 & 特殊介质快筛（单击:含→排→关 · 右键:排除）</span>
+            </div>
             <div className="flex flex-wrap gap-1">
               {(
                 [
@@ -1076,17 +1080,51 @@ export const GalleryPage: React.FC<Props> = ({
                   ["attr:ai_generated", "🤖 含AI绘图参数", "bg-fuchsia-600 text-white", "text-fuchsia-300"],
                 ] as const
               ).map(([tagKey, lbl, activeCls, idleText]) => {
-                const active = includeTags.includes(tagKey);
+                const isInc = includeTags.includes(tagKey);
+                const isExc = excludeTags.includes(tagKey);
+                const cycleTriState = () => {
+                  if (!isInc && !isExc) {
+                    setIncludeTags((prev) => (prev.includes(tagKey) ? prev : [...prev, tagKey]));
+                  } else if (isInc) {
+                    setIncludeTags((prev) => prev.filter((x) => x !== tagKey));
+                    setExcludeTags((prev) => (prev.includes(tagKey) ? prev : [...prev, tagKey]));
+                  } else {
+                    setExcludeTags((prev) => prev.filter((x) => x !== tagKey));
+                  }
+                  setPage(1);
+                };
+                const toggleExcludeDirect = (e: React.MouseEvent) => {
+                  e.preventDefault();
+                  if (isExc) {
+                    setExcludeTags((prev) => prev.filter((x) => x !== tagKey));
+                  } else {
+                    setIncludeTags((prev) => prev.filter((x) => x !== tagKey));
+                    setExcludeTags((prev) => (prev.includes(tagKey) ? prev : [...prev, tagKey]));
+                  }
+                  setPage(1);
+                };
                 return (
                   <button
                     key={tagKey}
                     type="button"
-                    onClick={() => toggleArr(includeTags, setIncludeTags, tagKey)}
+                    onClick={cycleTriState}
+                    onContextMenu={toggleExcludeDirect}
+                    title={
+                      isInc
+                        ? `当前：仅包含（再点切为「排除」，右键直接排除）`
+                        : isExc
+                        ? `当前：已排除此标签（再点或右键取消）`
+                        : `单击：仅包含 · 再点：排除 · 右键：直接排除`
+                    }
                     className={`rounded px-2 py-0.5 text-[10px] transition ${
-                      active ? `${activeCls} font-medium` : `bg-zinc-900 ${idleText} hover:bg-zinc-800`
+                      isInc
+                        ? `${activeCls} font-medium`
+                        : isExc
+                        ? "bg-rose-600/90 font-medium text-white line-through decoration-rose-200/80"
+                        : `bg-zinc-900 ${idleText} hover:bg-zinc-800`
                     }`}
                   >
-                    {lbl}
+                    {isExc ? `✕ 排·${lbl}` : isInc ? `+ ${lbl}` : lbl}
                   </button>
                 );
               })}
