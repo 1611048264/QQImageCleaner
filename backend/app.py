@@ -87,6 +87,7 @@ from backend.pipeline.embedded_inspector import (
 from backend.pipeline.exporter import (
     export_kept_images,
     quarantine_trash_images,
+    restore_exported_batch,
     undo_quarantine_batch,
 )
 from backend.pipeline.models_registry import download_model, is_model_ready, list_models_status
@@ -662,9 +663,9 @@ class ExportKeepReq(BaseModel):
     nsfw_dir: str = ""
     transfer_mode: str = "hardlink"
     include_status: str = "keep"
-    write_tag_txt: bool = True
-    write_eagle_json: bool = True
-    separate_nsfw: bool = True
+    write_tag_txt: bool = False
+    write_eagle_json: bool = False
+    separate_nsfw: bool = False
     only_primary_dup: bool = True
     include_paired_videos: bool = True
 
@@ -2570,24 +2571,27 @@ def api_export_keep(req: ExportKeepReq) -> dict[str, Any]:
     db, _, _ = ctx.ensure_ready()
     if not req.sfw_dir.strip():
         raise HTTPException(status_code=400, detail="请指定导出目录")
-    update_config(
-        {
-            "default_sfw_export_dir": req.sfw_dir.strip(),
-            "default_nsfw_export_dir": req.nsfw_dir.strip(),
-        }
-    )
+    update_config({"default_sfw_export_dir": req.sfw_dir.strip()})
     return export_kept_images(
         db,
         sfw_dir=req.sfw_dir,
-        nsfw_dir=req.nsfw_dir,
         transfer_mode=req.transfer_mode,
         include_status=req.include_status,
         write_tag_txt=req.write_tag_txt,
         write_eagle_json=req.write_eagle_json,
-        separate_nsfw=req.separate_nsfw,
+        separate_nsfw=False,
         only_primary_dup=req.only_primary_dup,
         include_paired_videos=req.include_paired_videos,
     )
+
+
+@app.post("/api/export/restore")
+def api_restore_exported(req: UndoReq) -> dict[str, Any]:
+    """Copy any missing original files from a keep_batch_* export back to their original paths."""
+    try:
+        return {"ok": True, **restore_exported_batch(req.manifest_path)}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post("/api/export/quarantine")

@@ -53,21 +53,23 @@ def export_kept_images(
     nsfw_dir: str = "",
     transfer_mode: str = "hardlink",  # hardlink | copy
     include_status: str = "keep",
-    write_tag_txt: bool = True,
-    write_eagle_json: bool = True,
-    separate_nsfw: bool = True,
+    write_tag_txt: bool = False,
+    write_eagle_json: bool = False,
+    separate_nsfw: bool = False,
     only_primary_dup: bool = True,
     include_paired_videos: bool = True,
 ) -> dict[str, Any]:
     """
-    Export curated images into strictly separated SFW and NSFW archive trees,
-    fixing NTQQ broken extensions automatically and optionally emitting tag sidecars.
+    Export curated kept images into a unified timestamped `keep_batch_*` folder
+    mirroring the exact original drive-stripped directory structure & filenames
+    (identical to Quarantine layout, with no SFW/NSFW separation), plus an
+    `undo_manifest.json` so files & paired videos can be cleanly restored anytime.
     """
-    sfw_root = Path(sfw_dir).resolve()
-    sfw_root.mkdir(parents=True, exist_ok=True)
-    nsfw_root = Path(nsfw_dir).resolve() if nsfw_dir.strip() else (sfw_root / "Archive_NSFW")
-    if separate_nsfw:
-        nsfw_root.mkdir(parents=True, exist_ok=True)
+    _ = (nsfw_dir, separate_nsfw)  # Deprecated SFW/NSFW separation kept in signature for backwards compatibility
+    export_root = Path(sfw_dir).resolve()
+    export_root.mkdir(parents=True, exist_ok=True)
+    ts_label = time.strftime("%Y%m%d_%H%M%S")
+    batch_dir = export_root / f"keep_batch_{ts_label}"
 
     where = ["corrupted = 0", "user_status = ?"]
     if only_primary_dup:
@@ -95,6 +97,7 @@ def export_kept_images(
             for tr in trows:
                 tags_by_img.setdefault(int(tr["image_id"]), []).append(dict(tr))
 
+    exported_count = 0
     exported_sfw = 0
     exported_nsfw = 0
     exported_videos = 0
@@ -102,6 +105,9 @@ def export_kept_images(
     total_bytes = 0
     exported_video_srcs: set[str] = set()
     manifest_records: list[dict[str, Any]] = []
+
+    if rows:
+        batch_dir.mkdir(parents=True, exist_ok=True)
 
     for r in rows:
         src = Path(r["path"])
@@ -112,43 +118,32 @@ def export_kept_images(
         img_id = int(r["id"])
         rating = r["nsfw_rating"] or "general"
         is_nsfw = rating in ("questionable", "explicit")
-        real_ext = r["real_ext"] or src.suffix or ".jpg"
-        if not real_ext.startswith("."):
-            real_ext = "." + real_ext
-        stem = src.stem
-        out_name = f"{stem}{real_ext}"
-
         img_tags = tags_by_img.get(img_id, [])
-        month_seg = _safe_folder_name(r["rel_month"] or "unknown_date")
 
-        if separate_nsfw and is_nsfw:
-            medium_seg = _safe_folder_name(r["nsfw_medium"] or "mixed")
-            rating_seg = _safe_folder_name(rating)
-            # Group by character tag if detected, else month
-            char_tag = next((t["zh_name"] for t in img_tags if t["namespace"] == "char"), None)
-            leaf_seg = _safe_folder_name(char_tag) if char_tag else month_seg
-            dest = _unique_dest(nsfw_root / medium_seg / rating_seg / leaf_seg / out_name)
-            exported_nsfw += 1
-        else:
-            cat_seg = _safe_folder_name(r["primary_category"] or "uncategorized")
-            dest = _unique_dest(sfw_root / "Archive_SFW" / cat_seg / month_seg / out_name)
-            exported_sfw += 1
-
+        # Mirror exact original drive-stripped relative directory & filename (identical to Quarantine!)
+        rel = Path(*src.parts[1:]) if len(src.parts) > 1 else Path(src.name)
+        dest = _unique_dest(batch_dir / rel)
         actual_mode = _transfer_file(src, dest, mode=transfer_mode)
         total_bytes += int(r["file_size"])
+        exported_count += 1
+        if is_nsfw:
+            exported_nsfw += 1
+        else:
+            exported_sfw += 1
 
-        # Optionally transfer paired original video file right beside the exported cover image
-        paired_video_dest_str = ""
+        # Mirror paired original video at its own exact original relative directory & filename
+        paired_vid_rec: dict[str, str] | None = None
         paired_video_src_str = str(r["paired_video_path"] or "") if "paired_video_path" in r.keys() else ""
         if include_paired_videos and paired_video_src_str:
             vsrc = Path(paired_video_src_str)
             vkey = str(vsrc).lower()
             if vsrc.is_file() and vkey not in exported_video_srcs:
                 exported_video_srcs.add(vkey)
-                vdest = _unique_dest(dest.with_suffix(vsrc.suffix or ".mp4"))
+                vrel = Path(*vsrc.parts[1:]) if len(vsrc.parts) > 1 else Path(vsrc.name)
+                vdest = _unique_dest(batch_dir / vrel)
                 try:
                     _transfer_file(vsrc, vdest, mode=transfer_mode)
-                    paired_video_dest_str = str(vdest)
+                    paired_vid_rec = {"src": str(vsrc), "dest": str(vdest)}
                     exported_videos += 1
                     total_bytes += int(vsrc.stat().st_size)
                 except Exception:
@@ -158,34 +153,56 @@ def export_kept_images(
         tag_list_en = [t["name"] for t in img_tags]
 
         if write_tag_txt and tag_list_zh:
-            dest.with_suffix(".txt").write_text(", ".join(tag_list_zh), encoding="utf-8")
+            dest.with_name(f"{dest.name}.txt").write_text(", ".join(tag_list_zh), encoding="utf-8")
 
-        manifest_records.append(
-            {
-                "id": img_id,
-                "src": str(src),
-                "dest": str(dest),
-                "paired_video_src": paired_video_src_str if paired_video_dest_str else "",
-                "paired_video_dest": paired_video_dest_str,
-                "mode": actual_mode,
-                "is_nsfw": is_nsfw,
-                "nsfw_rating": rating,
-                "category": r["primary_category"],
-                "info_score": r["info_score"],
-                "aesthetic_score": r["aesthetic_score"],
-                "tags_zh": tag_list_zh,
-                "tags_en": tag_list_en,
-            }
-        )
+        rec: dict[str, Any] = {
+            "id": img_id,
+            "src": str(src),
+            "dest": str(dest),
+            "mode": actual_mode,
+            "is_nsfw": is_nsfw,
+            "nsfw_rating": rating,
+            "category": r["primary_category"],
+            "info_score": r["info_score"],
+            "aesthetic_score": r["aesthetic_score"],
+            "tags_zh": tag_list_zh,
+            "tags_en": tag_list_en,
+        }
+        if paired_vid_rec is not None:
+            rec["paired_video"] = paired_vid_rec
+            rec["paired_video_src"] = paired_vid_rec["src"]
+            rec["paired_video_dest"] = paired_vid_rec["dest"]
+        manifest_records.append(rec)
 
-    ts_label = time.strftime("%Y%m%d_%H%M%S")
-    manifest_path = sfw_root / f"export_manifest_{ts_label}.json"
+    if not manifest_records:
+        try:
+            if batch_dir.exists():
+                batch_dir.rmdir()
+        except OSError:
+            pass
+        return {
+            "exported_count": 0,
+            "exported_sfw": 0,
+            "exported_nsfw": 0,
+            "exported_videos": 0,
+            "missing_src": missing_src,
+            "total_bytes": 0,
+            "batch_dir": "",
+            "manifest_path": "",
+        }
+
+    manifest_path = batch_dir / "undo_manifest.json"
     manifest_path.write_text(
         json.dumps(
             {
+                "kind": "export_keep",
+                "created_at": time.time(),
                 "exported_at": time.time(),
+                "transfer_mode": transfer_mode,
+                "exported_count": exported_count,
                 "sfw_count": exported_sfw,
                 "nsfw_count": exported_nsfw,
+                "video_count": exported_videos,
                 "missing_src": missing_src,
                 "total_bytes": total_bytes,
                 "items": manifest_records,
@@ -197,7 +214,7 @@ def export_kept_images(
     )
 
     if write_eagle_json:
-        eagle_path = sfw_root / f"eagle_tags_import_{ts_label}.json"
+        eagle_path = batch_dir / f"eagle_tags_import_{ts_label}.json"
         eagle_payload = [
             {
                 "path": rec["dest"],
@@ -216,8 +233,8 @@ def export_kept_images(
             """,
             (
                 f"export_{transfer_mode}",
-                str(sfw_root),
-                exported_sfw + exported_nsfw,
+                str(batch_dir),
+                exported_count,
                 total_bytes,
                 str(manifest_path),
                 time.time(),
@@ -225,12 +242,79 @@ def export_kept_images(
         )
 
     return {
+        "exported_count": exported_count,
         "exported_sfw": exported_sfw,
         "exported_nsfw": exported_nsfw,
         "exported_videos": exported_videos,
         "missing_src": missing_src,
         "total_bytes": total_bytes,
+        "batch_dir": str(batch_dir),
         "manifest_path": str(manifest_path),
+    }
+
+
+def restore_exported_batch(manifest_path: str) -> dict[str, Any]:
+    """
+    Non-destructively copy any missing original images & paired videos from an exported
+    `keep_batch_*` archive back to their exact original paths recorded in `undo_manifest.json`.
+    Never overwrites files that still exist at their original location and keeps the exported archive intact.
+    """
+    mpath = Path(manifest_path) if manifest_path else None
+    if mpath is None or not mpath.is_file():
+        raise FileNotFoundError("导出清单文件不存在或已被移除")
+
+    data = json.loads(mpath.read_text(encoding="utf-8"))
+    items = data.get("items", [])
+    restored = 0
+    restored_videos = 0
+    already_exists = 0
+    missing_backup = 0
+    failed = 0
+
+    for item in items:
+        src = Path(item["src"])
+        dest = Path(item["dest"])
+        if src.exists():
+            already_exists += 1
+        elif not dest.exists():
+            missing_backup += 1
+        else:
+            try:
+                src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dest, src)
+                restored += 1
+            except Exception:
+                failed += 1
+
+        pv = item.get("paired_video")
+        if not isinstance(pv, dict) and item.get("paired_video_src") and item.get("paired_video_dest"):
+            pv = {"src": item["paired_video_src"], "dest": item["paired_video_dest"]}
+        if isinstance(pv, dict) and pv.get("src") and pv.get("dest"):
+            vsrc = Path(str(pv["src"]))
+            vdest = Path(str(pv["dest"]))
+            if not vsrc.exists() and vdest.exists():
+                try:
+                    vsrc.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(vdest, vsrc)
+                    restored_videos += 1
+                except Exception:
+                    failed += 1
+
+    msg = (
+        f"已还原缺失原文件：图片 {restored:,} 张"
+        + (f" + 配对视频 {restored_videos:,} 个" if restored_videos > 0 else "")
+        + (f"，原位已存在跳过 {already_exists:,} 张" if already_exists > 0 else "")
+        + (f"，归档文件缺失 {missing_backup:,} 张" if missing_backup > 0 else "")
+        + (f"，失败 {failed:,} 个" if failed > 0 else "")
+        + "（导出归档备份本身完整保留）"
+    )
+    return {
+        "restored": restored,
+        "restored_videos": restored_videos,
+        "already_exists": already_exists,
+        "missing_backup": missing_backup,
+        "failed": failed,
+        "message": msg,
     }
 
 

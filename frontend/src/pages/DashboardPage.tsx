@@ -199,7 +199,7 @@ export const DashboardPage: React.FC<Props> = ({ active = true, onJumpGallery, o
             <CheckCircle2 className="h-4 w-4" />
           </div>
           <div className="mt-2 text-2xl font-bold text-emerald-200">{(statusMap.keep?.count || 0).toLocaleString()} 张</div>
-          <div className="mt-1 text-xs text-emerald-400/80">约 {formatBytes(statusMap.keep?.bytes || 0)}（可双通道归档导出）</div>
+          <div className="mt-1 text-xs text-emerald-400/80">约 {formatBytes(statusMap.keep?.bytes || 0)}（可按原始目录归档导出）</div>
         </div>
 
         <div className="rounded-xl border border-rose-500/20 bg-rose-950/15 p-4">

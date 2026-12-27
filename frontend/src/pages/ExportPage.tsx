@@ -33,8 +33,8 @@ import {
 const HISTORY_MODE_LABELS: Record<string, string> = {
   quarantine: "安全隔离批次",
   compress: "画质门禁瘦身备份",
-  export_hardlink: "硬链接归档导出",
-  export_copy: "完整复制导出",
+  export_hardlink: "保留原目录归档 (硬链接)",
+  export_copy: "保留原目录归档 (复制)",
 };
 
 const SKIP_REASON_LABELS: Record<string, string> = {
@@ -119,18 +119,14 @@ export const ExportPage: React.FC<Props> = ({
   const savedMinSizeBeforeTargetRef = useRef<number | null>(null);
 
   const [sfwDir, setSfwDir] = useState(() => localStorage.getItem("qqvault_sfw_dir") || "");
-  const [nsfwDir, setNsfwDir] = useState(() => localStorage.getItem("qqvault_nsfw_dir") || "");
   const [transferMode, setTransferMode] = useState<"hardlink" | "copy">(() =>
     initPrefs.transferMode === "copy" ? "copy" : "hardlink"
   );
-  const [separateNsfw, setSeparateNsfw] = useState<boolean>(() =>
-    typeof initPrefs.separateNsfw === "boolean" ? initPrefs.separateNsfw : true
-  );
   const [writeTagTxt, setWriteTagTxt] = useState<boolean>(() =>
-    typeof initPrefs.writeTagTxt === "boolean" ? initPrefs.writeTagTxt : true
+    typeof initPrefs.writeTagTxtV2 === "boolean" ? initPrefs.writeTagTxtV2 : false
   );
   const [writeEagleJson, setWriteEagleJson] = useState<boolean>(() =>
-    typeof initPrefs.writeEagleJson === "boolean" ? initPrefs.writeEagleJson : true
+    typeof initPrefs.writeEagleJsonV2 === "boolean" ? initPrefs.writeEagleJsonV2 : false
   );
   const [exportIncludeVideos, setExportIncludeVideos] = useState<boolean>(() =>
     typeof initPrefs.exportIncludeVideos === "boolean" ? initPrefs.exportIncludeVideos : true
@@ -144,7 +140,7 @@ export const ExportPage: React.FC<Props> = ({
   const [savedHint, setSavedHint] = useState("");
   const [dryRunResult, setDryRunResult] = useState<any>(null);
   const [history, setHistory] = useState<any[]>([]);
-  const [pickerTarget, setPickerTarget] = useState<"sfw" | "nsfw" | "quarantine" | null>(null);
+  const [pickerTarget, setPickerTarget] = useState<"sfw" | "quarantine" | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Quality-Gated Batch Compression Options (persisted to localStorage so choices survive tab switch & refresh)
@@ -223,9 +219,8 @@ export const ExportPage: React.FC<Props> = ({
         EXPORT_PREFS_KEY,
         JSON.stringify({
           transferMode,
-          separateNsfw,
-          writeTagTxt,
-          writeEagleJson,
+          writeTagTxtV2: writeTagTxt,
+          writeEagleJsonV2: writeEagleJson,
           exportIncludeVideos,
           quarantineIncludeVideos,
           compMinSizeMb: compressTarget ? (savedMinSizeBeforeTargetRef.current ?? compMinSizeMb) : compMinSizeMb,
@@ -254,7 +249,6 @@ export const ExportPage: React.FC<Props> = ({
     }
   }, [
     transferMode,
-    separateNsfw,
     writeTagTxt,
     writeEagleJson,
     exportIncludeVideos,
@@ -310,15 +304,11 @@ export const ExportPage: React.FC<Props> = ({
 
   const persistDirConfig = async (patch: {
     default_sfw_export_dir?: string;
-    default_nsfw_export_dir?: string;
     default_quarantine_dir?: string;
   }) => {
     try {
       if (patch.default_sfw_export_dir !== undefined) {
         localStorage.setItem("qqvault_sfw_dir", patch.default_sfw_export_dir);
-      }
-      if (patch.default_nsfw_export_dir !== undefined) {
-        localStorage.setItem("qqvault_nsfw_dir", patch.default_nsfw_export_dir);
       }
       if (patch.default_quarantine_dir !== undefined) {
         localStorage.setItem("qqvault_quarantine_dir", patch.default_quarantine_dir);
@@ -350,10 +340,6 @@ export const ExportPage: React.FC<Props> = ({
         if (cfg.default_sfw_export_dir) {
           setSfwDir(cfg.default_sfw_export_dir);
           localStorage.setItem("qqvault_sfw_dir", cfg.default_sfw_export_dir);
-        }
-        if (cfg.default_nsfw_export_dir) {
-          setNsfwDir(cfg.default_nsfw_export_dir);
-          localStorage.setItem("qqvault_nsfw_dir", cfg.default_nsfw_export_dir);
         }
         if (cfg.default_quarantine_dir) {
           setQuarantineDir(cfg.default_quarantine_dir);
@@ -403,7 +389,7 @@ export const ExportPage: React.FC<Props> = ({
 
   const doExport = async () => {
     if (!sfwDir.trim()) {
-      alert("请先选择普通保留图导出目录");
+      alert("请先选择保留图片归档导出目录");
       return;
     }
     setBusy(true);
@@ -412,9 +398,8 @@ export const ExportPage: React.FC<Props> = ({
         method: "POST",
         body: JSON.stringify({
           sfw_dir: sfwDir,
-          nsfw_dir: nsfwDir,
           transfer_mode: transferMode,
-          separate_nsfw: separateNsfw,
+          separate_nsfw: false,
           write_tag_txt: writeTagTxt,
           write_eagle_json: writeEagleJson,
           include_paired_videos: exportIncludeVideos,
@@ -422,6 +407,28 @@ export const ExportPage: React.FC<Props> = ({
       });
       setExportResult(res);
       loadHistory();
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const restoreExportedToOrig = async (item: any) => {
+    if (
+      !window.confirm(
+        "确认按该导出批次的原始目录清单，将磁盘原位缺失的图片及配对视频复制还原回原始路径吗？\n（原位已存在的文件不会覆盖，导出归档备份本身也完整保留）"
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await apiFetch("/api/export/restore", {
+        method: "POST",
+        body: JSON.stringify({ manifest_path: item.manifest_path || "", history_id: item.id }),
+      });
+      alert(res.message || `已还原 ${res.restored || 0} 张图片`);
     } catch (e: any) {
       alert(e.message);
     } finally {
@@ -674,55 +681,34 @@ export const ExportPage: React.FC<Props> = ({
   return (
     <div className="mx-auto max-w-5xl space-y-6 p-6">
       <div>
-        <h1 className="text-xl font-bold text-white">双通道安全归档导出 & 可撤销清理中心</h1>
+        <h1 className="text-xl font-bold text-white">安全归档导出 & 可撤销清理中心</h1>
         <p className="mt-1 text-xs text-zinc-400">
-          对于新版 NTQQ，最安全的方式是：先用下方「双通道导出」将保留的普通图与 NSFW 精品分别归档，确认无误后再用 QQ 客户端清理缓存或移入隔离区。
+          保留导出与安全隔离区采用完全一致的「原始相对目录 + 原文件名 + undo_manifest.json」结构排布，不拆目录、不改名、不做 SFW/NSFW 分离，随时可按原路径完整恢复。
         </p>
       </div>
 
-      {/* Dual-Channel Export */}
+      {/* Unified Keep Export (Mirrors Original Directory Structure like Quarantine) */}
       <div className="space-y-4 rounded-xl border border-emerald-500/30 bg-zinc-900/70 p-5">
         <div className="flex items-center gap-2 text-base font-semibold text-emerald-300">
-          <Archive className="h-5 w-5" /> 通道一：导出所有标记「保留」的精选图片（SFW / NSFW 严格隔离）
+          <Archive className="h-5 w-5" /> 通道一：导出所有标记「保留」的图片（按隔离区可恢复的原始目录结构排布）
         </div>
 
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 text-xs">
-          <div className="space-y-1">
-            <label className="text-zinc-300">SFW 普通珍藏导出根目录</label>
-            <div className="flex gap-1.5">
-              <input
-                value={sfwDir}
-                onChange={(e) => setSfwDir(e.target.value)}
-                onBlur={(e) => persistDirConfig({ default_sfw_export_dir: e.target.value.trim() })}
-                placeholder="如 D:\QQ_Archive_Keep"
-                className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
-              />
-              <button
-                onClick={() => setPickerTarget("sfw")}
-                className="rounded-lg bg-zinc-800 px-3 text-zinc-200 hover:bg-zinc-700"
-              >
-                <FolderOpen className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-pink-300">NSFW 私密珍藏独立导出目录（留空则放主目录下 Archive_NSFW）</label>
-            <div className="flex gap-1.5">
-              <input
-                value={nsfwDir}
-                onChange={(e) => setNsfwDir(e.target.value)}
-                onBlur={(e) => persistDirConfig({ default_nsfw_export_dir: e.target.value.trim() })}
-                placeholder="如 E:\Private_Vault_NSFW"
-                className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
-              />
-              <button
-                onClick={() => setPickerTarget("nsfw")}
-                className="rounded-lg bg-zinc-800 px-3 text-zinc-200 hover:bg-zinc-700"
-              >
-                <FolderOpen className="h-4 w-4" />
-              </button>
-            </div>
+        <div className="space-y-1 text-xs">
+          <label className="text-zinc-300">保留归档导出根目录（将在其下创建 keep_batch_时间戳，1:1 保持原始子目录与文件名）</label>
+          <div className="flex gap-1.5">
+            <input
+              value={sfwDir}
+              onChange={(e) => setSfwDir(e.target.value)}
+              onBlur={(e) => persistDirConfig({ default_sfw_export_dir: e.target.value.trim() })}
+              placeholder="如 D:\QQ_Archive_Keep"
+              className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+            />
+            <button
+              onClick={() => setPickerTarget("sfw")}
+              className="rounded-lg bg-zinc-800 px-3 text-zinc-200 hover:bg-zinc-700"
+            >
+              <FolderOpen className="h-4 w-4" />
+            </button>
           </div>
         </div>
 
@@ -738,26 +724,22 @@ export const ExportPage: React.FC<Props> = ({
         </div>
 
         <div className="flex flex-wrap gap-5 text-xs text-zinc-300">
-          <label className="flex items-center gap-1.5">
-            <input type="checkbox" checked={separateNsfw} onChange={(e) => setSeparateNsfw(e.target.checked)} className="accent-pink-500" />
-            严格分离 NSFW（按 2D/3D → 尺度级别 → 角色/月份 自动建子目录）
-          </label>
-          <label className="flex items-center gap-1.5">
-            <input type="checkbox" checked={writeTagTxt} onChange={(e) => setWriteTagTxt(e.target.checked)} className="accent-indigo-500" />
-            生成同名 `.txt` 中文 Tag 伴随文件
-          </label>
-          <label className="flex items-center gap-1.5">
-            <input type="checkbox" checked={writeEagleJson} onChange={(e) => setWriteEagleJson(e.target.checked)} className="accent-indigo-500" />
-            生成 Eagle/Billfish 兼容标签导入清单 JSON
-          </label>
-          <label className="flex items-center gap-1.5" title="若保留的封面图关联了同目录/Ori 下的配对原视频（如 QQ 视频 .mp4 / Live Photo .mov），导出时自动将原视频一并归档到同位置">
+          <label className="flex items-center gap-1.5" title="若保留的封面图关联了同目录/Ori 下的配对原视频（如 QQ 视频 .mp4 / Live Photo .mov），导出时按视频自身原始相对路径一并归档">
             <input
               type="checkbox"
               checked={exportIncludeVideos}
               onChange={(e) => setExportIncludeVideos(e.target.checked)}
               className="accent-cyan-500"
             />
-            <span className="text-cyan-200">同步导出配对的原视频文件（.mp4 / .mov 等）</span>
+            <span className="text-cyan-200">同步导出配对的原视频文件（保持原路径）</span>
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={writeTagTxt} onChange={(e) => setWriteTagTxt(e.target.checked)} className="accent-indigo-500" />
+            额外生成同名 `.txt` 中文 Tag 伴随文件
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={writeEagleJson} onChange={(e) => setWriteEagleJson(e.target.checked)} className="accent-indigo-500" />
+            额外生成 Eagle/Billfish 标签导入清单 JSON
           </label>
         </div>
 
@@ -766,15 +748,23 @@ export const ExportPage: React.FC<Props> = ({
           onClick={doExport}
           className="rounded-lg bg-emerald-600 px-5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
         >
-          立即归档导出「保留」图片（自动修复 NTQQ 缺失后缀）
+          立即按原始目录结构归档导出「保留」图片
         </button>
 
         {exportResult && (
           <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-950/30 p-3 text-xs text-emerald-200">
             <CheckCircle2 className="h-4 w-4 shrink-0" />
             <span>
-              导出成功！普通图 {exportResult.exported_sfw} 张，NSFW 私密图 {exportResult.exported_nsfw} 张
-              {exportResult.exported_videos > 0 ? `，同步导出配对原视频 ${exportResult.exported_videos} 个` : ""}，共 {formatBytes(exportResult.total_bytes)}。清单：{exportResult.manifest_path}
+              {(exportResult.exported_count ?? (exportResult.exported_sfw || 0) + (exportResult.exported_nsfw || 0)) > 0 ? (
+                <>
+                  导出成功！共归档{" "}
+                  <b>{exportResult.exported_count ?? (exportResult.exported_sfw || 0) + (exportResult.exported_nsfw || 0)}</b> 张保留图片
+                  {exportResult.exported_videos > 0 ? ` + 配对原视频 ${exportResult.exported_videos} 个` : ""}（总计{" "}
+                  {formatBytes(exportResult.total_bytes)}），已按原始目录结构保存至：{exportResult.batch_dir || exportResult.manifest_path}
+                </>
+              ) : (
+                "当前没有标记为「保留」且磁盘存在的图片可导出。"
+              )}
             </span>
           </div>
         )}
@@ -1864,6 +1854,17 @@ export const ExportPage: React.FC<Props> = ({
                       改回原后缀
                     </button>
                   )}
+                  {(h.mode === "export_hardlink" || h.mode === "export_copy") && h.manifest_path && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => restoreExportedToOrig(h)}
+                      title="按清单将原位缺失的图片与配对视频复制恢复回原始路径（不覆盖现有文件，不删归档）"
+                      className="flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-600/20 px-2.5 py-1 text-emerald-200 hover:bg-emerald-600/35 disabled:opacity-40"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" /> 恢复缺失文件回原位
+                    </button>
+                  )}
                   {(h.mode === "quarantine" || h.mode === "compress") && h.manifest_path && (
                     <button
                       disabled={busy}
@@ -1934,9 +1935,6 @@ export const ExportPage: React.FC<Props> = ({
           if (pickerTarget === "sfw") {
             setSfwDir(dir);
             persistDirConfig({ default_sfw_export_dir: dir });
-          } else if (pickerTarget === "nsfw") {
-            setNsfwDir(dir);
-            persistDirConfig({ default_nsfw_export_dir: dir });
           } else if (pickerTarget === "quarantine") {
             setQuarantineDir(dir);
             persistDirConfig({ default_quarantine_dir: dir });
