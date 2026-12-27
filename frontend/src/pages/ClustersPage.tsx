@@ -21,6 +21,7 @@ import { ClusterParamsPanel } from "../components/ClusterParamsPanel";
 import { LightboxModal } from "../components/LightboxModal";
 import {
   CATEGORY_LABELS,
+  ClusterBatchFocus,
   EDITABLE_CATEGORIES,
   formatBytes,
   formatMtime,
@@ -32,6 +33,9 @@ interface Props {
   active: boolean;
   job?: JobState;
   onRefreshJob?: () => void;
+  focusedBatch?: ClusterBatchFocus | null;
+  onClearFocusedBatch?: () => void;
+  onBackToGallery?: () => void;
   onOpenClusterInGallery: (clusterId: number) => void;
   onOpenDupGroupInGallery: (dupGroupId: number) => void;
 }
@@ -173,6 +177,9 @@ export const ClustersPage: React.FC<Props> = ({
   active,
   job,
   onRefreshJob,
+  focusedBatch = null,
+  onClearFocusedBatch,
+  onBackToGallery,
   onOpenClusterInGallery,
   onOpenDupGroupInGallery,
 }) => {
@@ -372,6 +379,10 @@ export const ClustersPage: React.FC<Props> = ({
           if (category !== "all") {
             params.set("category", category);
           }
+          if (focusedBatch) {
+            params.set("min_cluster_id", String(focusedBatch.minClusterId));
+            params.set("max_cluster_id", String(focusedBatch.maxClusterId));
+          }
         }
         const endpoint = reqMode === "clusters" ? "/api/clusters" : "/api/duplicates";
         const res = await apiFetch(`${endpoint}?${params.toString()}`);
@@ -391,15 +402,31 @@ export const ClustersPage: React.FC<Props> = ({
         }
       }
     },
-    [mode, page, pageSize, sortBy, sortDir, previewLimit, category, minSize, setPage]
+    [mode, page, pageSize, sortBy, sortDir, previewLimit, category, minSize, focusedBatch, setPage]
   );
+
+  // When a new subset cluster batch arrives from Gallery, switch to clusters mode & reset filters to show it cleanly
+  const prevFocusedKeyRef = useRef<string>("");
+  useEffect(() => {
+    const key = focusedBatch ? `${focusedBatch.minClusterId}-${focusedBatch.maxClusterId}` : "";
+    if (focusedBatch && key !== prevFocusedKeyRef.current) {
+      setMode("clusters");
+      setClusterPage(1);
+      setCategory("all");
+      if (minSize > 2) setMinSize(2);
+      scrollPosRef.current.clusters = 0;
+      pendingScrollRestoreRef.current = 0;
+      scrollRef.current?.scrollTo({ top: 0 });
+    }
+    prevFocusedKeyRef.current = key;
+  }, [focusedBatch]);
 
   // Fetch when query parameters change (while visible)
   useEffect(() => {
     if (!active) return;
     const isSameModeData = data.mode === mode && data.items.length > 0;
     load(isSameModeData);
-  }, [mode, page, pageSize, sortBy, sortDir, previewLimit, category, minSize]);
+  }, [mode, page, pageSize, sortBy, sortDir, previewLimit, category, minSize, focusedBatch]);
 
   // Auto-refresh list once a re-clustering job finishes
   const lastClusterDoneIdRef = useRef<string | null>(null);
@@ -413,6 +440,7 @@ export const ClustersPage: React.FC<Props> = ({
       gpuLane.job_id !== lastClusterDoneIdRef.current
     ) {
       lastClusterDoneIdRef.current = gpuLane.job_id;
+      onClearFocusedBatch?.();
       load(true);
     }
   }, [active, gpuLane?.kind, gpuLane?.status, gpuLane?.job_id, load]);
@@ -799,6 +827,52 @@ export const ClustersPage: React.FC<Props> = ({
             </div>
           </div>
         </div>
+
+        {/* Focused Subset-Cluster Batch Banner (from Gallery multi-dimensional filter) */}
+        {mode === "clusters" && focusedBatch && (
+          <div className="mx-auto flex w-full max-w-[1800px] flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-500/45 bg-violet-950/35 px-3.5 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-violet-100">
+              <Layers className="h-4 w-4 shrink-0 text-violet-400" />
+              <span className="font-semibold">当前聚焦显示「多维筛选子集分组」的新簇：</span>
+              <span className="text-violet-200">{focusedBatch.summary}</span>
+              <span className="rounded bg-violet-500/25 px-2 py-0.5 font-mono text-[11px] text-violet-200">
+                簇 #{focusedBatch.minClusterId}
+                {focusedBatch.maxClusterId > focusedBatch.minClusterId ? ` ~ #${focusedBatch.maxClusterId}` : ""} ·{" "}
+                {focusedBatch.nClusters} 组 / {focusedBatch.clustered.toLocaleString()} 张
+              </span>
+              <span className="text-[10px] text-zinc-400">（全库其余旧簇已完整保留）</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {minSize > 1 && data.total === 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleMinSizeChange(1)}
+                  className="rounded bg-amber-600/80 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-500"
+                >
+                  含单张簇 (≥1)
+                </button>
+              )}
+              {onBackToGallery && (
+                <button
+                  type="button"
+                  onClick={onBackToGallery}
+                  className="rounded bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                >
+                  返回多维筛选图库
+                </button>
+              )}
+              {onClearFocusedBatch && (
+                <button
+                  type="button"
+                  onClick={onClearFocusedBatch}
+                  className="flex items-center gap-1 rounded border border-violet-400/40 bg-violet-600/30 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-violet-500"
+                >
+                  <X className="h-3 w-3" /> 切回查看全库全部相似簇
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Sort, Filter & Density Bar */}
         <div className="mx-auto flex w-full max-w-[1800px] flex-wrap items-center justify-between gap-2 text-xs">

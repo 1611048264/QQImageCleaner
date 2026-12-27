@@ -555,6 +555,22 @@ class MergeClustersReq(BaseModel):
     source_cluster_ids: list[int] = Field(min_length=1)
 
 
+class SubsetClusterReq(BaseModel):
+    image_ids: list[int] | None = None
+    gallery_filter: dict[str, Any] | None = None
+    k_mode: str = "target_size"  # target_size | fixed | auto
+    n_clusters: int | None = None
+    target_cluster_size: int = Field(default=12, ge=2, le=500)
+    dino_weight: float | None = None
+    size_weight: float | None = None
+    time_weight: float | None = None
+    merge_threshold: float | None = None
+    merge_linkage: str | None = None
+    min_member_sim: float | None = None
+    within_category: bool = False
+    kmeans_n_init: int = Field(default=3, ge=1, le=10)
+
+
 class ManualNsfwLabelReq(BaseModel):
     image_ids: list[int] = Field(min_length=1)
     rating: str  # general | sensitive | questionable | explicit | clear
@@ -1708,6 +1724,8 @@ def api_clusters(
     min_size: int = 2,
     category: str = "all",
     hide_nsfw: bool = False,
+    min_cluster_id: int | None = None,
+    max_cluster_id: int | None = None,
     sort_by: str = "count",
     sort_dir: str = "desc",
     preview_limit: int = 9,
@@ -1719,10 +1737,110 @@ def api_clusters(
         min_size=max(1, min_size),
         category=category,
         hide_nsfw=hide_nsfw,
+        min_cluster_id=min_cluster_id,
+        max_cluster_id=max_cluster_id,
         sort_by=sort_by,
         sort_dir=sort_dir,
         preview_limit=max(1, min(preview_limit, 24)),
     )
+
+
+@app.post("/api/clusters/from-filter")
+def api_cluster_from_filter(req: SubsetClusterReq) -> dict[str, Any]:
+    """
+    Append-only subset clustering from Gallery filter results or manually selected image IDs.
+    Preserves all existing clusters outside the subset and allocates fresh cluster IDs from MAX(cluster_id)+1.
+    """
+    if ctx.jobs.is_running("gpu"):
+        raise HTTPException(status_code=409, detail="当前有 AI/聚类任务正在运行，请等待完成后再对筛选结果分组")
+    db, _, vectors = ctx.ensure_ready()
+    cfg = load_config()
+
+    target_ids: list[int] = []
+    if req.image_ids is not None:
+        target_ids = sorted({int(i) for i in req.image_ids if int(i) > 0})
+    elif isinstance(req.gallery_filter, dict) and len(req.gallery_filter) > 0:
+        gf = req.gallery_filter
+        target_ids = db.query_matching_image_ids(
+            user_status=gf.get("user_status"),
+            categories=gf.get("categories"),
+            nsfw_ratings=gf.get("nsfw_ratings"),
+            nsfw_mediums=gf.get("nsfw_mediums"),
+            include_tags=gf.get("include_tags"),
+            include_tags_mode=str(gf.get("include_tags_mode") or "AND"),
+            exclude_tags=gf.get("exclude_tags"),
+            min_size=gf.get("min_size"),
+            max_size=gf.get("max_size"),
+            min_info=gf.get("min_info"),
+            max_info=gf.get("max_info"),
+            min_aesthetic=gf.get("min_aesthetic"),
+            min_dim=gf.get("min_dim"),
+            max_dim=gf.get("max_dim"),
+            min_width=gf.get("min_width"),
+            max_width=gf.get("max_width"),
+            min_height=gf.get("min_height"),
+            max_height=gf.get("max_height"),
+            min_aspect=gf.get("min_aspect"),
+            max_aspect=gf.get("max_aspect"),
+            orientation=gf.get("orientation"),
+            mtime_from=gf.get("mtime_from"),
+            mtime_to=gf.get("mtime_to"),
+            min_dup_count=gf.get("min_dup_count"),
+            cluster_id=gf.get("cluster_id"),
+            dup_group_id=gf.get("dup_group_id"),
+            primary_only=bool(gf.get("primary_only", False)),
+            only_duplicates=bool(gf.get("only_duplicates", False)),
+            only_extra_duplicates=bool(gf.get("only_extra_duplicates", False)),
+            is_animated=gf.get("is_animated"),
+            formats=gf.get("formats"),
+            ext_mismatch=bool(gf.get("ext_mismatch", False)),
+            preset=gf.get("preset"),
+            compress_mode=gf.get("compress_mode"),
+            video_pair_mode=gf.get("video_pair_mode"),
+            ocr_query=gf.get("ocr_query"),
+        )
+    else:
+        raise HTTPException(status_code=400, detail="请提供要分组的图片列表或筛选条件")
+
+    if len(target_ids) < 2:
+        raise HTTPException(status_code=400, detail="筛选命中的图片不足 2 张，无法分组为相似簇")
+
+    k_mode = req.k_mode if req.k_mode in ("auto", "target_size", "fixed") else "target_size"
+    dino_weight = max(0.0, min(1.0, float(req.dino_weight))) if req.dino_weight is not None else cfg.cluster_dino_weight
+    size_weight = max(0.0, min(0.6, float(req.size_weight))) if req.size_weight is not None else cfg.cluster_size_weight
+    time_weight = max(0.0, min(0.6, float(req.time_weight))) if req.time_weight is not None else cfg.cluster_time_weight
+    merge_threshold = (
+        max(0.0, min(0.99, float(req.merge_threshold))) if req.merge_threshold is not None else cfg.cluster_merge_threshold
+    )
+    merge_linkage = (
+        req.merge_linkage if req.merge_linkage in ("average", "complete", "single") else cfg.cluster_merge_linkage
+    )
+    min_member_sim = (
+        max(0.0, min(0.98, float(req.min_member_sim))) if req.min_member_sim is not None else cfg.cluster_min_member_sim
+    )
+
+    res = run_clustering_pipeline(
+        db,
+        vectors,
+        k_mode=k_mode,
+        n_clusters=req.n_clusters,
+        target_cluster_size=max(2, min(500, int(req.target_cluster_size))),
+        dino_weight=dino_weight,
+        size_weight=size_weight,
+        time_weight=time_weight,
+        merge_threshold=merge_threshold,
+        merge_linkage=merge_linkage,
+        min_member_sim=min_member_sim,
+        within_category=bool(req.within_category),
+        skip_junk_tiny=False,
+        only_unreviewed=False,
+        kmeans_n_init=req.kmeans_n_init,
+        target_image_ids=target_ids,
+        preserve_other_clusters=True,
+    )
+    if res.get("n_clusters", 0) <= 0:
+        raise HTTPException(status_code=400, detail=res.get("message") or "未生成任何相似簇（请确认图片已提取 AI 向量或调低离群阈值）")
+    return {"ok": True, "matched_ids": len(target_ids), **res}
 
 
 @app.get("/api/clusters/{cluster_id}/neighbors")

@@ -2112,6 +2112,8 @@ def run_clustering_pipeline(
     skip_junk_tiny: bool = False,
     only_unreviewed: bool = False,
     kmeans_n_init: int = 3,
+    target_image_ids: list[int] | None = None,
+    preserve_other_clusters: bool = False,
     on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """
@@ -2119,27 +2121,54 @@ def run_clustering_pipeline(
       - Fused SigLIP 2 (semantic) + DINOv2 (visual appearance) embeddings
       - MiniBatchKMeans fine partitioning + Agglomerative centroid cosine merging (fixes over-splitting!)
       - Optional category isolation, outlier pruning, and unreviewed-only scope
+      - Optional subset append-only clustering (`target_image_ids` + `preserve_other_clusters=True`):
+        allocates fresh cluster IDs starting from `MAX(cluster_id) + 1` without touching other clusters!
     """
     t0 = time.time()
+    is_subset = target_image_ids is not None
     if vectors.count < 2:
-        return {"clustered": 0, "n_clusters": 0}
+        return {"clustered": 0, "n_clusters": 0, "message": "图库中已提取 AI 向量的图片不足 2 张，请先提取视觉特征"}
 
-    where = ["corrupted = 0", "embedding_idx >= 0"]
-    if skip_junk_tiny:
-        where.append("primary_category != 'junk_tiny'")
-    if only_unreviewed:
-        where.append("user_status = 'unreviewed'")
-    where_sql = " AND ".join(where)
-
-    with db.read() as conn:
-        db_rows = conn.execute(
-            f"SELECT id, primary_category, width, height, file_size, mtime FROM images WHERE {where_sql}"
-        ).fetchall()
+    db_rows: list[Any] = []
+    if is_subset:
+        unique_ids = sorted({int(i) for i in (target_image_ids or []) if int(i) > 0})
+        if len(unique_ids) < 2:
+            return {"clustered": 0, "n_clusters": 0, "message": "选中/筛选的图片不足 2 张，无法分组"}
+        with db.read() as conn:
+            for s in range(0, len(unique_ids), 900):
+                ch = unique_ids[s : s + 900]
+                ph = ",".join("?" * len(ch))
+                db_rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT id, primary_category, width, height, file_size, mtime
+                        FROM images
+                        WHERE id IN ({ph}) AND corrupted = 0 AND embedding_idx >= 0
+                        """,
+                        ch,
+                    ).fetchall()
+                )
+    else:
+        where = ["corrupted = 0", "embedding_idx >= 0"]
+        if skip_junk_tiny:
+            where.append("primary_category != 'junk_tiny'")
+        if only_unreviewed:
+            where.append("user_status = 'unreviewed'")
+        where_sql = " AND ".join(where)
+        with db.read() as conn:
+            db_rows = conn.execute(
+                f"SELECT id, primary_category, width, height, file_size, mtime FROM images WHERE {where_sql}"
+            ).fetchall()
 
     if len(db_rows) < 2:
-        with db.write() as conn:
-            conn.execute("UPDATE images SET cluster_id = -1 WHERE cluster_id >= 0")
-        return {"clustered": 0, "n_clusters": 0, "message": "符合条件的已向量化图片不足 2 张"}
+        if not preserve_other_clusters and not is_subset:
+            with db.write() as conn:
+                conn.execute("UPDATE images SET cluster_id = -1 WHERE cluster_id >= 0")
+        return {
+            "clustered": 0,
+            "n_clusters": 0,
+            "message": "当前范围内已提取 AI 向量的图片不足 2 张（请先在「扫描 · AI · 模型」页提取视觉特征）",
+        }
 
     id_to_idx = vectors.id_to_index_map()
     pairs: list[tuple[int, int, str, int, int, int, float]] = []
@@ -2282,9 +2311,28 @@ def run_clustering_pipeline(
             kmeans_n_init=kmeans_n_init,
         )
 
-    # Persist to SQLite: clear stale cluster IDs first, then write new cluster assignments
+    # Persist to SQLite:
+    # - Full-library mode clears stale cluster IDs first.
+    # - Append-only subset mode (`preserve_other_clusters=True`) preserves ALL untouched clusters
+    #   and allocates fresh cluster IDs starting from `MAX(cluster_id) + 1`!
+    cluster_id_min: int | None = None
+    cluster_id_max: int | None = None
     with db.write() as conn:
-        conn.execute("UPDATE images SET cluster_id = -1 WHERE cluster_id >= 0")
+        if preserve_other_clusters and is_subset:
+            row_max = conn.execute("SELECT COALESCE(MAX(cluster_id), -1) AS mx FROM images").fetchone()
+            base_cid = int(row_max["mx"]) + 1 if row_max is not None and int(row_max["mx"]) >= 0 else 0
+            valid_mask = final_labels >= 0
+            if np.any(valid_mask):
+                final_labels[valid_mask] += base_cid
+                cluster_id_min = int(final_labels[valid_mask].min())
+                cluster_id_max = int(final_labels[valid_mask].max())
+        else:
+            conn.execute("UPDATE images SET cluster_id = -1 WHERE cluster_id >= 0")
+            valid_mask = final_labels >= 0
+            if np.any(valid_mask):
+                cluster_id_min = int(final_labels[valid_mask].min())
+                cluster_id_max = int(final_labels[valid_mask].max())
+
         conn.executemany(
             "UPDATE images SET cluster_id=?, stage_flags=stage_flags | ? WHERE id=?",
             [(int(lbl), STAGE_CLUSTERED, int(iid)) for iid, lbl in zip(ids, final_labels)],
@@ -2292,6 +2340,7 @@ def run_clustering_pipeline(
 
     elapsed = round(time.time() - t0, 2)
     valid_clustered = int(np.sum(final_labels >= 0))
+    distinct_new_cids = sorted({int(x) for x in final_labels if int(x) >= 0})
     del mat, final_labels, ids, cats
     trim_process_memory(db, trim_working_set=True)
     feat_desc = (
@@ -2304,9 +2353,9 @@ def run_clustering_pipeline(
     if tw > 1e-4:
         feat_desc += f" + 修改时间 {round(tw * 100)}%"
     merge_desc = (
-        f"初始 {stats['initial_k']} 簇 → 合并后 {stats['merged_k']} 簇 (阈值 {merge_threshold:.2f})"
+        f"初始 {stats['initial_k']} 簇 → 合并后 {len(distinct_new_cids)} 簇 (阈值 {merge_threshold:.2f})"
         if 0.0 < merge_threshold < 1.0
-        else f"共生成 {stats['merged_k']} 簇 (未合并)"
+        else f"共生成 {len(distinct_new_cids)} 簇 (未合并)"
     )
     sim_hint = (
         f" · 相邻簇相似度 中位 {stats['nn_sim_p50']:.2f} / Top10% {stats['nn_sim_p90']:.2f} / 最高 {stats['nn_sim_max']:.2f}"
@@ -2314,7 +2363,8 @@ def run_clustering_pipeline(
         else ""
     )
     outlier_hint = f" · 过滤离群 {stats['outliers']} 张" if stats["outliers"] > 0 else ""
-    summary_msg = f"聚类完成 ({elapsed}s · {feat_desc})：{merge_desc}{outlier_hint}{sim_hint}"
+    prefix_lbl = "筛选子集分组完成（其余旧簇完整保留）" if (preserve_other_clusters and is_subset) else "聚类完成"
+    summary_msg = f"{prefix_lbl} ({elapsed}s · {feat_desc})：{merge_desc}{outlier_hint}{sim_hint}"
 
     if on_progress:
         on_progress({"stage": "cluster", "message": summary_msg, "done": total, "total": total})
@@ -2323,7 +2373,10 @@ def run_clustering_pipeline(
         "clustered": valid_clustered,
         "total_considered": int(total),
         "initial_k": stats["initial_k"],
-        "n_clusters": stats["merged_k"],
+        "n_clusters": len(distinct_new_cids),
+        "cluster_id_min": cluster_id_min,
+        "cluster_id_max": cluster_id_max,
+        "preserve_other_clusters": bool(preserve_other_clusters and is_subset),
         "outliers": stats["outliers"],
         "used_dino": used_dino,
         "dino_weight": round(float(dino_weight), 3),

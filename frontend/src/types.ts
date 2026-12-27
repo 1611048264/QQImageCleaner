@@ -266,6 +266,15 @@ export interface CompressTarget {
   summary: string;
 }
 
+export interface ClusterBatchFocus {
+  minClusterId: number;
+  maxClusterId: number;
+  nClusters: number;
+  clustered: number;
+  summary: string;
+  message?: string;
+}
+
 export function formatMtimeRange(minMtime?: number | null, maxMtime?: number | null): string {
   const sMax = formatMtimeShort(maxMtime);
   const sMin = formatMtimeShort(minMtime);

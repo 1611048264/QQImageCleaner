@@ -18,6 +18,7 @@ import {
   ThumbsDown,
   Unlink,
   Gauge,
+  Layers,
 } from "lucide-react";
 import { apiFetch, thumbUrl } from "../api";
 import { CategoryTrainerModal } from "../components/CategoryTrainerModal";
@@ -25,6 +26,7 @@ import { LightboxModal } from "../components/LightboxModal";
 import { NsfwTrainerModal } from "../components/NsfwTrainerModal";
 import {
   CATEGORY_LABELS,
+  ClusterBatchFocus,
   CompressTarget,
   EDITABLE_CATEGORIES,
   FORMAT_FILTER_OPTIONS,
@@ -48,6 +50,7 @@ interface Props {
   backToClustersLabel?: string | null;
   onBackToClusters?: () => void;
   onSendToCompress?: (target: CompressTarget) => void;
+  onClusterSubsetCreated?: (focus: ClusterBatchFocus) => void;
 }
 
 const GALLERY_PAGE_SIZE_KEY = "qqvault_gallery_page_size";
@@ -60,6 +63,7 @@ export const GalleryPage: React.FC<Props> = ({
   backToClustersLabel,
   onBackToClusters,
   onSendToCompress,
+  onClusterSubsetCreated,
 }) => {
   // Filters (initialize directly from initialFilters so the first query already uses deep-link filters)
   const [userStatus, setUserStatus] = useState<string>(() => initialFilters?.user_status || "all");
@@ -101,6 +105,21 @@ export const GalleryPage: React.FC<Props> = ({
   const [bulkFilterCat, setBulkFilterCat] = useState<string>("");
   const [bulkFilterStatus, setBulkFilterStatus] = useState<string>("none");
   const [bulkFilterBusy, setBulkFilterBusy] = useState<boolean>(false);
+  const [subsetClusterModal, setSubsetClusterModal] = useState<{
+    mode: "ids" | "filter";
+    count: number;
+    summary: string;
+    ids?: number[];
+    filter?: Record<string, any>;
+  } | null>(null);
+  const [scTargetSize, setScTargetSize] = useState<number>(12);
+  const [scMergeTh, setScMergeTh] = useState<number>(0.80);
+  const [scDinoW, setScDinoW] = useState<number>(0.45);
+  const [scSizeW, setScSizeW] = useState<number>(0.0);
+  const [scTimeW, setScTimeW] = useState<number>(0.0);
+  const [scWithinCat, setScWithinCat] = useState<boolean>(false);
+  const [scBusy, setScBusy] = useState<boolean>(false);
+  const [scErr, setScErr] = useState<string>("");
   const [preset, setPreset] = useState<string>(() => initialFilters?.preset || "");
   const [dupMode, setDupMode] = useState<"all" | "only_dup" | "extra_dup" | "primary">("all");
   const [compressMode, setCompressMode] = useState<"all" | "compressed" | "uncompressed">(
@@ -362,6 +381,117 @@ export const GalleryPage: React.FC<Props> = ({
       totalBytes,
       summary: parts.length > 0 ? `图库筛选（${parts.join(" · ")}）` : "图库当前全部命中图片",
     });
+  };
+
+  const buildFilterSummaryLabel = () => {
+    const parts: string[] = [];
+    if (clusterId != null) parts.push(`相似簇 #${clusterId}`);
+    if (dupGroupId != null) parts.push(`重复组 #${dupGroupId}`);
+    if (userStatus !== "all") parts.push(`状态:${STATUS_LABELS[userStatus]?.label || userStatus}`);
+    if (categories.length) parts.push(`大类:${categories.map((c) => CATEGORY_LABELS[c] || c).join("/")}`);
+    if (includeTags.length) parts.push(`含Tag:${includeTags.slice(0, 3).join(",")}`);
+    if (minSizeKb !== "") parts.push(`≥${minSizeKb}KB`);
+    if (maxSizeKb !== "") parts.push(`≤${maxSizeKb}KB`);
+    if (minWidth !== "" || maxWidth !== "" || minHeight !== "" || maxHeight !== "") parts.push("自定义尺寸");
+    if (mtimeFromDate || mtimeToDate) parts.push(`时间:${mtimeFromDate || ".."}~${mtimeToDate || ".."}`);
+    if (ocrQuery.trim()) parts.push(`OCR:${ocrQuery.trim()}`);
+    if (formats.length) parts.push(`格式:${formats.map((f) => FORMAT_LABELS[f] || f.toUpperCase()).join("/")}`);
+    if (extMismatch) parts.push("不符后缀");
+    if (animMode === "animated") parts.push("仅动图");
+    else if (animMode === "static") parts.push("仅静图");
+    if (compressMode === "compressed") parts.push("仅已压缩");
+    else if (compressMode === "uncompressed") parts.push("仅未压缩");
+    if (preset) parts.push(`预设:${preset}`);
+    return parts.length > 0 ? parts.join(" · ") : "当前全部筛选结果";
+  };
+
+  const openSubsetClusterModal = (mode: "ids" | "filter") => {
+    setScErr("");
+    if (mode === "ids") {
+      const ids = Array.from(selected);
+      if (ids.length < 2) {
+        alert("请至少勾选 2 张图片后再分组为相似簇");
+        return;
+      }
+      setScTargetSize(Math.max(3, Math.min(24, Math.round(Math.sqrt(ids.length)))));
+      setSubsetClusterModal({
+        mode: "ids",
+        ids,
+        count: ids.length,
+        summary: `手动勾选的 ${ids.length} 张图片`,
+      });
+      return;
+    }
+    if (total < 2) {
+      alert("当前筛选结果不足 2 张，无法分组");
+      return;
+    }
+    if (semanticQuery.trim()) {
+      const ids = items.map((x) => x.id);
+      if (ids.length < 2) {
+        alert("语义检索当前页不足 2 张，无法分组");
+        return;
+      }
+      setScTargetSize(Math.max(4, Math.min(25, Math.round(Math.sqrt(ids.length)))));
+      setSubsetClusterModal({
+        mode: "ids",
+        ids,
+        count: ids.length,
+        summary: `语义搜图「${semanticQuery.trim()}」命中 ${ids.length} 张`,
+      });
+      return;
+    }
+    setScTargetSize(Math.max(4, Math.min(35, Math.round(Math.sqrt(total)))));
+    setSubsetClusterModal({
+      mode: "filter",
+      filter: buildActiveFilterPayload(),
+      count: total,
+      summary: buildFilterSummaryLabel(),
+    });
+  };
+
+  const runSubsetCluster = async () => {
+    if (!subsetClusterModal || scBusy) return;
+    setScBusy(true);
+    setScErr("");
+    try {
+      const payload: Record<string, any> = {
+        k_mode: "target_size",
+        target_cluster_size: Math.max(2, Math.min(500, scTargetSize)),
+        dino_weight: scDinoW,
+        size_weight: scSizeW,
+        time_weight: scTimeW,
+        merge_threshold: scMergeTh,
+        within_category: scWithinCat,
+      };
+      if (subsetClusterModal.mode === "ids") {
+        payload.image_ids = subsetClusterModal.ids;
+      } else {
+        payload.gallery_filter = subsetClusterModal.filter;
+      }
+      const res = await apiFetch("/api/clusters/from-filter", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      const summary = subsetClusterModal.summary;
+      setSubsetClusterModal(null);
+      if (typeof res.cluster_id_min === "number" && typeof res.cluster_id_max === "number") {
+        onClusterSubsetCreated?.({
+          minClusterId: res.cluster_id_min,
+          maxClusterId: res.cluster_id_max,
+          nClusters: Number(res.n_clusters || 0),
+          clustered: Number(res.clustered || 0),
+          summary,
+          message: res.message,
+        });
+      } else {
+        setFeatureNotice(res.message || "分组完成");
+      }
+    } catch (e: any) {
+      setScErr(e?.message || "分组相似簇失败");
+    } finally {
+      setScBusy(false);
+    }
   };
 
   const fetchImages = useCallback(async () => {
@@ -1492,6 +1622,16 @@ export const GalleryPage: React.FC<Props> = ({
                   <Gauge className="h-3 w-3" /> 送去画质瘦身（当前 {total.toLocaleString()} 张）
                 </button>
               )}
+              {onClusterSubsetCreated && total >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => openSubsetClusterModal("filter")}
+                  title="保留全库其余旧簇不变，只将当前多维筛选命中的所有图片分组为新的相似簇并在相似簇页聚焦展示"
+                  className="flex w-full items-center justify-center gap-1 rounded border border-violet-500/45 bg-violet-600/20 py-1 text-[11px] font-medium text-violet-200 hover:bg-violet-600/35"
+                >
+                  <Layers className="h-3 w-3" /> 分组为相似簇（当前 {total.toLocaleString()} 张）
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1646,6 +1786,15 @@ export const GalleryPage: React.FC<Props> = ({
                 <Gauge className="h-3.5 w-3.5" /> 瘦身当前筛选 ({total.toLocaleString()})
               </button>
             )}
+            {onClusterSubsetCreated && total >= 2 && selected.size === 0 && (
+              <button
+                onClick={() => openSubsetClusterModal("filter")}
+                title="保留其余旧簇不变，将当前多维筛选命中的图片独立分组为新相似簇并聚焦查看"
+                className="flex items-center gap-1 rounded border border-violet-500/45 bg-violet-600/20 px-2 py-1 font-medium text-violet-200 hover:bg-violet-600/35"
+              >
+                <Layers className="h-3.5 w-3.5" /> 筛选分组相似簇 ({total.toLocaleString()})
+              </button>
+            )}
             {clusterId !== null && (
               <>
                 <button
@@ -1718,6 +1867,15 @@ export const GalleryPage: React.FC<Props> = ({
                     className="flex items-center gap-1 rounded bg-sky-600 px-2.5 py-1 font-medium text-white hover:bg-sky-500"
                   >
                     <Gauge className="h-3.5 w-3.5" /> 画质瘦身 ({selected.size})
+                  </button>
+                )}
+                {onClusterSubsetCreated && selected.size >= 2 && (
+                  <button
+                    onClick={() => openSubsetClusterModal("ids")}
+                    title={`保留其余旧簇不变，将手动勾选的 ${selected.size} 张图分组为新相似簇并聚焦查看`}
+                    className="flex items-center gap-1 rounded bg-violet-600 px-2.5 py-1 font-medium text-white hover:bg-violet-500"
+                  >
+                    <Layers className="h-3.5 w-3.5" /> 分组相似簇 ({selected.size})
                   </button>
                 )}
                 <div className="flex items-center gap-1 rounded-lg border border-indigo-500/30 bg-indigo-950/20 px-1.5 py-0.5">
@@ -2245,6 +2403,137 @@ export const GalleryPage: React.FC<Props> = ({
         onTrained={() => fetchImages()}
         onOpenImage={(id) => setLightboxOverrideId(id)}
       />
+
+      {/* Subset Append-Only Clustering Modal (Option B: Preserves all other clusters!) */}
+      {subsetClusterModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => !scBusy && setSubsetClusterModal(null)}
+        >
+          <div
+            className="w-full max-w-lg space-y-4 rounded-2xl border border-violet-500/40 bg-zinc-950 p-5 text-xs shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="flex items-center gap-1.5 text-sm font-bold text-white">
+                  <Layers className="h-4 w-4 text-violet-400" />
+                  筛选子集分组为相似簇（保留其余旧簇）
+                </h3>
+                <p className="mt-1 text-[11px] text-zinc-400">
+                  范围：<span className="text-violet-200">{subsetClusterModal.summary}</span>（共{" "}
+                  <b className="text-white">{subsetClusterModal.count.toLocaleString()}</b> 张）
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={scBusy}
+                onClick={() => setSubsetClusterModal(null)}
+                className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-violet-500/25 bg-violet-950/20 px-3 py-2 text-[11px] text-violet-200/90">
+              ✓ 不会破坏库里其他图片原本分好的相似簇；仅为这批图片分配全新簇号，并在「相似簇」页自动聚焦展示本次生成的新簇（随时可切回全库视图）。
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="text-zinc-400">目标每簇约几张图（越小分得越细）</span>
+                <input
+                  type="number"
+                  min={2}
+                  max={500}
+                  value={scTargetSize}
+                  onChange={(e) => setScTargetSize(Math.max(2, Number(e.target.value) || 2))}
+                  className="w-full rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-400">相似子簇合并阈值 ({scMergeTh.toFixed(2)})</span>
+                <input
+                  type="range"
+                  min={0.55}
+                  max={0.96}
+                  step={0.01}
+                  value={scMergeTh}
+                  onChange={(e) => setScMergeTh(Number(e.target.value))}
+                  className="mt-2 w-full accent-violet-500"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-400">DINOv2 外观/画风权重 ({Math.round(scDinoW * 100)}%)</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={scDinoW}
+                  onChange={(e) => setScDinoW(Number(e.target.value))}
+                  className="w-full accent-indigo-500"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-400">尺寸/比例权重 ({Math.round(scSizeW * 100)}%)</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={0.5}
+                  step={0.05}
+                  value={scSizeW}
+                  onChange={(e) => setScSizeW(Number(e.target.value))}
+                  className="w-full accent-sky-500"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-400">修改时间权重 ({Math.round(scTimeW * 100)}%)</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={0.5}
+                  step={0.05}
+                  value={scTimeW}
+                  onChange={(e) => setScTimeW(Number(e.target.value))}
+                  className="w-full accent-amber-500"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 self-end pb-1 text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={scWithinCat}
+                  onChange={(e) => setScWithinCat(e.target.checked)}
+                  className="accent-violet-500"
+                />
+                <span>按图像大类内分别聚类</span>
+              </label>
+            </div>
+
+            {scErr && <div className="rounded bg-rose-500/15 px-3 py-2 text-rose-300">{scErr}</div>}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={scBusy}
+                onClick={() => setSubsetClusterModal(null)}
+                className="rounded-lg bg-zinc-800 px-3.5 py-2 text-zinc-300 hover:bg-zinc-700 disabled:opacity-40"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={scBusy}
+                onClick={runSubsetCluster}
+                className="flex items-center gap-1.5 rounded-lg bg-violet-600 px-4 py-2 font-semibold text-white hover:bg-violet-500 disabled:opacity-40"
+              >
+                <Layers className="h-3.5 w-3.5" />
+                {scBusy ? "正在分组计算相似簇..." : "立即分组并前往相似簇页"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

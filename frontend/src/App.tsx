@@ -23,7 +23,7 @@ import { ClustersPage } from "./pages/ClustersPage";
 import { SampleLabPage } from "./pages/SampleLabPage";
 import { PipelinePage } from "./pages/PipelinePage";
 import { ExportPage } from "./pages/ExportPage";
-import { CompressTarget, JobState } from "./types";
+import { ClusterBatchFocus, CompressTarget, JobState } from "./types";
 
 const IDLE_JOB: JobState = {
   job_id: null,
@@ -57,6 +57,7 @@ export const App: React.FC = () => {
   const [job, setJob] = useState<JobState>(IDLE_JOB);
   const [galleryInitFilters, setGalleryInitFilters] = useState<Record<string, any> | null>(null);
   const [compressTarget, setCompressTarget] = useState<CompressTarget | null>(null);
+  const [focusedClusterBatch, setFocusedClusterBatch] = useState<ClusterBatchFocus | null>(null);
 
   // Project / Library Switcher
   const [activeProject, setActiveProject] = useState<string>("default");
@@ -114,6 +115,7 @@ export const App: React.FC = () => {
     setGalleryInitFilters(null);
     setGalleryBackToClusters(null);
     setCompressTarget(null);
+    setFocusedClusterBatch(null);
     tabWindowScrollRef.current = {};
     setMountedTabs({ [tab]: true });
     setProjectEpoch((n) => n + 1);
@@ -546,6 +548,10 @@ export const App: React.FC = () => {
                 setCompressTarget(target);
                 switchTab("export");
               }}
+              onClusterSubsetCreated={(focus) => {
+                setFocusedClusterBatch(focus);
+                switchTab("clusters");
+              }}
             />
           </div>
         )}
@@ -556,6 +562,9 @@ export const App: React.FC = () => {
               active={tab === "clusters"}
               job={job}
               onRefreshJob={pollJob}
+              focusedBatch={focusedClusterBatch}
+              onClearFocusedBatch={() => setFocusedClusterBatch(null)}
+              onBackToGallery={() => switchTab("gallery")}
               onOpenClusterInGallery={(cid) => {
                 setGalleryInitFilters({ cluster_id: cid });
                 setGalleryBackToClusters("返回相似簇");

@@ -1552,12 +1552,20 @@ class Database:
         min_size: int = 2,
         category: str | None = None,
         hide_nsfw: bool = False,
+        min_cluster_id: int | None = None,
+        max_cluster_id: int | None = None,
         sort_by: str = "count",
         sort_dir: str = "desc",
         preview_limit: int = 9,
     ) -> dict[str, Any]:
         where = ["corrupted = 0", "cluster_id >= 0"]
         params: list[Any] = []
+        if min_cluster_id is not None:
+            where.append("cluster_id >= ?")
+            params.append(int(min_cluster_id))
+        if max_cluster_id is not None:
+            where.append("cluster_id <= ?")
+            params.append(int(max_cluster_id))
         if category and category != "all":
             where.append("primary_category = ?")
             params.append(category)
