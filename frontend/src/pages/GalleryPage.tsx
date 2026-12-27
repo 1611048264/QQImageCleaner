@@ -70,6 +70,7 @@ export const GalleryPage: React.FC<Props> = ({
   const [excludeTags, setExcludeTags] = useState<string[]>(() => initialFilters?.exclude_tags || []);
   const [includeMode, setIncludeMode] = useState<"AND" | "OR">("AND");
   const [minSizeKb, setMinSizeKb] = useState<string>("");
+  const [maxSizeKb, setMaxSizeKb] = useState<string>("");
   const [minInfo, setMinInfo] = useState<string>("");
   const [maxInfo, setMaxInfo] = useState<string>("");
   const [minAes, setMinAes] = useState<string>("");
@@ -215,6 +216,7 @@ export const GalleryPage: React.FC<Props> = ({
     setIncludeTags(initialFilters.include_tags || []);
     setExcludeTags(initialFilters.exclude_tags || []);
     setMinSizeKb(initialFilters.min_size != null ? String(Math.round(Number(initialFilters.min_size) / 1024)) : "");
+    setMaxSizeKb(initialFilters.max_size != null ? String(Math.round(Number(initialFilters.max_size) / 1024)) : "");
     setMinInfo(initialFilters.min_info != null ? String(initialFilters.min_info) : "");
     setMaxInfo(initialFilters.max_info != null ? String(initialFilters.max_info) : "");
     setMinAes(initialFilters.min_aesthetic != null ? String(initialFilters.min_aesthetic) : "");
@@ -268,6 +270,7 @@ export const GalleryPage: React.FC<Props> = ({
     if (includeTags.length) payload.include_tags = includeTags;
     if (excludeTags.length) payload.exclude_tags = excludeTags;
     if (minSizeKb !== "") payload.min_size = Number(minSizeKb) * 1024;
+    if (maxSizeKb !== "") payload.max_size = Number(maxSizeKb) * 1024;
     if (minInfo !== "") payload.min_info = Number(minInfo);
     if (maxInfo !== "") payload.max_info = Number(maxInfo);
     if (minAes !== "") payload.min_aesthetic = Number(minAes);
@@ -302,7 +305,7 @@ export const GalleryPage: React.FC<Props> = ({
     return payload;
   }, [
     userStatus, categories, nsfwRatings, nsfwMediums, includeTags, excludeTags, includeMode,
-    minSizeKb, minInfo, maxInfo, minAes, minDup, minWidth, maxWidth, minHeight, maxHeight,
+    minSizeKb, maxSizeKb, minInfo, maxInfo, minAes, minDup, minWidth, maxWidth, minHeight, maxHeight,
     minAspect, maxAspect, orientation, mtimeFromDate, mtimeToDate, preset, dupMode, compressMode,
     formats, extMismatch, animMode, clusterId, dupGroupId, ocrQuery,
   ]);
@@ -341,6 +344,7 @@ export const GalleryPage: React.FC<Props> = ({
     if (categories.length) parts.push(`大类:${categories.map((c) => CATEGORY_LABELS[c] || c).join("/")}`);
     if (includeTags.length) parts.push(`含Tag:${includeTags.slice(0, 3).join(",")}`);
     if (minSizeKb !== "") parts.push(`≥${minSizeKb}KB`);
+    if (maxSizeKb !== "") parts.push(`≤${maxSizeKb}KB`);
     if (minWidth !== "" || maxWidth !== "" || minHeight !== "" || maxHeight !== "") parts.push("自定义尺寸");
     if (mtimeFromDate || mtimeToDate) parts.push(`时间:${mtimeFromDate || ".."}~${mtimeToDate || ".."}`);
     if (ocrQuery.trim()) parts.push(`OCR:${ocrQuery.trim()}`);
@@ -747,6 +751,7 @@ export const GalleryPage: React.FC<Props> = ({
     setIncludeTags([]);
     setExcludeTags([]);
     setMinSizeKb("");
+    setMaxSizeKb("");
     setMinInfo("");
     setMaxInfo("");
     setMinAes("");
@@ -1136,10 +1141,30 @@ export const GalleryPage: React.FC<Props> = ({
 
         {/* Numeric Value Filters */}
         <div className="mt-3 space-y-2 border-b border-zinc-800 pb-3">
-          <div className="font-medium text-zinc-400">信息量 · 美观度 · 体积阈值</div>
+          <div className="flex items-center justify-between">
+            <span className="font-medium text-zinc-400">体积 · 信息量 · 美观度阈值</span>
+            {(minSizeKb || maxSizeKb || minInfo || maxInfo || minAes || minDup) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMinSizeKb("");
+                  setMaxSizeKb("");
+                  setMinInfo("");
+                  setMaxInfo("");
+                  setMinAes("");
+                  setMinDup("");
+                  setPage(1);
+                }}
+                className="text-[10px] text-zinc-400 hover:text-white"
+              >
+                清除
+              </button>
+            )}
+          </div>
           <div className="grid grid-cols-2 gap-1.5">
             <input
               type="number"
+              min={0}
               value={minSizeKb}
               onChange={(e) => { setMinSizeKb(e.target.value); setPage(1); }}
               placeholder="最小体积(KB)"
@@ -1147,9 +1172,10 @@ export const GalleryPage: React.FC<Props> = ({
             />
             <input
               type="number"
-              value={minDup}
-              onChange={(e) => { setMinDup(e.target.value); setPage(1); }}
-              placeholder="最少重复次"
+              min={0}
+              value={maxSizeKb}
+              onChange={(e) => { setMaxSizeKb(e.target.value); setPage(1); }}
+              placeholder="最大体积(KB)"
               className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
             />
             <input
@@ -1166,14 +1192,22 @@ export const GalleryPage: React.FC<Props> = ({
               placeholder="信息量 ≤ (0-100)"
               className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
             />
+            <input
+              type="number"
+              value={minAes}
+              onChange={(e) => { setMinAes(e.target.value); setPage(1); }}
+              placeholder="美观度 ≥ (0-100)"
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+            />
+            <input
+              type="number"
+              min={0}
+              value={minDup}
+              onChange={(e) => { setMinDup(e.target.value); setPage(1); }}
+              placeholder="最少重复次"
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+            />
           </div>
-          <input
-            type="number"
-            value={minAes}
-            onChange={(e) => { setMinAes(e.target.value); setPage(1); }}
-            placeholder="美观度 ≥ (0-100，如 70 筛精品)"
-            className="w-full rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
-          />
         </div>
 
         {/* Image Dimensions (X/Y), Aspect Ratio, Top Resolutions & Bulk Filter Classify */}
